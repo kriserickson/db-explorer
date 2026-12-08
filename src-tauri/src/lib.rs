@@ -57,6 +57,7 @@ fn generate_session_token() -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let session_token = generate_session_token();
             let vault_master_key = load_or_create_vault_key();

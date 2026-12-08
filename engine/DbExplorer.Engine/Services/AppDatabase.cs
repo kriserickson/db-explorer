@@ -83,10 +83,17 @@ public sealed class AppDatabase
                 payload_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS query_runs (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
                 connection_id TEXT NOT NULL,
+                database_name TEXT NULL,
                 file_id TEXT NULL,
                 sql_text TEXT NOT NULL,
                 started_at TEXT NOT NULL,
@@ -96,6 +103,28 @@ public sealed class AppDatabase
             );
             """;
         cmd.ExecuteNonQuery();
+
+        // Migrate existing query_runs table if created before database_name column was added
+        using var colCheck = conn.CreateCommand();
+        colCheck.CommandText = "PRAGMA table_info(query_runs);";
+        var hasDatabaseCol = false;
+        using (var r = colCheck.ExecuteReader())
+        {
+            while (r.Read())
+            {
+                if (r.GetString(1).Equals("database_name", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasDatabaseCol = true;
+                    break;
+                }
+            }
+        }
+        if (!hasDatabaseCol)
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE query_runs ADD COLUMN database_name TEXT NULL;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public List<(string Id, string Name, string RootPath)> ListProjectRoots()
@@ -128,6 +157,25 @@ public sealed class AppDatabase
         cmd.Parameters.AddWithValue("$name", name);
         cmd.Parameters.AddWithValue("$root_path", rootPath);
         cmd.Parameters.AddWithValue("$updated_at", DateTimeOffset.UtcNow.ToString("O"));
+        cmd.ExecuteNonQuery();
+    }
+
+    public void DeleteProjectRoot(string id)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM projects_index WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void DeleteSecret(string? secretRef)
+    {
+        if (string.IsNullOrWhiteSpace(secretRef)) return;
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM vault_secrets WHERE secret_id = $id;";
+        cmd.Parameters.AddWithValue("$id", secretRef);
         cmd.ExecuteNonQuery();
     }
 
@@ -247,6 +295,171 @@ public sealed class AppDatabase
         return items;
     }
 
+    public PruneHistoryResponse PruneFileHistory(string projectId, string fileId, int keepAutoSnapshots = 50)
+    {
+        var keep = Math.Clamp(keepAutoSnapshots, 1, 5000);
+        using var conn = Open();
+
+        // Keep all manual checkpoints plus the most recent `keep` automatic snapshots
+        using var delCmd = conn.CreateCommand();
+        delCmd.CommandText = """
+            DELETE FROM file_history
+            WHERE project_id = $pid
+              AND file_id = $fid
+              AND trigger <> 'checkpoint'
+              AND id NOT IN (
+                  SELECT id FROM file_history
+                  WHERE project_id = $pid AND file_id = $fid AND trigger <> 'checkpoint'
+                  ORDER BY id DESC
+                  LIMIT $keep
+              );
+            """;
+        delCmd.Parameters.AddWithValue("$pid", projectId);
+        delCmd.Parameters.AddWithValue("$fid", fileId);
+        delCmd.Parameters.AddWithValue("$keep", keep);
+        var deleted = delCmd.ExecuteNonQuery();
+
+        using var countCmd = conn.CreateCommand();
+        countCmd.CommandText = "SELECT COUNT(*) FROM file_history WHERE project_id = $pid AND file_id = $fid;";
+        countCmd.Parameters.AddWithValue("$pid", projectId);
+        countCmd.Parameters.AddWithValue("$fid", fileId);
+        var remaining = Convert.ToInt32(countCmd.ExecuteScalar());
+
+        return new PruneHistoryResponse(deleted, remaining);
+    }
+
+    private sealed record StoredAiSettingsRecord(
+        string Provider,
+        string? BaseUrl,
+        string? Model,
+        string? ApiKeySecretRef,
+        string? BoundOrigin = null
+    );
+
+    public static string? NormalizeOrigin(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        return Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
+            ? uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant()
+            : null;
+    }
+
+    public static string DefaultBaseUrlForProvider(string provider) => provider.Trim().ToLowerInvariant() switch
+    {
+        "anthropic" => "https://api.anthropic.com/v1",
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "ollama" => "http://localhost:11434/v1",
+        "custom" => string.Empty,
+        _ => "https://api.openai.com/v1"
+    };
+
+    public (AiSettingsResponse Public, string? DecryptedApiKey, string? BoundProvider, string? BoundOrigin) GetAiSettingsWithKey()
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value_json FROM app_settings WHERE key = 'ai_settings';";
+        var json = cmd.ExecuteScalar() as string;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false, defaultOrigin), null, "openai", defaultOrigin);
+        }
+
+        var stored = JsonSerializer.Deserialize<StoredAiSettingsRecord>(json);
+        if (stored is null)
+        {
+            var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false, defaultOrigin), null, "openai", defaultOrigin);
+        }
+
+        var effectiveOrigin = stored.BoundOrigin ?? NormalizeOrigin(stored.BaseUrl ?? DefaultBaseUrlForProvider(stored.Provider));
+        var key = GetSecret(stored.ApiKeySecretRef);
+        var hasKey = !string.IsNullOrWhiteSpace(key);
+        return (
+            new AiSettingsResponse(stored.Provider, stored.BaseUrl, stored.Model, hasKey, effectiveOrigin),
+            key,
+            stored.Provider,
+            effectiveOrigin
+        );
+    }
+
+    public AiSettingsResponse SaveAiSettings(UpdateAiSettingsRequest req)
+    {
+        using var conn = Open();
+        StoredAiSettingsRecord? existing = null;
+
+        using (var readCmd = conn.CreateCommand())
+        {
+            readCmd.CommandText = "SELECT value_json FROM app_settings WHERE key = 'ai_settings';";
+            var existingJson = readCmd.ExecuteScalar() as string;
+            if (!string.IsNullOrWhiteSpace(existingJson))
+            {
+                existing = JsonSerializer.Deserialize<StoredAiSettingsRecord>(existingJson);
+            }
+        }
+
+        var nextProvider = string.IsNullOrWhiteSpace(req.Provider) ? "openai" : req.Provider.Trim().ToLowerInvariant();
+        var nextBaseUrl = string.IsNullOrWhiteSpace(req.BaseUrl) ? null : req.BaseUrl.Trim();
+        var nextOrigin = NormalizeOrigin(nextBaseUrl ?? DefaultBaseUrlForProvider(nextProvider));
+        var existingOrigin = existing is null
+            ? null
+            : existing.BoundOrigin ?? NormalizeOrigin(existing.BaseUrl ?? DefaultBaseUrlForProvider(existing.Provider));
+
+        var destinationChanged = existing is not null && (
+            !string.Equals(existing.Provider, nextProvider, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(existingOrigin, nextOrigin, StringComparison.OrdinalIgnoreCase)
+        );
+
+        string? nextSecretRef = existing?.ApiKeySecretRef;
+        if (req.ClearApiKey)
+        {
+            DeleteSecret(existing?.ApiKeySecretRef);
+            nextSecretRef = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(req.ApiKey))
+        {
+            // Store the newly provided key bound to the new provider + origin
+            if (destinationChanged)
+            {
+                DeleteSecret(existing?.ApiKeySecretRef);
+                nextSecretRef = SaveSecret(null, req.ApiKey.Trim());
+            }
+            else
+            {
+                nextSecretRef = SaveSecret(existing?.ApiKeySecretRef, req.ApiKey.Trim());
+            }
+        }
+        else if (destinationChanged)
+        {
+            // Never carry an existing secret across a provider or endpoint origin change
+            DeleteSecret(existing?.ApiKeySecretRef);
+            nextSecretRef = null;
+        }
+
+        var record = new StoredAiSettingsRecord(
+            nextProvider,
+            nextBaseUrl,
+            string.IsNullOrWhiteSpace(req.Model) ? null : req.Model.Trim(),
+            nextSecretRef,
+            nextOrigin
+        );
+
+        using var writeCmd = conn.CreateCommand();
+        writeCmd.CommandText = """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES ('ai_settings', $json, $ts)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at;
+            """;
+        writeCmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(record));
+        writeCmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
+        writeCmd.ExecuteNonQuery();
+
+        var hasKey = !string.IsNullOrWhiteSpace(nextSecretRef) && !string.IsNullOrWhiteSpace(GetSecret(nextSecretRef));
+        return new AiSettingsResponse(record.Provider, record.BaseUrl, record.Model, hasKey, record.BoundOrigin);
+    }
+
     public FileHistoryDetail? GetFileHistoryDetail(long historyId)
     {
         using var conn = Open();
@@ -275,8 +488,9 @@ public sealed class AppDatabase
         return new FileHistoryDetail(meta, content);
     }
 
-    public void SaveSchemaCache(DatabaseSchemaResponse schema)
+    public void SaveSchemaCache(DatabaseSchemaResponse schema, string? databaseOverride = null)
     {
+        var cacheKey = BuildSchemaCacheKey(schema.ConnectionId, databaseOverride ?? schema.DatabaseName);
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -288,7 +502,7 @@ public sealed class AppDatabase
                 refreshed_at = excluded.refreshed_at,
                 payload_json = excluded.payload_json;
             """;
-        cmd.Parameters.AddWithValue("$cid", schema.ConnectionId);
+        cmd.Parameters.AddWithValue("$cid", cacheKey);
         cmd.Parameters.AddWithValue("$kind", schema.Kind.ToString());
         cmd.Parameters.AddWithValue("$db", schema.DatabaseName);
         cmd.Parameters.AddWithValue("$ts", schema.RefreshedAt.ToString("O"));
@@ -296,27 +510,32 @@ public sealed class AppDatabase
         cmd.ExecuteNonQuery();
     }
 
-    public DatabaseSchemaResponse? GetCachedSchema(string connectionId)
+    public DatabaseSchemaResponse? GetCachedSchema(string connectionId, string? effectiveDatabase = null)
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT payload_json FROM schema_cache WHERE connection_id = $cid;";
-        cmd.Parameters.AddWithValue("$cid", connectionId);
+        cmd.Parameters.AddWithValue("$cid", BuildSchemaCacheKey(connectionId, effectiveDatabase));
+
         var json = cmd.ExecuteScalar() as string;
         return json is null ? null : JsonSerializer.Deserialize<DatabaseSchemaResponse>(json);
     }
 
-    public void RecordQueryRun(string queryId, string projectId, string connectionId, string? fileId, string sql, long durationMs, int rowCount, string? error)
+    private static string BuildSchemaCacheKey(string connectionId, string? databaseName)
+        => string.IsNullOrWhiteSpace(databaseName) ? connectionId : $"{connectionId}::{databaseName}";
+
+    public void RecordQueryRun(string queryId, string projectId, string connectionId, string? databaseName, string? fileId, string sql, long durationMs, int rowCount, string? error)
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO query_runs (id, project_id, connection_id, file_id, sql_text, started_at, duration_ms, row_count, error)
-            VALUES ($id, $pid, $cid, $fid, $sql, $ts, $dur, $rows, $err);
+            INSERT INTO query_runs (id, project_id, connection_id, database_name, file_id, sql_text, started_at, duration_ms, row_count, error)
+            VALUES ($id, $pid, $cid, $db, $fid, $sql, $ts, $dur, $rows, $err);
             """;
         cmd.Parameters.AddWithValue("$id", queryId);
         cmd.Parameters.AddWithValue("$pid", projectId);
         cmd.Parameters.AddWithValue("$cid", connectionId);
+        cmd.Parameters.AddWithValue("$db", (object?)databaseName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$fid", (object?)fileId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$sql", sql);
         cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
@@ -324,6 +543,40 @@ public sealed class AppDatabase
         cmd.Parameters.AddWithValue("$rows", rowCount);
         cmd.Parameters.AddWithValue("$err", (object?)error ?? DBNull.Value);
         cmd.ExecuteNonQuery();
+    }
+
+    public List<QueryRunItem> ListQueryRuns(string projectId, int limit = 100)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, project_id, connection_id, database_name, file_id, sql_text, started_at, duration_ms, row_count, error
+            FROM query_runs
+            WHERE project_id = $pid
+            ORDER BY started_at DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$pid", projectId);
+        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 500));
+
+        var list = new List<QueryRunItem>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new QueryRunItem(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.GetString(5),
+                DateTimeOffset.Parse(reader.GetString(6)),
+                reader.GetInt64(7),
+                reader.GetInt32(8),
+                reader.IsDBNull(9) ? null : reader.GetString(9)
+            ));
+        }
+        return list;
     }
 
     private static byte[] Compress(byte[] input)

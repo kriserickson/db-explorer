@@ -1,12 +1,14 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
 using DbExplorer.Engine.Models;
 using DbExplorer.Engine.Providers;
 
 namespace DbExplorer.Engine.Services;
 
-public sealed class QueryExecutionService
+public sealed partial class QueryExecutionService
 {
     private readonly ProjectService _projects;
     private readonly AppDatabase _appDb;
@@ -29,10 +31,56 @@ public sealed class QueryExecutionService
         _gridEdit = gridEdit;
     }
 
+    public bool SupportsDatabaseEnforcedReadOnly(DatabaseKind kind)
+        => _providers.Resolve(kind).SupportsDatabaseEnforcedReadOnly;
+
+    public async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenReadOnlyConnectionAsync(
+        ProjectManifest project,
+        ConnectionConfig config,
+        CancellationToken ct,
+        string? databaseOverride = null)
+    {
+        var provider = _providers.Resolve(config.Kind);
+        if (!provider.SupportsDatabaseEnforcedReadOnly)
+        {
+            throw new NotSupportedException(
+                $"Database-enforced read-only sampling is not supported for {config.Kind} connections.");
+        }
+
+        var password = _appDb.GetSecret(config.SecretRef);
+        TunnelLease? lease = null;
+        string? hostOverride = null;
+        int? portOverride = null;
+
+        if (!string.IsNullOrWhiteSpace(config.SshProfileId) && config.Kind != DatabaseKind.Sqlite)
+        {
+            var sshProfile = project.SshProfiles.FirstOrDefault(s => s.Id == config.SshProfileId)
+                ?? throw new KeyNotFoundException($"SSH profile '{config.SshProfileId}' not found.");
+            var remoteHost = config.Host ?? "127.0.0.1";
+            var remotePort = config.Port ?? provider.DefaultPort;
+            lease = await _tunnels.AcquireAsync(sshProfile, remoteHost, remotePort, ct);
+            hostOverride = lease.LocalHost;
+            portOverride = lease.LocalPort;
+        }
+
+        try
+        {
+            var conn = provider.CreateReadOnlyConnection(config, password, hostOverride, portOverride, databaseOverride);
+            await conn.OpenAsync(ct);
+            return (conn, provider, lease);
+        }
+        catch
+        {
+            lease?.Dispose();
+            throw;
+        }
+    }
+
     public async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenConnectionAsync(
         ProjectManifest project,
         ConnectionConfig config,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? databaseOverride = null)
     {
         var provider = _providers.Resolve(config.Kind);
         var password = _appDb.GetSecret(config.SecretRef);
@@ -53,7 +101,7 @@ public sealed class QueryExecutionService
 
         try
         {
-            var conn = provider.CreateConnection(config, password, hostOverride, portOverride);
+            var conn = provider.CreateConnection(config, password, hostOverride, portOverride, databaseOverride);
             await conn.OpenAsync(ct);
             return (conn, provider, lease);
         }
@@ -62,6 +110,29 @@ public sealed class QueryExecutionService
             lease?.Dispose();
             throw;
         }
+    }
+
+    public async Task<DatabaseListResponse> ListDatabasesAsync(string projectId, string connectionId, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
+            ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
+
+        var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        using (tunnel)
+        await using (conn)
+        {
+            var dbs = await provider.ListDatabasesAsync(conn, config, ct);
+            return new DatabaseListResponse(connectionId, config.Kind, dbs);
+        }
+    }
+
+    public async Task<SshTestResponse> TestSshProfileAsync(string projectId, string sshProfileId, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var profile = project.SshProfiles.FirstOrDefault(s => s.Id == sshProfileId)
+            ?? throw new KeyNotFoundException($"SSH profile '{sshProfileId}' not found.");
+        return await _tunnels.TestProfileAsync(profile, ct);
     }
 
     public async Task<ConnectionTestResponse> TestConnectionAsync(string projectId, string connectionId, CancellationToken ct)
@@ -88,24 +159,46 @@ public sealed class QueryExecutionService
         }
     }
 
-    public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct)
+    public static string? ResolveEffectiveDatabase(ConnectionConfig config, string? databaseOverride)
     {
-        if (!forceRefresh)
+        if (!string.IsNullOrWhiteSpace(databaseOverride))
         {
-            var cached = _appDb.GetCachedSchema(connectionId);
-            if (cached is not null) return cached;
+            return config.Kind is DatabaseKind.Sqlite or DatabaseKind.Firebird
+                ? Path.GetFileName(databaseOverride)
+                : databaseOverride.Trim();
         }
 
+        return config.Kind switch
+        {
+            DatabaseKind.SqlServer => string.IsNullOrWhiteSpace(config.Database) ? "master" : config.Database.Trim(),
+            DatabaseKind.Postgres => string.IsNullOrWhiteSpace(config.Database) ? "postgres" : config.Database.Trim(),
+            DatabaseKind.MySql => string.IsNullOrWhiteSpace(config.Database) ? null : config.Database.Trim(),
+            DatabaseKind.Sqlite => Path.GetFileName(config.FilePath ?? config.Database ?? "sqlite"),
+            DatabaseKind.Firebird => Path.GetFileName(config.FilePath ?? config.Database ?? "firebird"),
+            _ => config.Database
+        };
+    }
+
+    public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct, string? databaseOverride = null)
+    {
         var project = _projects.GetProject(projectId);
         var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
             ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
 
-        var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        var effectiveDb = ResolveEffectiveDatabase(config, databaseOverride);
+
+        if (!forceRefresh)
+        {
+            var cached = _appDb.GetCachedSchema(connectionId, effectiveDb);
+            if (cached is not null) return cached;
+        }
+
+        var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct, databaseOverride);
         using (tunnel)
         await using (conn)
         {
             var schema = await provider.IntrospectSchemaAsync(conn, config, ct);
-            _appDb.SaveSchemaCache(schema);
+            _appDb.SaveSchemaCache(schema, effectiveDb ?? schema.DatabaseName);
             return schema;
         }
     }
@@ -116,21 +209,21 @@ public sealed class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
             ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
 
-        // Auto-snapshot SQL file on execution so the user can always revert to any executed query!
         if (!string.IsNullOrWhiteSpace(req.FileId))
         {
             _appDb.RecordFileSnapshot(req.ProjectId, req.FileId, req.Sql, "execute");
         }
 
-        var queryId = $"q_{Guid.NewGuid():N}";
+        var effectiveDb = ResolveEffectiveDatabase(config, req.Database);
+        var queryId = string.IsNullOrWhiteSpace(req.QueryId) ? $"q_{Guid.NewGuid():N}" : req.QueryId;
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(httpCt);
         _activeQueries[queryId] = linkedCts;
         var sw = Stopwatch.StartNew();
 
         try
         {
-            var cachedSchema = _appDb.GetCachedSchema(config.Id);
-            var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, linkedCts.Token);
+            var cachedSchema = _appDb.GetCachedSchema(config.Id, effectiveDb);
+            var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, linkedCts.Token, req.Database);
             using (tunnel)
             await using (conn)
             {
@@ -139,57 +232,120 @@ public sealed class QueryExecutionService
                     try
                     {
                         cachedSchema = await provider.IntrospectSchemaAsync(conn, config, linkedCts.Token);
-                        _appDb.SaveSchemaCache(cachedSchema);
+                        _appDb.SaveSchemaCache(cachedSchema, effectiveDb ?? cachedSchema.DatabaseName);
                     }
                     catch { /* Schema cache warm-up is best-effort */ }
                 }
 
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = req.Sql;
-                cmd.CommandTimeout = 60;
+                var batches = config.Kind == DatabaseKind.SqlServer
+                    ? SplitSqlServerGoBatches(req.Sql)
+                    : [req.Sql];
 
-                await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, linkedCts.Token);
-                var columns = ReadColumns(reader);
-                var rows = new List<object?[]>();
-                var truncated = false;
+                var nonEmptyBatches = batches.Select(b => b.Trim()).Where(b => !string.IsNullOrEmpty(b)).ToList();
+                var resultSets = new List<QueryResultSet>();
+                var totalRows = 0;
+                var totalAffected = 0;
                 var maxRows = Math.Clamp(req.MaxRows, 1, 50_000);
 
-                while (await reader.ReadAsync(linkedCts.Token))
+                foreach (var trimmedBatch in nonEmptyBatches)
                 {
-                    if (rows.Count >= maxRows)
-                    {
-                        truncated = true;
-                        break;
-                    }
+                    var batchStatements = SplitTopLevelStatements(trimmedBatch);
+                    var isSingleStatement = batchStatements.Count == 1;
 
-                    var row = new object?[reader.FieldCount];
-                    for (var i = 0; i < reader.FieldCount; i++)
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = trimmedBatch;
+                    cmd.CommandTimeout = 60;
+
+                    await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, linkedCts.Token);
+                    do
                     {
-                        var val = reader.IsDBNull(i) ? null : reader.GetValue(i);
-                        row[i] = NormalizeCellValue(val);
+                        var columns = ReadColumns(reader);
+                        if (columns.Count == 0) continue;
+
+                        var rows = new List<object?[]>();
+                        var truncated = false;
+
+                        while (await reader.ReadAsync(linkedCts.Token))
+                        {
+                            if (rows.Count >= maxRows)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            var row = new object?[reader.FieldCount];
+                            for (var i = 0; i < reader.FieldCount; i++)
+                            {
+                                var val = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                                row[i] = NormalizeCellValue(val);
+                            }
+                            rows.Add(row);
+                        }
+
+                        var idx = resultSets.Count;
+                        var editability = _gridEdit.AnalyzeEditability(
+                            isSingleStatement ? batchStatements[0] : trimmedBatch,
+                            columns,
+                            cachedSchema,
+                            config.Kind,
+                            isSingleStatement);
+
+                        resultSets.Add(new QueryResultSet(
+                            idx,
+                            $"Result {idx + 1}",
+                            columns,
+                            rows,
+                            0,
+                            truncated,
+                            editability
+                        ));
+                        totalRows += rows.Count;
                     }
-                    rows.Add(row);
+                    while (await reader.NextResultAsync(linkedCts.Token));
+
+                    // Read RecordsAffected once per batch after draining all result sets (avoids double-counting cumulative counts)
+                    if (reader.RecordsAffected > 0)
+                    {
+                        totalAffected += reader.RecordsAffected;
+                    }
                 }
 
                 sw.Stop();
-                var editability = _gridEdit.AnalyzeEditability(req.Sql, columns, cachedSchema);
-                _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, req.FileId, req.Sql, sw.ElapsedMilliseconds, rows.Count, null);
+                var safeToRefresh =
+                    nonEmptyBatches.Count == 1 &&
+                    resultSets.Count == 1 &&
+                    IsSingleReadOnlySelect(nonEmptyBatches[0]);
+
+                var primary = resultSets.FirstOrDefault() ?? new QueryResultSet(
+                    0,
+                    "Result 1",
+                    [],
+                    [],
+                    totalAffected,
+                    false,
+                    new EditabilityReport(false, "Statement executed with no result set.", null, null, [], [])
+                );
+
+                _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, effectiveDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, totalRows, null);
 
                 return new ExecuteQueryResponse(
                     queryId,
-                    columns,
-                    rows,
-                    reader.RecordsAffected,
+                    primary.Columns,
+                    primary.Rows,
+                    totalAffected,
                     sw.ElapsedMilliseconds,
-                    truncated,
-                    editability
+                    primary.Truncated,
+                    primary.Editability,
+                    null,
+                    resultSets,
+                    safeToRefresh
                 );
             }
         }
         catch (Exception ex)
         {
             sw.Stop();
-            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, req.FileId, req.Sql, sw.ElapsedMilliseconds, 0, ex.Message);
+            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, effectiveDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, 0, ex.Message);
             return new ExecuteQueryResponse(
                 queryId,
                 [],
@@ -198,7 +354,9 @@ public sealed class QueryExecutionService
                 sw.ElapsedMilliseconds,
                 false,
                 new EditabilityReport(false, ex.Message, null, null, [], []),
-                ex.Message
+                ex.Message,
+                null,
+                false
             );
         }
         finally
@@ -230,7 +388,7 @@ public sealed class QueryExecutionService
             return new GridApplyResponse(false, 0, stmts);
         }
 
-        var (conn, resolvedProvider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        var (conn, resolvedProvider, tunnel) = await OpenConnectionAsync(project, config, ct, req.Database);
         using (tunnel)
         await using (conn)
         {
@@ -290,4 +448,254 @@ public sealed class QueryExecutionService
         Guid g => g.ToString(),
         _ => value
     };
+
+    /// <summary>
+    /// Splits T-SQL scripts on standalone GO lines only when outside string literals,
+    /// quoted/bracketed identifiers, and single-line or nested block comments.
+    /// </summary>
+    public static List<string> SplitSqlServerGoBatches(string sql)
+    {
+        var batches = new List<string>();
+        var current = new StringBuilder();
+        var inSingleQuote = false;
+        var inDoubleQuote = false;
+        var inBracket = false;
+        var blockCommentDepth = 0;
+
+        var lines = sql.Split(["\r\n", "\n"], StringSplitOptions.None);
+        foreach (var line in lines)
+        {
+            var neutralAtLineStart = !inSingleQuote && !inDoubleQuote && !inBracket && blockCommentDepth == 0;
+            if (neutralAtLineStart && IsStandaloneGoLine(line))
+            {
+                if (current.Length > 0)
+                {
+                    batches.Add(current.ToString());
+                    current.Clear();
+                }
+                continue;
+            }
+
+            // Advance lexical state across the line
+            for (var i = 0; i < line.Length; i++)
+            {
+                var ch = line[i];
+                var next = i + 1 < line.Length ? line[i + 1] : '\0';
+
+                if (blockCommentDepth > 0)
+                {
+                    if (ch == '/' && next == '*') { blockCommentDepth++; i++; }
+                    else if (ch == '*' && next == '/') { blockCommentDepth--; i++; }
+                    continue;
+                }
+
+                if (inSingleQuote)
+                {
+                    if (ch == '\'' && next == '\'') { i++; continue; }
+                    if (ch == '\'') inSingleQuote = false;
+                    continue;
+                }
+
+                if (inDoubleQuote)
+                {
+                    if (ch == '"' && next == '"') { i++; continue; }
+                    if (ch == '"') inDoubleQuote = false;
+                    continue;
+                }
+
+                if (inBracket)
+                {
+                    if (ch == ']' && next == ']') { i++; continue; }
+                    if (ch == ']') inBracket = false;
+                    continue;
+                }
+
+                if (ch == '-' && next == '-') break; // rest of line is comment
+                if (ch == '/' && next == '*') { blockCommentDepth++; i++; continue; }
+                if (ch == '\'') { inSingleQuote = true; continue; }
+                if (ch == '"') { inDoubleQuote = true; continue; }
+                if (ch == '[') { inBracket = true; continue; }
+            }
+
+            current.AppendLine(line);
+        }
+
+        if (current.Length > 0)
+        {
+            batches.Add(current.ToString());
+        }
+
+        return batches.Count > 0 ? batches : [sql];
+    }
+
+    private static bool IsStandaloneGoLine(string line)
+    {
+        var span = line.AsSpan().TrimStart();
+        if (span.Length < 2) return false;
+        if (!span[..2].Equals("GO", StringComparison.OrdinalIgnoreCase)) return false;
+        var rest = span[2..];
+        if (rest.Length == 0) return true;
+        if (!char.IsWhiteSpace(rest[0]) && rest[0] != ';') return false;
+        var afterWs = rest.TrimStart();
+        if (afterWs.Length == 0) return true;
+        if (afterWs.StartsWith("--")) return true;
+        if (afterWs.Length == 1 && afterWs[0] == ';') return true;
+        return false;
+    }
+
+    public static List<string> SplitTopLevelStatements(string sql)
+    {
+        var statements = new List<string>();
+        var current = new StringBuilder();
+        var inSingleQuote = false;
+        var inDoubleQuote = false;
+        var inBracket = false;
+        var inBacktick = false;
+        var inLineComment = false;
+        var blockCommentDepth = 0;
+
+        for (var i = 0; i < sql.Length; i++)
+        {
+            var ch = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+
+            if (inLineComment)
+            {
+                current.Append(ch);
+                if (ch == '\n') inLineComment = false;
+                continue;
+            }
+
+            if (blockCommentDepth > 0)
+            {
+                current.Append(ch);
+                if (ch == '/' && next == '*') { current.Append(next); blockCommentDepth++; i++; }
+                else if (ch == '*' && next == '/') { current.Append(next); blockCommentDepth--; i++; }
+                continue;
+            }
+
+            if (inSingleQuote)
+            {
+                current.Append(ch);
+                if (ch == '\'' && next == '\'') { current.Append(next); i++; }
+                else if (ch == '\'') inSingleQuote = false;
+                continue;
+            }
+
+            if (inDoubleQuote)
+            {
+                current.Append(ch);
+                if (ch == '"' && next == '"') { current.Append(next); i++; }
+                else if (ch == '"') inDoubleQuote = false;
+                continue;
+            }
+
+            if (inBracket)
+            {
+                current.Append(ch);
+                if (ch == ']' && next == ']') { current.Append(next); i++; }
+                else if (ch == ']') inBracket = false;
+                continue;
+            }
+
+            if (inBacktick)
+            {
+                current.Append(ch);
+                if (ch == '`' && next == '`') { current.Append(next); i++; }
+                else if (ch == '`') inBacktick = false;
+                continue;
+            }
+
+            if (ch == '-' && next == '-') { inLineComment = true; current.Append(ch); continue; }
+            if (ch == '/' && next == '*') { blockCommentDepth++; current.Append(ch); current.Append(next); i++; continue; }
+            if (ch == '\'') { inSingleQuote = true; current.Append(ch); continue; }
+            if (ch == '"') { inDoubleQuote = true; current.Append(ch); continue; }
+            if (ch == '[') { inBracket = true; current.Append(ch); continue; }
+            if (ch == '`') { inBacktick = true; current.Append(ch); continue; }
+
+            if (ch == ';')
+            {
+                var trimmed = current.ToString().Trim();
+                if (!string.IsNullOrEmpty(trimmed) && !IsCommentsOnly(trimmed))
+                {
+                    statements.Add(trimmed);
+                }
+                current.Clear();
+                continue;
+            }
+
+            current.Append(ch);
+        }
+
+        var tail = current.ToString().Trim();
+        if (!string.IsNullOrEmpty(tail) && !IsCommentsOnly(tail))
+        {
+            statements.Add(tail);
+        }
+
+        return statements;
+    }
+
+    public static bool IsSingleReadOnlySelect(string batchSql)
+    {
+        var statements = SplitTopLevelStatements(batchSql);
+        if (statements.Count != 1) return false;
+
+        var stripped = StripCommentsAndLiterals(statements[0]).TrimStart();
+        if (!stripped.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)) return false;
+        if (stripped.Length > 6 && char.IsLetterOrDigit(stripped[6])) return false;
+
+        return !WriteOrDdlKeywordRegex().IsMatch(stripped);
+    }
+
+    private static bool IsCommentsOnly(string sql)
+    {
+        var withoutBlock = BlockCommentRegex().Replace(sql, " ");
+        var withoutLine = LineCommentRegex().Replace(withoutBlock, " ");
+        return string.IsNullOrWhiteSpace(withoutLine);
+    }
+
+    private static string StripCommentsAndLiterals(string sql)
+    {
+        var sb = new StringBuilder(sql.Length);
+        var inSingle = false;
+        var inLine = false;
+        var blockDepth = 0;
+
+        for (var i = 0; i < sql.Length; i++)
+        {
+            var ch = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+
+            if (inLine) { if (ch == '\n') { inLine = false; sb.Append(' '); } continue; }
+            if (blockDepth > 0)
+            {
+                if (ch == '/' && next == '*') { blockDepth++; i++; }
+                else if (ch == '*' && next == '/') { blockDepth--; i++; sb.Append(' '); }
+                continue;
+            }
+            if (inSingle)
+            {
+                if (ch == '\'' && next == '\'') { i++; continue; }
+                if (ch == '\'') { inSingle = false; sb.Append(' '); }
+                continue;
+            }
+
+            if (ch == '-' && next == '-') { inLine = true; i++; continue; }
+            if (ch == '/' && next == '*') { blockDepth++; i++; continue; }
+            if (ch == '\'') { inSingle = true; continue; }
+            sb.Append(ch);
+        }
+
+        return sb.ToString();
+    }
+
+    [GeneratedRegex(@"/\*[\s\S]*?\*/")]
+    private static partial Regex BlockCommentRegex();
+
+    [GeneratedRegex(@"--[^\r\n]*")]
+    private static partial Regex LineCommentRegex();
+
+    [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|EXEC|EXECUTE|CALL|INTO)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex WriteOrDdlKeywordRegex();
 }

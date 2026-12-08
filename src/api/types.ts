@@ -42,6 +42,7 @@ export interface SqlFileEntry {
   id: string;
   displayName: string;
   relativePath: string;
+  folder?: string | null;
   description?: string | null;
   tags: string[];
   defaultConnectionId?: string | null;
@@ -102,6 +103,7 @@ export interface SchemaTableInfo {
   objectType: 'TABLE' | 'VIEW' | string;
   columns: SchemaColumnInfo[];
   foreignKeys: SchemaForeignKeyInfo[];
+  hasRowId?: boolean;
 }
 
 export interface DatabaseSchemaResponse {
@@ -135,6 +137,16 @@ export interface EditabilityReport {
   editableColumns: string[];
 }
 
+export interface QueryResultSet {
+  index: number;
+  label: string;
+  columns: ResultColumnInfo[];
+  rows: (unknown | null)[][];
+  rowsAffected: number;
+  truncated: boolean;
+  editability: EditabilityReport;
+}
+
 export interface ExecuteQueryResponse {
   queryId: string;
   columns: ResultColumnInfo[];
@@ -143,6 +155,21 @@ export interface ExecuteQueryResponse {
   durationMs: number;
   truncated: boolean;
   editability: EditabilityReport;
+  error?: string | null;
+  resultSets?: QueryResultSet[] | null;
+  safeToRefresh?: boolean;
+}
+
+export interface QueryRunItem {
+  id: string;
+  projectId: string;
+  connectionId: string;
+  databaseName?: string | null;
+  fileId?: string | null;
+  sqlText: string;
+  startedAt: string;
+  durationMs: number;
+  rowCount: number;
   error?: string | null;
 }
 
@@ -160,6 +187,7 @@ export interface GridChangesetRequest {
   updates: GridRowUpdate[];
   inserts: Record<string, unknown>[];
   deletes: Record<string, unknown>[];
+  database?: string | null;
 }
 
 export interface GeneratedStatement {
@@ -180,10 +208,49 @@ export interface AiChatMessage {
 }
 
 export interface AiProviderSettings {
-  provider: 'openai' | 'ollama' | 'custom';
+  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama' | 'custom';
   baseUrl?: string;
   model?: string;
   apiKey?: string;
+}
+
+export interface AiSettingsResponse {
+  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama' | 'custom' | string;
+  baseUrl?: string | null;
+  model?: string | null;
+  hasApiKey: boolean;
+  boundOrigin?: string | null;
+}
+
+export interface UpdateAiSettingsRequest {
+  provider: string;
+  baseUrl?: string | null;
+  model?: string | null;
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+}
+
+export interface AiToolTrace {
+  toolName: string;
+  argumentsSummary: string;
+  resultSummary: string;
+}
+
+export interface AiSamplingApprovalRequest {
+  approvalId: string;
+  sql: string;
+  reason: string;
+  connectionId: string;
+  database?: string | null;
+  targetSummary: string;
+}
+
+export interface AiApprovalResultResponse {
+  approvalId: string;
+  approved: boolean;
+  columns?: string[] | null;
+  rows?: (unknown | null)[][] | null;
+  error?: string | null;
 }
 
 export interface AiChatResponse {
@@ -192,6 +259,14 @@ export interface AiChatResponse {
   contextUsed: string[];
   exposureMode: AiExposureMode;
   usedLocalFallback: boolean;
+  toolTraces?: AiToolTrace[] | null;
+  pendingApproval?: AiSamplingApprovalRequest | null;
+  pendingApprovals?: AiSamplingApprovalRequest[] | null;
+}
+
+export interface PruneHistoryResponse {
+  deletedCount: number;
+  remainingCount: number;
 }
 
 export interface ConnectionTestResponse {
@@ -199,4 +274,16 @@ export interface ConnectionTestResponse {
   message: string;
   latencyMs: number;
   serverVersion?: string | null;
+}
+
+export interface DatabaseListResponse {
+  connectionId: string;
+  kind: DatabaseKind;
+  databases: string[];
+}
+
+export interface SshTestResponse {
+  success: boolean;
+  message: string;
+  latencyMs: number;
 }

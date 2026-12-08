@@ -71,6 +71,7 @@ public sealed record SqlFileEntry
     public required string Id { get; init; }
     public required string DisplayName { get; init; }
     public required string RelativePath { get; init; }
+    public string? Folder { get; init; }
     public string? Description { get; init; }
     public List<string> Tags { get; init; } = [];
     public string? DefaultConnectionId { get; init; }
@@ -89,10 +90,36 @@ public sealed record ProjectManifest
 }
 
 public sealed record CreateProjectRequest(string Name, string RootPath, bool SeedSample = false);
-public sealed record CreateSqlFileRequest(string DisplayName, string? RelativePath, string? InitialContent, string? DefaultConnectionId);
-public sealed record UpdateSqlFileRequest(string Content, string? DisplayName = null, string? DefaultConnectionId = null, string Trigger = "save", string? Label = null);
+public sealed record UpdateProjectRequest(string Name);
+public sealed record CreateSqlFileRequest(
+    string DisplayName,
+    string? RelativePath = null,
+    string? InitialContent = null,
+    string? DefaultConnectionId = null,
+    string? DefaultDatabase = null,
+    string? Folder = null,
+    List<string>? Tags = null
+);
+public sealed record UpdateSqlFileRequest(
+    string Content,
+    string? DisplayName = null,
+    string? DefaultConnectionId = null,
+    string? DefaultDatabase = null,
+    string Trigger = "save",
+    string? Label = null
+);
+public sealed record UpdateSqlFileMetaRequest(
+    string? DisplayName = null,
+    string? Folder = null,
+    string? Description = null,
+    List<string>? Tags = null,
+    string? DefaultConnectionId = null,
+    string? DefaultDatabase = null
+);
 public sealed record UpsertConnectionRequest(ConnectionConfig Connection, string? Password);
 public sealed record UpsertSshProfileRequest(SshProfile Profile, string? Secret);
+public sealed record DatabaseListResponse(string ConnectionId, DatabaseKind Kind, List<string> Databases);
+public sealed record SshTestResponse(bool Success, string Message, long LatencyMs);
 
 public sealed record SqlFileContentResponse(SqlFileEntry File, string Content);
 
@@ -134,7 +161,8 @@ public sealed record SchemaTableInfo(
     string Name,
     string ObjectType, // TABLE | VIEW
     List<SchemaColumnInfo> Columns,
-    List<SchemaForeignKeyInfo> ForeignKeys
+    List<SchemaForeignKeyInfo> ForeignKeys,
+    bool HasRowId = true
 );
 
 public sealed record DatabaseSchemaResponse(
@@ -173,7 +201,19 @@ public sealed record ExecuteQueryRequest(
     string ConnectionId,
     string Sql,
     string? FileId = null,
-    int MaxRows = 1000
+    int MaxRows = 1000,
+    string? Database = null,
+    string? QueryId = null
+);
+
+public sealed record QueryResultSet(
+    int Index,
+    string Label,
+    List<ResultColumnInfo> Columns,
+    List<object?[]> Rows,
+    int RowsAffected,
+    bool Truncated,
+    EditabilityReport Editability
 );
 
 public sealed record ExecuteQueryResponse(
@@ -184,7 +224,22 @@ public sealed record ExecuteQueryResponse(
     long DurationMs,
     bool Truncated,
     EditabilityReport Editability,
-    string? Error = null
+    string? Error = null,
+    List<QueryResultSet>? ResultSets = null,
+    bool SafeToRefresh = false
+);
+
+public sealed record QueryRunItem(
+    string Id,
+    string ProjectId,
+    string ConnectionId,
+    string? DatabaseName,
+    string? FileId,
+    string SqlText,
+    DateTimeOffset StartedAt,
+    long DurationMs,
+    int RowCount,
+    string? Error
 );
 
 public sealed record GridRowUpdate(
@@ -200,7 +255,8 @@ public sealed record GridChangesetRequest(
     List<string> KeyColumns,
     List<GridRowUpdate> Updates,
     List<Dictionary<string, object?>> Inserts,
-    List<Dictionary<string, object?>> Deletes
+    List<Dictionary<string, object?>> Deletes,
+    string? Database = null
 );
 
 public sealed record GeneratedStatement(string Sql, Dictionary<string, object?> Parameters);
@@ -221,14 +277,56 @@ public sealed record AiChatRequest(
     string? LastError,
     AiExposureMode ExposureMode,
     List<AiChatMessage> Messages,
-    AiProviderSettings? ProviderSettings = null
+    AiProviderSettings? ProviderSettings = null,
+    string? Database = null
 );
 
 public sealed record AiProviderSettings(
-    string Provider, // openai | anthropic | ollama | custom
+    string Provider, // openai | anthropic | gemini | ollama | custom
     string? BaseUrl,
     string? Model,
     string? ApiKey
+);
+
+public sealed record AiSettingsResponse(
+    string Provider,
+    string? BaseUrl,
+    string? Model,
+    bool HasApiKey,
+    string? BoundOrigin = null
+);
+
+public sealed record UpdateAiSettingsRequest(
+    string Provider,
+    string? BaseUrl,
+    string? Model,
+    string? ApiKey = null,
+    bool ClearApiKey = false
+);
+
+public sealed record AiToolTrace(
+    string ToolName,
+    string ArgumentsSummary,
+    string ResultSummary
+);
+
+public sealed record AiSamplingApprovalRequest(
+    string ApprovalId,
+    string Sql,
+    string Reason,
+    string ConnectionId,
+    string? Database,
+    string TargetSummary
+);
+
+public sealed record AiApprovalDecisionRequest(bool Approved);
+
+public sealed record AiApprovalResultResponse(
+    string ApprovalId,
+    bool Approved,
+    List<string>? Columns = null,
+    List<object?[]>? Rows = null,
+    string? Error = null
 );
 
 public sealed record AiChatResponse(
@@ -236,7 +334,14 @@ public sealed record AiChatResponse(
     string? SuggestedSql,
     List<string> ContextUsed,
     AiExposureMode ExposureMode,
-    bool UsedLocalFallback
+    bool UsedLocalFallback,
+    List<AiToolTrace>? ToolTraces = null,
+    AiSamplingApprovalRequest? PendingApproval = null,
+    List<AiSamplingApprovalRequest>? PendingApprovals = null
 );
+
+public sealed record CreateCheckpointRequest(string Content, string Label);
+public sealed record RevertSqlFileRequest(string? CurrentBufferContent = null);
+public sealed record PruneHistoryResponse(int DeletedCount, int RemainingCount);
 
 public sealed record ConnectionTestResponse(bool Success, string Message, long LatencyMs, string? ServerVersion = null);

@@ -1,10 +1,15 @@
 import type {
+  AiApprovalResultResponse,
   AiChatMessage,
   AiChatResponse,
   AiExposureMode,
   AiProviderSettings,
+  AiSamplingApprovalRequest,
+  AiSettingsResponse,
+  AiToolTrace,
   ConnectionConfig,
   ConnectionTestResponse,
+  DatabaseListResponse,
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
   FileHistoryDetail,
@@ -12,8 +17,13 @@ import type {
   GridApplyResponse,
   GridChangesetRequest,
   ProjectManifest,
+  PruneHistoryResponse,
+  QueryRunItem,
   SqlFileContentResponse,
+  SqlFileEntry,
   SshProfile,
+  SshTestResponse,
+  UpdateAiSettingsRequest,
 } from './types';
 
 interface EngineConn {
@@ -26,12 +36,10 @@ let cachedEngine: Promise<EngineConn> | null = null;
 async function resolveEngine(): Promise<EngineConn> {
   if (!cachedEngine) {
     cachedEngine = (async () => {
-      // When hosted inside Tauri, fetch ephemeral sidecar URL + Bearer token over IPC
       if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
         const { invoke } = await import('@tauri-apps/api/core');
         return invoke<EngineConn>('get_engine_connection');
       }
-      // In standalone Vite dev mode, proxy /api -> http://127.0.0.1:5142
       return { baseUrl: '' };
     })();
   }
@@ -51,7 +59,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${engine.baseUrl}${path}`, { ...init, headers });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    let message = text || `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      if (parsed.error) message = parsed.error;
+      else if (parsed.message) message = parsed.message;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message);
+  }
+  if (res.status === 204) {
+    return undefined as T;
   }
   return res.json() as Promise<T>;
 }
@@ -59,22 +78,36 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => request<{ status: string; engine: string; runtime: string }>('/api/health'),
 
+  // Projects
   listProjects: () => request<ProjectManifest[]>('/api/projects'),
   createProject: (name: string, rootPath: string, seedSample = false) =>
     request<ProjectManifest>('/api/projects', {
       method: 'POST',
       body: JSON.stringify({ name, rootPath, seedSample }),
     }),
+  updateProject: (projectId: string, name: string) =>
+    request<ProjectManifest>(`/api/projects/${projectId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ name }),
+    }),
+  deleteProject: (projectId: string) =>
+    request<void>(`/api/projects/${projectId}`, { method: 'DELETE' }),
 
+  // Named SQL Files
   createSqlFile: (
     projectId: string,
-    displayName: string,
-    defaultConnectionId?: string | null,
-    initialContent?: string
+    payload: {
+      displayName: string;
+      defaultConnectionId?: string | null;
+      defaultDatabase?: string | null;
+      initialContent?: string;
+      folder?: string | null;
+      tags?: string[];
+    }
   ) =>
     request<SqlFileContentResponse>(`/api/projects/${projectId}/files`, {
       method: 'POST',
-      body: JSON.stringify({ displayName, defaultConnectionId, initialContent }),
+      body: JSON.stringify(payload),
     }),
 
   getSqlFile: (projectId: string, fileId: string) =>
@@ -84,28 +117,73 @@ export const api = {
     projectId: string,
     fileId: string,
     content: string,
-    opts?: { displayName?: string; defaultConnectionId?: string | null; trigger?: string; label?: string }
+    opts?: {
+      displayName?: string;
+      defaultConnectionId?: string | null;
+      defaultDatabase?: string | null;
+      trigger?: string;
+      label?: string;
+    }
   ) =>
     request<SqlFileContentResponse>(`/api/projects/${projectId}/files/${fileId}`, {
       method: 'PUT',
       body: JSON.stringify({ content, ...opts }),
     }),
 
+  updateSqlFileMeta: (
+    projectId: string,
+    fileId: string,
+    meta: {
+      displayName?: string;
+      folder?: string | null;
+      description?: string | null;
+      tags?: string[];
+      defaultConnectionId?: string | null;
+      defaultDatabase?: string | null;
+    }
+  ) =>
+    request<SqlFileEntry>(`/api/projects/${projectId}/files/${fileId}/meta`, {
+      method: 'PATCH',
+      body: JSON.stringify(meta),
+    }),
+
+  deleteSqlFile: (projectId: string, fileId: string, deleteFromDisk = false) =>
+    request<void>(`/api/projects/${projectId}/files/${fileId}?deleteFromDisk=${deleteFromDisk}`, {
+      method: 'DELETE',
+    }),
+
+  // File History
   listFileHistory: (projectId: string, fileId: string) =>
     request<FileHistoryItem[]>(`/api/projects/${projectId}/files/${fileId}/history`),
 
   getHistoryDetail: (historyId: number) => request<FileHistoryDetail>(`/api/history/${historyId}`),
 
-  revertSqlFile: (projectId: string, fileId: string, historyId: number) =>
+  revertSqlFile: (projectId: string, fileId: string, historyId: number, currentBufferContent?: string) =>
     request<SqlFileContentResponse>(`/api/projects/${projectId}/files/${fileId}/revert/${historyId}`, {
       method: 'POST',
+      body: JSON.stringify({ currentBufferContent: currentBufferContent ?? null }),
     }),
 
+  createCheckpoint: (projectId: string, fileId: string, content: string, label: string) =>
+    request<FileHistoryItem>(`/api/projects/${projectId}/files/${fileId}/checkpoints`, {
+      method: 'POST',
+      body: JSON.stringify({ content, label }),
+    }),
+
+  pruneFileHistory: (projectId: string, fileId: string, keep = 50) =>
+    request<PruneHistoryResponse>(`/api/projects/${projectId}/files/${fileId}/history/prune?keep=${keep}`, {
+      method: 'DELETE',
+    }),
+
+  // Connections & SSH Profiles
   upsertConnection: (projectId: string, connection: ConnectionConfig, password?: string) =>
     request<ConnectionConfig>(`/api/projects/${projectId}/connections`, {
       method: 'POST',
       body: JSON.stringify({ connection, password }),
     }),
+
+  deleteConnection: (projectId: string, connectionId: string) =>
+    request<void>(`/api/projects/${projectId}/connections/${connectionId}`, { method: 'DELETE' }),
 
   upsertSshProfile: (projectId: string, profile: SshProfile, secret?: string) =>
     request<SshProfile>(`/api/projects/${projectId}/ssh-profiles`, {
@@ -113,24 +191,47 @@ export const api = {
       body: JSON.stringify({ profile, secret }),
     }),
 
+  deleteSshProfile: (projectId: string, sshProfileId: string) =>
+    request<void>(`/api/projects/${projectId}/ssh-profiles/${sshProfileId}`, { method: 'DELETE' }),
+
+  testSshProfile: (projectId: string, sshProfileId: string) =>
+    request<SshTestResponse>(`/api/projects/${projectId}/ssh-profiles/${sshProfileId}/test`, { method: 'POST' }),
+
   testConnection: (projectId: string, connectionId: string) =>
     request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/${connectionId}/test`, {
       method: 'POST',
     }),
 
-  getSchema: (projectId: string, connectionId: string, refresh = false) =>
-    request<DatabaseSchemaResponse>(
-      `/api/projects/${projectId}/connections/${connectionId}/schema?refresh=${refresh}`
-    ),
+  listDatabases: (projectId: string, connectionId: string) =>
+    request<DatabaseListResponse>(`/api/projects/${projectId}/connections/${connectionId}/databases`),
 
-  executeQuery: (projectId: string, connectionId: string, sql: string, fileId?: string | null) =>
+  getSchema: (projectId: string, connectionId: string, refresh = false, database?: string | null) => {
+    const params = new URLSearchParams({ refresh: String(refresh) });
+    if (database) params.set('database', database);
+    return request<DatabaseSchemaResponse>(
+      `/api/projects/${projectId}/connections/${connectionId}/schema?${params.toString()}`
+    );
+  },
+
+  // Queries & Editable Grid
+  executeQuery: (
+    projectId: string,
+    connectionId: string,
+    sql: string,
+    fileId?: string | null,
+    database?: string | null,
+    queryId?: string
+  ) =>
     request<ExecuteQueryResponse>('/api/queries/execute', {
       method: 'POST',
-      body: JSON.stringify({ projectId, connectionId, sql, fileId }),
+      body: JSON.stringify({ projectId, connectionId, sql, fileId, database, queryId }),
     }),
 
   cancelQuery: (queryId: string) =>
     request<{ cancelled: boolean }>(`/api/queries/${queryId}/cancel`, { method: 'POST' }),
+
+  listQueryRuns: (projectId: string, limit = 100) =>
+    request<QueryRunItem[]>(`/api/projects/${projectId}/query-runs?limit=${limit}`),
 
   previewGridChanges: (changeset: GridChangesetRequest) =>
     request<GridApplyResponse>('/api/grid/preview', {
@@ -144,9 +245,25 @@ export const api = {
       body: JSON.stringify(changeset),
     }),
 
+  // AI Assistant
+  getAiSettings: () => request<AiSettingsResponse>('/api/ai/settings'),
+
+  saveAiSettings: (payload: UpdateAiSettingsRequest) =>
+    request<AiSettingsResponse>('/api/ai/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  resolveAiApproval: (approvalId: string, approved: boolean) =>
+    request<AiApprovalResultResponse>(`/api/ai/approvals/${approvalId}`, {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    }),
+
   aiChat: (payload: {
     projectId: string;
     connectionId?: string | null;
+    database?: string | null;
     activeSql?: string;
     lastError?: string | null;
     exposureMode: AiExposureMode;
@@ -157,4 +274,85 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  streamAiChat: async (
+    payload: {
+      projectId: string;
+      connectionId?: string | null;
+      database?: string | null;
+      activeSql?: string;
+      lastError?: string | null;
+      exposureMode: AiExposureMode;
+      messages: AiChatMessage[];
+      providerSettings?: AiProviderSettings;
+    },
+    handlers: {
+      onContext?: (contextUsed: string[]) => void;
+      onTool?: (trace: AiToolTrace) => void;
+      onDelta?: (text: string) => void;
+      onApprovalRequired?: (req: AiSamplingApprovalRequest) => void;
+      onDone?: (res: AiChatResponse) => void;
+      onError?: (message: string) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const engine = await resolveEngine();
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (engine.sessionToken) {
+      headers.set('Authorization', `Bearer ${engine.sessionToken}`);
+    }
+
+    const res = await fetch(`${engine.baseUrl}/api/ai/chat/stream`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const text = await res.text();
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    const dispatchBlock = (block: string) => {
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) eventName = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
+      }
+      if (dataLines.length === 0) return;
+      const rawJson = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (eventName === 'context') handlers.onContext?.(parsed.contextUsed ?? []);
+        else if (eventName === 'tool') handlers.onTool?.(parsed as AiToolTrace);
+        else if (eventName === 'delta') handlers.onDelta?.(String(parsed.text ?? ''));
+        else if (eventName === 'approval_required') handlers.onApprovalRequired?.(parsed as AiSamplingApprovalRequest);
+        else if (eventName === 'done') handlers.onDone?.(parsed as AiChatResponse);
+        else if (eventName === 'error') handlers.onError?.(String(parsed.message ?? 'Stream error'));
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const part of parts) {
+        if (part.trim()) dispatchBlock(part);
+      }
+    }
+
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+  },
 };

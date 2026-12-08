@@ -8,8 +8,13 @@ public sealed class SqlServerProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.SqlServer;
     public int DefaultPort => 1433;
+    // Standalone SQL Server & LocalDB do not enforce session-level READ ONLY transactions on writable logins
+    public bool SupportsDatabaseEnforcedReadOnly => false;
 
-    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride)
+    public Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+        => throw new NotSupportedException("Database-enforced read-only sampling is disabled for SQL Server on writable connections.");
+
+    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {
         var host = hostOverride ?? config.Host ?? "(localdb)\\MSSQLLocalDB";
         var isLocalDbOrNamedPipe = host.StartsWith("(localdb)", StringComparison.OrdinalIgnoreCase)
@@ -23,7 +28,7 @@ public sealed class SqlServerProvider : IDatabaseProvider
         var builder = new SqlConnectionStringBuilder
         {
             DataSource = dataSource,
-            InitialCatalog = config.Database ?? string.Empty,
+            InitialCatalog = databaseOverride ?? config.Database ?? string.Empty,
             Encrypt = config.Encrypt,
             TrustServerCertificate = config.TrustServerCertificate,
             ConnectTimeout = 15
@@ -55,6 +60,19 @@ public sealed class SqlServerProvider : IDatabaseProvider
         }
 
         return new SqlConnection(builder.ConnectionString);
+    }
+
+    public async Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        var list = new List<string>();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT name FROM sys.databases WHERE state = 0 ORDER BY name;";
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            list.Add(reader.GetString(0));
+        }
+        return list;
     }
 
     public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
@@ -152,7 +170,7 @@ public sealed class SqlServerProvider : IDatabaseProvider
         return new DatabaseSchemaResponse(
             config.Id,
             DatabaseKind.SqlServer,
-            string.IsNullOrWhiteSpace(config.Database) ? connection.Database : config.Database,
+            string.IsNullOrWhiteSpace(connection.Database) ? (config.Database ?? "master") : connection.Database,
             DateTimeOffset.UtcNow,
             tableMap.Values.ToList()
         );

@@ -7,8 +7,13 @@ public interface IDatabaseProvider
 {
     DatabaseKind Kind { get; }
     int DefaultPort { get; }
+    bool SupportsDatabaseEnforcedReadOnly { get; }
 
-    DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride);
+    DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null);
+    DbConnection CreateReadOnlyConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
+        => CreateConnection(config, password, hostOverride, portOverride, databaseOverride);
+    Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct);
+    Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct);
     Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct);
     string QuoteIdentifier(string identifier);
     string ParameterName(int index);

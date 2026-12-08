@@ -67,7 +67,8 @@ builder.Services.AddSingleton<IDatabaseProvider, MySqlProvider>();
 builder.Services.AddSingleton<IDatabaseProvider, FirebirdProvider>();
 builder.Services.AddSingleton<ProviderRegistry>();
 builder.Services.AddSingleton<QueryExecutionService>();
-builder.Services.AddHttpClient<AiAssistantService>();
+builder.Services.AddHttpClient("ai");
+builder.Services.AddSingleton<AiAssistantService>();
 
 var app = builder.Build();
 app.UseCors();
@@ -106,6 +107,13 @@ api.MapGet("/health", () => Results.Ok(new { status = "ok", engine = "DbExplorer
 api.MapGet("/projects", (ProjectService svc) => Results.Ok(svc.ListProjects()));
 api.MapPost("/projects", (CreateProjectRequest req, ProjectService svc) => Results.Ok(svc.CreateProject(req)));
 api.MapGet("/projects/{projectId}", (string projectId, ProjectService svc) => Results.Ok(svc.GetProject(projectId)));
+api.MapPut("/projects/{projectId}", (string projectId, UpdateProjectRequest req, ProjectService svc)
+    => Results.Ok(svc.UpdateProject(projectId, req)));
+api.MapDelete("/projects/{projectId}", (string projectId, ProjectService svc) =>
+{
+    svc.DeleteProject(projectId);
+    return Results.NoContent();
+});
 
 api.MapPost("/projects/{projectId}/files", (string projectId, CreateSqlFileRequest req, ProjectService svc)
     => Results.Ok(svc.CreateSqlFile(projectId, req)));
@@ -113,8 +121,15 @@ api.MapGet("/projects/{projectId}/files/{fileId}", (string projectId, string fil
     => Results.Ok(svc.GetSqlFile(projectId, fileId)));
 api.MapPut("/projects/{projectId}/files/{fileId}", (string projectId, string fileId, UpdateSqlFileRequest req, ProjectService svc)
     => Results.Ok(svc.UpdateSqlFile(projectId, fileId, req)));
+api.MapPatch("/projects/{projectId}/files/{fileId}/meta", (string projectId, string fileId, UpdateSqlFileMetaRequest req, ProjectService svc)
+    => Results.Ok(svc.UpdateSqlFileMeta(projectId, fileId, req)));
+api.MapDelete("/projects/{projectId}/files/{fileId}", (string projectId, string fileId, bool? deleteFromDisk, ProjectService svc) =>
+{
+    svc.DeleteSqlFile(projectId, fileId, deleteFromDisk == true);
+    return Results.NoContent();
+});
 
-// File History (Right-click -> History -> Diff -> Revert)
+// File History (Right-click -> History -> Diff -> Revert -> Checkpoints -> Prune)
 api.MapGet("/projects/{projectId}/files/{fileId}/history", (string projectId, string fileId, AppDatabase db)
     => Results.Ok(db.ListFileHistory(projectId, fileId)));
 api.MapGet("/history/{historyId:long}", (long historyId, AppDatabase db) =>
@@ -122,24 +137,55 @@ api.MapGet("/history/{historyId:long}", (long historyId, AppDatabase db) =>
     var detail = db.GetFileHistoryDetail(historyId);
     return detail is null ? Results.NotFound() : Results.Ok(detail);
 });
-api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (string projectId, string fileId, long historyId, ProjectService svc)
-    => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId)));
+api.MapPost("/projects/{projectId}/files/{fileId}/checkpoints", (string projectId, string fileId, CreateCheckpointRequest req, AppDatabase db) =>
+{
+    var label = string.IsNullOrWhiteSpace(req.Label) ? "Manual checkpoint" : req.Label.Trim();
+    var item = db.RecordFileSnapshot(projectId, fileId, req.Content, "checkpoint", label);
+    return Results.Ok(item);
+});
+api.MapDelete("/projects/{projectId}/files/{fileId}/history/prune", (string projectId, string fileId, int? keep, AppDatabase db)
+    => Results.Ok(db.PruneFileHistory(projectId, fileId, keep ?? 50)));
+api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (string projectId, string fileId, long historyId, RevertSqlFileRequest? req, ProjectService svc)
+    => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId, req?.CurrentBufferContent)));
 
-// Connections, SSH Profiles & Schema
+// Connections, SSH Profiles, Multi-DB Listing & Schema
 api.MapPost("/projects/{projectId}/connections", (string projectId, UpsertConnectionRequest req, ProjectService svc)
     => Results.Ok(svc.UpsertConnection(projectId, req)));
+api.MapDelete("/projects/{projectId}/connections/{connectionId}", (string projectId, string connectionId, ProjectService svc) =>
+{
+    svc.DeleteConnection(projectId, connectionId);
+    return Results.NoContent();
+});
 api.MapPost("/projects/{projectId}/ssh-profiles", (string projectId, UpsertSshProfileRequest req, ProjectService svc)
     => Results.Ok(svc.UpsertSshProfile(projectId, req)));
+api.MapDelete("/projects/{projectId}/ssh-profiles/{sshProfileId}", (string projectId, string sshProfileId, ProjectService svc) =>
+{
+    try
+    {
+        svc.DeleteSshProfile(projectId, sshProfileId);
+        return Results.NoContent();
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
+    }
+});
+api.MapPost("/projects/{projectId}/ssh-profiles/{sshProfileId}/test", (string projectId, string sshProfileId, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.TestSshProfileAsync(projectId, sshProfileId, ct));
 api.MapPost("/projects/{projectId}/connections/{connectionId}/test", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.TestConnectionAsync(projectId, connectionId, ct));
-api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, QueryExecutionService qsvc, CancellationToken ct)
-    => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct));
+api.MapGet("/projects/{projectId}/connections/{connectionId}/databases", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ListDatabasesAsync(projectId, connectionId, ct));
+api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, string? database, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct, database));
 
-// Query Execution & Cancellation
+// Query Execution, Cancellation & History
 api.MapPost("/queries/execute", (ExecuteQueryRequest req, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.ExecuteAsync(req, ct));
 api.MapPost("/queries/{queryId}/cancel", (string queryId, QueryExecutionService qsvc)
     => Results.Ok(new { cancelled = qsvc.CancelQuery(queryId) }));
+api.MapGet("/projects/{projectId}/query-runs", (string projectId, int? limit, AppDatabase db)
+    => Results.Ok(db.ListQueryRuns(projectId, limit ?? 100)));
 
 // Editable Results Grid (Preview & Apply)
 api.MapPost("/grid/preview", (GridChangesetRequest req, QueryExecutionService qsvc, CancellationToken ct)
@@ -147,9 +193,15 @@ api.MapPost("/grid/preview", (GridChangesetRequest req, QueryExecutionService qs
 api.MapPost("/grid/apply", (GridChangesetRequest req, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.ApplyGridChangesAsync(req, dryRun: false, ct));
 
-// Database-Aware AI Assistant
+// Database-Aware AI Assistant (Settings, Streaming SSE, Approval Gate)
+api.MapGet("/ai/settings", (AppDatabase db) => Results.Ok(db.GetAiSettingsWithKey().Public));
+api.MapPut("/ai/settings", (UpdateAiSettingsRequest req, AppDatabase db) => Results.Ok(db.SaveAiSettings(req)));
 api.MapPost("/ai/chat", (AiChatRequest req, AiAssistantService ai, CancellationToken ct)
     => ai.ChatAsync(req, ct));
+api.MapPost("/ai/chat/stream", async (AiChatRequest req, HttpContext ctx, AiAssistantService ai, CancellationToken ct)
+    => await ai.StreamChatAsync(req, ctx.Response, ct));
+api.MapPost("/ai/approvals/{approvalId}", (string approvalId, AiApprovalDecisionRequest req, AiAssistantService ai, CancellationToken ct)
+    => ai.ResolveSamplingApprovalAsync(approvalId, req.Approved, ct));
 
 await app.StartAsync();
 

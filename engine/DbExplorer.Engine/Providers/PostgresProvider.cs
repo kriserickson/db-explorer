@@ -8,20 +8,52 @@ public sealed class PostgresProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.Postgres;
     public int DefaultPort => 5432;
+    public bool SupportsDatabaseEnforcedReadOnly => true;
 
-    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride)
+    public async Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+    {
+        var tx = await connection.BeginTransactionAsync(ct);
+        try
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "SET TRANSACTION READ ONLY;";
+            await cmd.ExecuteNonQueryAsync(ct);
+            return tx;
+        }
+        catch
+        {
+            await tx.DisposeAsync();
+            throw;
+        }
+    }
+
+    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {
         var builder = new NpgsqlConnectionStringBuilder
         {
             Host = hostOverride ?? config.Host ?? "localhost",
             Port = portOverride ?? config.Port ?? DefaultPort,
-            Database = config.Database ?? "postgres",
+            Database = databaseOverride ?? config.Database ?? "postgres",
             Username = config.Username ?? "postgres",
             Password = password ?? string.Empty,
             SslMode = config.Encrypt ? SslMode.Prefer : SslMode.Disable,
             Timeout = 15
         };
         return new NpgsqlConnection(builder.ConnectionString);
+    }
+
+    public async Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        var list = new List<string>();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname;";
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            list.Add(reader.GetString(0));
+        }
+        return list;
     }
 
     public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
@@ -92,7 +124,7 @@ public sealed class PostgresProvider : IDatabaseProvider
         return new DatabaseSchemaResponse(
             config.Id,
             DatabaseKind.Postgres,
-            config.Database ?? connection.Database,
+            string.IsNullOrWhiteSpace(connection.Database) ? (config.Database ?? "postgres") : connection.Database,
             DateTimeOffset.UtcNow,
             tableMap.Values.ToList()
         );
