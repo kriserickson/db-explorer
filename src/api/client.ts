@@ -5,6 +5,7 @@ import type {
   AiProviderSettings,
   ConnectionConfig,
   ConnectionTestResponse,
+  DatabaseListResponse,
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
   FileHistoryDetail,
@@ -13,7 +14,9 @@ import type {
   GridChangesetRequest,
   ProjectManifest,
   SqlFileContentResponse,
+  SqlFileEntry,
   SshProfile,
+  SshTestResponse,
 } from './types';
 
 interface EngineConn {
@@ -26,12 +29,10 @@ let cachedEngine: Promise<EngineConn> | null = null;
 async function resolveEngine(): Promise<EngineConn> {
   if (!cachedEngine) {
     cachedEngine = (async () => {
-      // When hosted inside Tauri, fetch ephemeral sidecar URL + Bearer token over IPC
       if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
         const { invoke } = await import('@tauri-apps/api/core');
         return invoke<EngineConn>('get_engine_connection');
       }
-      // In standalone Vite dev mode, proxy /api -> http://127.0.0.1:5142
       return { baseUrl: '' };
     })();
   }
@@ -53,28 +54,45 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const text = await res.text();
     throw new Error(text || `HTTP ${res.status}`);
   }
+  if (res.status === 204) {
+    return undefined as T;
+  }
   return res.json() as Promise<T>;
 }
 
 export const api = {
   health: () => request<{ status: string; engine: string; runtime: string }>('/api/health'),
 
+  // Projects
   listProjects: () => request<ProjectManifest[]>('/api/projects'),
   createProject: (name: string, rootPath: string, seedSample = false) =>
     request<ProjectManifest>('/api/projects', {
       method: 'POST',
       body: JSON.stringify({ name, rootPath, seedSample }),
     }),
+  updateProject: (projectId: string, name: string) =>
+    request<ProjectManifest>(`/api/projects/${projectId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ name }),
+    }),
+  deleteProject: (projectId: string) =>
+    request<void>(`/api/projects/${projectId}`, { method: 'DELETE' }),
 
+  // Named SQL Files
   createSqlFile: (
     projectId: string,
-    displayName: string,
-    defaultConnectionId?: string | null,
-    initialContent?: string
+    payload: {
+      displayName: string;
+      defaultConnectionId?: string | null;
+      defaultDatabase?: string | null;
+      initialContent?: string;
+      folder?: string | null;
+      tags?: string[];
+    }
   ) =>
     request<SqlFileContentResponse>(`/api/projects/${projectId}/files`, {
       method: 'POST',
-      body: JSON.stringify({ displayName, defaultConnectionId, initialContent }),
+      body: JSON.stringify(payload),
     }),
 
   getSqlFile: (projectId: string, fileId: string) =>
@@ -84,13 +102,42 @@ export const api = {
     projectId: string,
     fileId: string,
     content: string,
-    opts?: { displayName?: string; defaultConnectionId?: string | null; trigger?: string; label?: string }
+    opts?: {
+      displayName?: string;
+      defaultConnectionId?: string | null;
+      defaultDatabase?: string | null;
+      trigger?: string;
+      label?: string;
+    }
   ) =>
     request<SqlFileContentResponse>(`/api/projects/${projectId}/files/${fileId}`, {
       method: 'PUT',
       body: JSON.stringify({ content, ...opts }),
     }),
 
+  updateSqlFileMeta: (
+    projectId: string,
+    fileId: string,
+    meta: {
+      displayName?: string;
+      folder?: string | null;
+      description?: string | null;
+      tags?: string[];
+      defaultConnectionId?: string | null;
+      defaultDatabase?: string | null;
+    }
+  ) =>
+    request<SqlFileEntry>(`/api/projects/${projectId}/files/${fileId}/meta`, {
+      method: 'PATCH',
+      body: JSON.stringify(meta),
+    }),
+
+  deleteSqlFile: (projectId: string, fileId: string, deleteFromDisk = false) =>
+    request<void>(`/api/projects/${projectId}/files/${fileId}?deleteFromDisk=${deleteFromDisk}`, {
+      method: 'DELETE',
+    }),
+
+  // File History
   listFileHistory: (projectId: string, fileId: string) =>
     request<FileHistoryItem[]>(`/api/projects/${projectId}/files/${fileId}/history`),
 
@@ -101,11 +148,15 @@ export const api = {
       method: 'POST',
     }),
 
+  // Connections & SSH Profiles
   upsertConnection: (projectId: string, connection: ConnectionConfig, password?: string) =>
     request<ConnectionConfig>(`/api/projects/${projectId}/connections`, {
       method: 'POST',
       body: JSON.stringify({ connection, password }),
     }),
+
+  deleteConnection: (projectId: string, connectionId: string) =>
+    request<void>(`/api/projects/${projectId}/connections/${connectionId}`, { method: 'DELETE' }),
 
   upsertSshProfile: (projectId: string, profile: SshProfile, secret?: string) =>
     request<SshProfile>(`/api/projects/${projectId}/ssh-profiles`, {
@@ -113,20 +164,39 @@ export const api = {
       body: JSON.stringify({ profile, secret }),
     }),
 
+  deleteSshProfile: (projectId: string, sshProfileId: string) =>
+    request<void>(`/api/projects/${projectId}/ssh-profiles/${sshProfileId}`, { method: 'DELETE' }),
+
+  testSshProfile: (projectId: string, sshProfileId: string) =>
+    request<SshTestResponse>(`/api/projects/${projectId}/ssh-profiles/${sshProfileId}/test`, { method: 'POST' }),
+
   testConnection: (projectId: string, connectionId: string) =>
     request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/${connectionId}/test`, {
       method: 'POST',
     }),
 
-  getSchema: (projectId: string, connectionId: string, refresh = false) =>
-    request<DatabaseSchemaResponse>(
-      `/api/projects/${projectId}/connections/${connectionId}/schema?refresh=${refresh}`
-    ),
+  listDatabases: (projectId: string, connectionId: string) =>
+    request<DatabaseListResponse>(`/api/projects/${projectId}/connections/${connectionId}/databases`),
 
-  executeQuery: (projectId: string, connectionId: string, sql: string, fileId?: string | null) =>
+  getSchema: (projectId: string, connectionId: string, refresh = false, database?: string | null) => {
+    const params = new URLSearchParams({ refresh: String(refresh) });
+    if (database) params.set('database', database);
+    return request<DatabaseSchemaResponse>(
+      `/api/projects/${projectId}/connections/${connectionId}/schema?${params.toString()}`
+    );
+  },
+
+  // Queries & Editable Grid
+  executeQuery: (
+    projectId: string,
+    connectionId: string,
+    sql: string,
+    fileId?: string | null,
+    database?: string | null
+  ) =>
     request<ExecuteQueryResponse>('/api/queries/execute', {
       method: 'POST',
-      body: JSON.stringify({ projectId, connectionId, sql, fileId }),
+      body: JSON.stringify({ projectId, connectionId, sql, fileId, database }),
     }),
 
   cancelQuery: (queryId: string) =>
@@ -144,6 +214,7 @@ export const api = {
       body: JSON.stringify(changeset),
     }),
 
+  // AI Assistant
   aiChat: (payload: {
     projectId: string;
     connectionId?: string | null;

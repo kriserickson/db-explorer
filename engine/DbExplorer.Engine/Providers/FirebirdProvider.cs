@@ -9,13 +9,13 @@ public sealed class FirebirdProvider : IDatabaseProvider
     public DatabaseKind Kind => DatabaseKind.Firebird;
     public int DefaultPort => 3050;
 
-    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride)
+    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {
         var builder = new FbConnectionStringBuilder
         {
             DataSource = hostOverride ?? config.Host ?? "localhost",
             Port = portOverride ?? config.Port ?? DefaultPort,
-            Database = config.FilePath ?? config.Database ?? string.Empty,
+            Database = config.FilePath ?? databaseOverride ?? config.Database ?? string.Empty,
             UserID = config.Username ?? "SYSDBA",
             Password = password ?? "masterkey",
             Dialect = 3,
@@ -23,6 +23,12 @@ public sealed class FirebirdProvider : IDatabaseProvider
             ConnectionTimeout = 15
         };
         return new FbConnection(builder.ConnectionString);
+    }
+
+    public Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        var name = Path.GetFileName(config.FilePath ?? config.Database ?? "firebird");
+        return Task.FromResult(new List<string> { name });
     }
 
     public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)

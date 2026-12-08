@@ -1,12 +1,25 @@
-import { useState } from 'react';
-import { Database, Lock, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Database, FolderOpen, KeyRound, Lock, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { ConnectionConfig, DatabaseKind, SqlServerAuthMode } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
 
 export function ConnectionModal() {
-  const { activeProjectId, showConnectionModal, setShowConnectionModal, bootstrap, setStatusMessage } =
-    useWorkspaceStore();
+  const {
+    projects,
+    activeProjectId,
+    showConnectionModal,
+    editingConnection,
+    closeConnectionModal,
+    reloadProjects,
+    loadDatabases,
+    refreshSchema,
+    setShowSshModal,
+    setStatusMessage,
+  } = useWorkspaceStore();
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   const [name, setName] = useState('New Connection');
   const [kind, setKind] = useState<DatabaseKind>('SqlServer');
@@ -17,86 +30,124 @@ export function ConnectionModal() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [sqlServerAuthMode, setSqlServerAuthMode] = useState<SqlServerAuthMode>('WindowsIntegrated');
-  const [useSsh, setUseSsh] = useState(false);
-  const [sshHost, setSshHost] = useState('');
-  const [sshUser, setSshUser] = useState('');
-  const [sshKeyPath, setSshKeyPath] = useState('');
-  const [sshPassphrase, setSshPassphrase] = useState('');
+  const [sshProfileId, setSshProfileId] = useState<string>('');
+  const [encrypt, setEncrypt] = useState(true);
+  const [trustServerCertificate, setTrustServerCertificate] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  if (!showConnectionModal || !activeProjectId) return null;
+  useEffect(() => {
+    if (!showConnectionModal) return;
+    setFeedback(null);
+    setPassword('');
 
-  const handleKindChange = (next: DatabaseKind) => {
-    setKind(next);
-    if (next === 'SqlServer') {
+    if (editingConnection) {
+      setName(editingConnection.name);
+      setKind(editingConnection.kind);
+      setHost(editingConnection.host ?? '');
+      setPort(editingConnection.port ? String(editingConnection.port) : '');
+      setDatabase(editingConnection.database ?? '');
+      setFilePath(editingConnection.filePath ?? '');
+      setUsername(editingConnection.username ?? '');
+      setSqlServerAuthMode(editingConnection.sqlServerAuthMode ?? 'SqlLogin');
+      setSshProfileId(editingConnection.sshProfileId ?? '');
+      setEncrypt(editingConnection.encrypt ?? true);
+      setTrustServerCertificate(editingConnection.trustServerCertificate ?? true);
+    } else {
+      setName('LocalDB (SQL Server)');
+      setKind('SqlServer');
       setHost('(localdb)\\MSSQLLocalDB');
       setPort('');
       setDatabase('master');
+      setFilePath('');
+      setUsername('');
+      setSqlServerAuthMode('WindowsIntegrated');
+      setSshProfileId('');
+      setEncrypt(true);
+      setTrustServerCertificate(true);
+    }
+  }, [showConnectionModal, editingConnection]);
+
+  if (!showConnectionModal || !activeProject) return null;
+
+  const handleKindChange = (next: DatabaseKind) => {
+    setKind(next);
+    if (editingConnection) return;
+    if (next === 'SqlServer') {
+      setName('LocalDB (SQL Server)');
+      setHost('(localdb)\\MSSQLLocalDB');
+      setPort('');
+      setDatabase('master');
+      setSqlServerAuthMode('WindowsIntegrated');
     } else if (next === 'Postgres') {
+      setName('Local PostgreSQL');
       setHost('localhost');
       setPort('5432');
       setDatabase('postgres');
+      setUsername('postgres');
     } else if (next === 'MySql') {
+      setName('Local MySQL');
       setHost('localhost');
       setPort('3306');
       setDatabase('');
+      setUsername('root');
     } else if (next === 'Firebird') {
+      setName('Firebird 2.x');
       setHost('localhost');
       setPort('3050');
       setFilePath('C:\\data\\app.fdb');
       setUsername('SYSDBA');
     } else {
+      setName('Local SQLite');
       setFilePath('');
     }
   };
 
-  const handleSaveAndTest = async () => {
+  const handleBrowseDbFile = async () => {
+    const filters =
+      kind === 'Firebird'
+        ? [{ name: 'Firebird Database', extensions: ['fdb', 'gdb'] }]
+        : [{ name: 'SQLite Database', extensions: ['sqlite', 'sqlite3', 'db'] }];
+    const picked = await pickFile(`Select ${kind} Database File`, filters);
+    if (picked) setFilePath(picked);
+  };
+
+  const handleSave = async (runTest: boolean) => {
     setSaving(true);
     setFeedback(null);
     try {
-      let sshProfileId: string | undefined;
-      if (useSsh && sshHost.trim()) {
-        const profile = await api.upsertSshProfile(
-          activeProjectId,
-          {
-            id: '',
-            name: `${name} SSH`,
-            host: sshHost.trim(),
-            port: 22,
-            username: sshUser.trim(),
-            authType: sshKeyPath.trim() ? 'PrivateKey' : 'Password',
-            privateKeyPath: sshKeyPath.trim() || null,
-          },
-          sshPassphrase || undefined
-        );
-        sshProfileId = profile.id;
-      }
-
       const config: ConnectionConfig = {
-        id: '',
-        name: name.trim(),
+        id: editingConnection?.id ?? '',
+        name: name.trim() || `${kind} Connection`,
         kind,
         host: kind === 'Sqlite' ? null : host.trim() || null,
         port: port ? Number(port) : null,
-        database: database.trim() || null,
-        filePath: filePath.trim() || null,
-        username: username.trim() || null,
+        database: kind === 'Sqlite' || kind === 'Firebird' ? null : database.trim() || null,
+        filePath: kind === 'Sqlite' || kind === 'Firebird' ? filePath.trim() || null : null,
+        username: kind === 'Sqlite' ? null : username.trim() || null,
+        secretRef: editingConnection?.secretRef ?? null,
         sqlServerAuthMode,
-        encrypt: true,
-        trustServerCertificate: true,
-        sshProfileId: sshProfileId ?? null,
+        encrypt,
+        trustServerCertificate,
+        sshProfileId: kind === 'Sqlite' ? null : sshProfileId || null,
       };
 
-      const saved = await api.upsertConnection(activeProjectId, config, password || undefined);
-      const test = await api.testConnection(activeProjectId, saved.id);
-      await bootstrap();
+      const saved = await api.upsertConnection(activeProject.id, config, password || undefined);
+      await reloadProjects();
 
-      if (test.success) {
-        setStatusMessage(`Connected to ${saved.name} (${test.latencyMs} ms)`);
-        setShowConnectionModal(false);
+      if (runTest) {
+        const test = await api.testConnection(activeProject.id, saved.id);
+        if (test.success) {
+          setStatusMessage(`Connected to ${saved.name} (${test.latencyMs} ms${test.serverVersion ? ` · ${test.serverVersion}` : ''})`);
+          void loadDatabases(saved.id);
+          void refreshSchema(saved.id, true, saved.database ?? null);
+          closeConnectionModal();
+        } else {
+          setFeedback(`Saved, but connection test failed: ${test.message}`);
+        }
       } else {
-        setFeedback(`Saved, but connection test failed: ${test.message}`);
+        setStatusMessage(`Saved connection "${saved.name}"`);
+        closeConnectionModal();
       }
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err));
@@ -111,10 +162,10 @@ export function ConnectionModal() {
         <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-medium text-zinc-100">
             <Database className="h-4 w-4 text-emerald-400" />
-            Add Database Connection
+            {editingConnection ? `Edit Connection: ${editingConnection.name}` : 'Add Database Connection'}
           </div>
           <button
-            onClick={() => setShowConnectionModal(false)}
+            onClick={closeConnectionModal}
             className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
           >
             <X className="h-4 w-4" />
@@ -150,12 +201,23 @@ export function ConnectionModal() {
           {kind === 'Sqlite' ? (
             <div>
               <label className="mb-1 block text-zinc-400">SQLite File Path</label>
-              <input
-                className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
-                placeholder="C:\data\app.sqlite"
-                value={filePath}
-                onChange={(e) => setFilePath(e.target.value)}
-              />
+              <div className="flex gap-2">
+                <input
+                  className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+                  placeholder="C:\data\app.sqlite"
+                  value={filePath}
+                  onChange={(e) => setFilePath(e.target.value)}
+                />
+                {isTauriRuntime() && (
+                  <button
+                    onClick={() => void handleBrowseDbFile()}
+                    className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Browse
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <>
@@ -180,13 +242,24 @@ export function ConnectionModal() {
 
               <div>
                 <label className="mb-1 block text-zinc-400">
-                  {kind === 'Firebird' ? 'Firebird .fdb File Path (on server)' : 'Database Name'}
+                  {kind === 'Firebird' ? 'Firebird .fdb File Path (on server)' : 'Default Database Name'}
                 </label>
-                <input
-                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
-                  value={kind === 'Firebird' ? filePath : database}
-                  onChange={(e) => (kind === 'Firebird' ? setFilePath(e.target.value) : setDatabase(e.target.value))}
-                />
+                <div className="flex gap-2">
+                  <input
+                    className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+                    value={kind === 'Firebird' ? filePath : database}
+                    onChange={(e) => (kind === 'Firebird' ? setFilePath(e.target.value) : setDatabase(e.target.value))}
+                  />
+                  {kind === 'Firebird' && isTauriRuntime() && (
+                    <button
+                      onClick={() => void handleBrowseDbFile()}
+                      className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Browse
+                    </button>
+                  )}
+                </div>
               </div>
 
               {kind === 'SqlServer' && (
@@ -205,7 +278,9 @@ export function ConnectionModal() {
                 </div>
               )}
 
-              {(kind !== 'SqlServer' || sqlServerAuthMode === 'SqlLogin' || sqlServerAuthMode === 'AzureActiveDirectoryInteractive') && (
+              {(kind !== 'SqlServer' ||
+                sqlServerAuthMode === 'SqlLogin' ||
+                sqlServerAuthMode === 'AzureActiveDirectoryInteractive') && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="mb-1 block text-zinc-400">Username</label>
@@ -217,7 +292,9 @@ export function ConnectionModal() {
                   </div>
                   {sqlServerAuthMode !== 'AzureActiveDirectoryInteractive' && (
                     <div>
-                      <label className="mb-1 block text-zinc-400">Password (stored encrypted)</label>
+                      <label className="mb-1 block text-zinc-400">
+                        Password{editingConnection?.secretRef ? ' (leave blank to keep)' : ''}
+                      </label>
                       <input
                         type="password"
                         className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
@@ -229,42 +306,51 @@ export function ConnectionModal() {
                 </div>
               )}
 
-              {/* SSH Tunnel Toggle */}
-              <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3">
-                <label className="flex cursor-pointer items-center gap-2 text-zinc-200">
-                  <input type="checkbox" checked={useSsh} onChange={(e) => setUseSsh(e.target.checked)} />
-                  <Lock className="h-3.5 w-3.5 text-sky-400" />
-                  Connect through SSH Tunnel
+              {/* TLS & Reusable SSH Profile */}
+              <div className="flex items-center gap-4 text-zinc-300">
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input type="checkbox" checked={encrypt} onChange={(e) => setEncrypt(e.target.checked)} />
+                  Encrypt (TLS)
                 </label>
-                {useSsh && (
-                  <div className="mt-3 grid grid-cols-2 gap-2.5">
+                {kind === 'SqlServer' && (
+                  <label className="flex cursor-pointer items-center gap-1.5">
                     <input
-                      className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
-                      placeholder="Bastion Host"
-                      value={sshHost}
-                      onChange={(e) => setSshHost(e.target.value)}
+                      type="checkbox"
+                      checked={trustServerCertificate}
+                      onChange={(e) => setTrustServerCertificate(e.target.checked)}
                     />
-                    <input
-                      className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
-                      placeholder="SSH Username"
-                      value={sshUser}
-                      onChange={(e) => setSshUser(e.target.value)}
-                    />
-                    <input
-                      className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
-                      placeholder="Private key path (optional)"
-                      value={sshKeyPath}
-                      onChange={(e) => setSshKeyPath(e.target.value)}
-                    />
-                    <input
-                      type="password"
-                      className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
-                      placeholder="Passphrase or SSH password"
-                      value={sshPassphrase}
-                      onChange={(e) => setSshPassphrase(e.target.value)}
-                    />
-                  </div>
+                    Trust Server Certificate
+                  </label>
                 )}
+              </div>
+
+              <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-zinc-200">
+                    <Lock className="h-3.5 w-3.5 text-violet-400" />
+                    SSH Tunnel Profile (optional)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSshModal(true)}
+                    className="flex items-center gap-1 text-[11px] text-violet-400 hover:text-violet-300"
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    Manage Profiles…
+                  </button>
+                </div>
+                <select
+                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-zinc-100 outline-none focus:border-violet-500"
+                  value={sshProfileId}
+                  onChange={(e) => setSshProfileId(e.target.value)}
+                >
+                  <option value="">Direct connection (no SSH tunnel)</option>
+                  {activeProject.sshProfiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.username}@{p.host}:{p.port})
+                    </option>
+                  ))}
+                </select>
               </div>
             </>
           )}
@@ -276,13 +362,20 @@ export function ConnectionModal() {
 
         <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
           <button
-            onClick={() => setShowConnectionModal(false)}
+            onClick={closeConnectionModal}
             className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
           >
             Cancel
           </button>
           <button
-            onClick={() => void handleSaveAndTest()}
+            onClick={() => void handleSave(false)}
+            disabled={saving}
+            className="rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          >
+            Save Only
+          </button>
+          <button
+            onClick={() => void handleSave(true)}
             disabled={saving}
             className="rounded bg-emerald-600 px-3.5 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
           >

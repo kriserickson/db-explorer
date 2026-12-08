@@ -6,14 +6,15 @@ import type { FileHistoryItem } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 export function FileHistoryModal() {
-  const { activeProjectId, historyFileId, activeFile, editorContent, openHistoryModal, openFile, setStatusMessage } =
-    useWorkspaceStore();
+  const { activeProjectId, historyFileId, tabs, openHistoryModal, setStatusMessage } = useWorkspaceStore();
 
   const [items, setItems] = useState<FileHistoryItem[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [selectedContent, setSelectedContent] = useState<string>('');
   const [currentContent, setCurrentContent] = useState<string>('');
   const [loading, setLoading] = useState(false);
+
+  const openTabForFile = tabs.find((t) => t.fileId === historyFileId) ?? null;
 
   useEffect(() => {
     if (!activeProjectId || !historyFileId) return;
@@ -24,8 +25,8 @@ export function FileHistoryModal() {
       try {
         const [history, fileRes] = await Promise.all([
           api.listFileHistory(activeProjectId, historyFileId),
-          activeFile?.id === historyFileId
-            ? Promise.resolve({ content: editorContent })
+          openTabForFile
+            ? Promise.resolve({ content: openTabForFile.content })
             : api.getSqlFile(activeProjectId, historyFileId),
         ]);
         if (cancelled) return;
@@ -58,8 +59,14 @@ export function FileHistoryModal() {
 
   const handleRevert = async () => {
     if (!selectedId) return;
-    await api.revertSqlFile(activeProjectId, historyFileId, selectedId);
-    await openFile(activeProjectId, historyFileId);
+    const reverted = await api.revertSqlFile(activeProjectId, historyFileId, selectedId);
+    useWorkspaceStore.setState((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.fileId === historyFileId
+          ? { ...t, content: reverted.content, savedContent: reverted.content, isDirty: false }
+          : t
+      ),
+    }));
     setStatusMessage(`Reverted SQL file to snapshot #${selectedId}`);
     openHistoryModal(null);
   };
@@ -67,7 +74,6 @@ export function FileHistoryModal() {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-xs">
       <div className="flex h-[82vh] w-[88vw] max-w-6xl flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 shadow-2xl">
-        {/* Header */}
         <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4 py-2.5">
           <div className="flex items-center gap-2 text-sm font-medium text-zinc-100">
             <History className="h-4 w-4 text-sky-400" />
@@ -91,9 +97,7 @@ export function FileHistoryModal() {
           </div>
         </div>
 
-        {/* Body */}
         <div className="flex min-h-0 flex-1">
-          {/* Revision list */}
           <div className="w-72 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-900/50 p-2 text-xs">
             {loading && <div className="p-2 text-zinc-500">Loading snapshots…</div>}
             {!loading && items.length === 0 && <div className="p-2 text-zinc-500">No history recorded yet.</div>}
@@ -121,7 +125,6 @@ export function FileHistoryModal() {
             ))}
           </div>
 
-          {/* Monaco Side-by-Side Diff */}
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex justify-between border-b border-zinc-800 bg-zinc-900/40 px-4 py-1 text-[11px] text-zinc-400">
               <span>Selected Snapshot {selectedId ? `(#${selectedId})` : ''}</span>

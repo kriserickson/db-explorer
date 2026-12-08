@@ -42,6 +42,7 @@ export interface SqlFileEntry {
   id: string;
   displayName: string;
   relativePath: string;
+  folder?: string | null;
   description?: string | null;
   tags: string[];
   defaultConnectionId?: string | null;
@@ -160,6 +161,7 @@ export interface GridChangesetRequest {
   updates: GridRowUpdate[];
   inserts: Record<string, unknown>[];
   deletes: Record<string, unknown>[];
+  database?: string | null;
 }
 
 export interface GeneratedStatement {
@@ -199,4 +201,16 @@ export interface ConnectionTestResponse {
   message: string;
   latencyMs: number;
   serverVersion?: string | null;
+}
+
+export interface DatabaseListResponse {
+  connectionId: string;
+  kind: DatabaseKind;
+  databases: string[];
+}
+
+export interface SshTestResponse {
+  success: boolean;
+  message: string;
+  latencyMs: number;
 }

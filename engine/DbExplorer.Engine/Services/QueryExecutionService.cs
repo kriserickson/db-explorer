@@ -32,7 +32,8 @@ public sealed class QueryExecutionService
     public async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenConnectionAsync(
         ProjectManifest project,
         ConnectionConfig config,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? databaseOverride = null)
     {
         var provider = _providers.Resolve(config.Kind);
         var password = _appDb.GetSecret(config.SecretRef);
@@ -53,7 +54,7 @@ public sealed class QueryExecutionService
 
         try
         {
-            var conn = provider.CreateConnection(config, password, hostOverride, portOverride);
+            var conn = provider.CreateConnection(config, password, hostOverride, portOverride, databaseOverride);
             await conn.OpenAsync(ct);
             return (conn, provider, lease);
         }
@@ -62,6 +63,29 @@ public sealed class QueryExecutionService
             lease?.Dispose();
             throw;
         }
+    }
+
+    public async Task<DatabaseListResponse> ListDatabasesAsync(string projectId, string connectionId, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
+            ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
+
+        var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        using (tunnel)
+        await using (conn)
+        {
+            var dbs = await provider.ListDatabasesAsync(conn, config, ct);
+            return new DatabaseListResponse(connectionId, config.Kind, dbs);
+        }
+    }
+
+    public async Task<SshTestResponse> TestSshProfileAsync(string projectId, string sshProfileId, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var profile = project.SshProfiles.FirstOrDefault(s => s.Id == sshProfileId)
+            ?? throw new KeyNotFoundException($"SSH profile '{sshProfileId}' not found.");
+        return await _tunnels.TestProfileAsync(profile, ct);
     }
 
     public async Task<ConnectionTestResponse> TestConnectionAsync(string projectId, string connectionId, CancellationToken ct)
@@ -88,11 +112,11 @@ public sealed class QueryExecutionService
         }
     }
 
-    public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct)
+    public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct, string? databaseOverride = null)
     {
         if (!forceRefresh)
         {
-            var cached = _appDb.GetCachedSchema(connectionId);
+            var cached = _appDb.GetCachedSchema(connectionId, databaseOverride);
             if (cached is not null) return cached;
         }
 
@@ -100,12 +124,12 @@ public sealed class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
             ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
 
-        var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct, databaseOverride);
         using (tunnel)
         await using (conn)
         {
             var schema = await provider.IntrospectSchemaAsync(conn, config, ct);
-            _appDb.SaveSchemaCache(schema);
+            _appDb.SaveSchemaCache(schema, databaseOverride ?? schema.DatabaseName);
             return schema;
         }
     }
@@ -129,8 +153,8 @@ public sealed class QueryExecutionService
 
         try
         {
-            var cachedSchema = _appDb.GetCachedSchema(config.Id);
-            var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, linkedCts.Token);
+            var cachedSchema = _appDb.GetCachedSchema(config.Id, req.Database);
+            var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, linkedCts.Token, req.Database);
             using (tunnel)
             await using (conn)
             {
@@ -139,7 +163,7 @@ public sealed class QueryExecutionService
                     try
                     {
                         cachedSchema = await provider.IntrospectSchemaAsync(conn, config, linkedCts.Token);
-                        _appDb.SaveSchemaCache(cachedSchema);
+                        _appDb.SaveSchemaCache(cachedSchema, req.Database ?? cachedSchema.DatabaseName);
                     }
                     catch { /* Schema cache warm-up is best-effort */ }
                 }
@@ -230,7 +254,7 @@ public sealed class QueryExecutionService
             return new GridApplyResponse(false, 0, stmts);
         }
 
-        var (conn, resolvedProvider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        var (conn, resolvedProvider, tunnel) = await OpenConnectionAsync(project, config, ct, req.Database);
         using (tunnel)
         await using (conn)
         {

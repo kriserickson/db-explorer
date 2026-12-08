@@ -7,14 +7,17 @@ import { useWorkspaceStore } from '../store/useWorkspaceStore';
 export function ResultsGrid() {
   const {
     activeProjectId,
-    activeConnectionId,
-    queryResult,
-    pendingEdits,
+    tabs,
+    activeTabId,
     stageCellEdit,
     clearPendingEdits,
     runActiveQuery,
     setStatusMessage,
   } = useWorkspaceStore();
+
+  const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+  const queryResult = activeTab?.queryResult ?? null;
+  const pendingEdits = activeTab?.pendingEdits ?? {};
 
   const [editingCell, setEditingCell] = useState<{ row: number; col: string; draft: string } | null>(null);
   const [previewStatements, setPreviewStatements] = useState<GeneratedStatement[] | null>(null);
@@ -27,7 +30,7 @@ export function ResultsGrid() {
   );
 
   const buildChangeset = (): GridChangesetRequest | null => {
-    if (!queryResult || !activeProjectId || !activeConnectionId || !queryResult.editability.editable) {
+    if (!queryResult || !activeProjectId || !activeTab?.connectionId || !queryResult.editability.editable) {
       return null;
     }
 
@@ -52,13 +55,14 @@ export function ResultsGrid() {
 
     return {
       projectId: activeProjectId,
-      connectionId: activeConnectionId,
+      connectionId: activeTab.connectionId,
       targetSchema: queryResult.editability.targetSchema,
       targetTable: queryResult.editability.targetTable!,
       keyColumns: queryResult.editability.keyColumns,
       updates,
       inserts: [],
       deletes: [],
+      database: activeTab.database,
     };
   };
 
@@ -109,7 +113,6 @@ export function ResultsGrid() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Results status & editability banner */}
       <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs">
         <div className="flex items-center gap-3">
           <span className="text-zinc-300">
@@ -157,7 +160,6 @@ export function ResultsGrid() {
         )}
       </div>
 
-      {/* Optional SQL Preview Drawer */}
       {previewStatements && (
         <div className="border-b border-amber-800/50 bg-amber-950/20 px-3 py-2 font-mono text-[11px] text-amber-200">
           <div className="mb-1 flex items-center justify-between text-amber-300">
@@ -175,7 +177,6 @@ export function ResultsGrid() {
         </div>
       )}
 
-      {/* Data Table */}
       <div className="min-h-0 flex-1 overflow-auto">
         <table className="w-full border-collapse text-left font-mono text-xs">
           <thead className="sticky top-0 z-10 bg-zinc-900 text-zinc-300">

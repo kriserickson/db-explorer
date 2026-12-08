@@ -106,6 +106,13 @@ api.MapGet("/health", () => Results.Ok(new { status = "ok", engine = "DbExplorer
 api.MapGet("/projects", (ProjectService svc) => Results.Ok(svc.ListProjects()));
 api.MapPost("/projects", (CreateProjectRequest req, ProjectService svc) => Results.Ok(svc.CreateProject(req)));
 api.MapGet("/projects/{projectId}", (string projectId, ProjectService svc) => Results.Ok(svc.GetProject(projectId)));
+api.MapPut("/projects/{projectId}", (string projectId, UpdateProjectRequest req, ProjectService svc)
+    => Results.Ok(svc.UpdateProject(projectId, req)));
+api.MapDelete("/projects/{projectId}", (string projectId, ProjectService svc) =>
+{
+    svc.DeleteProject(projectId);
+    return Results.NoContent();
+});
 
 api.MapPost("/projects/{projectId}/files", (string projectId, CreateSqlFileRequest req, ProjectService svc)
     => Results.Ok(svc.CreateSqlFile(projectId, req)));
@@ -113,6 +120,13 @@ api.MapGet("/projects/{projectId}/files/{fileId}", (string projectId, string fil
     => Results.Ok(svc.GetSqlFile(projectId, fileId)));
 api.MapPut("/projects/{projectId}/files/{fileId}", (string projectId, string fileId, UpdateSqlFileRequest req, ProjectService svc)
     => Results.Ok(svc.UpdateSqlFile(projectId, fileId, req)));
+api.MapPatch("/projects/{projectId}/files/{fileId}/meta", (string projectId, string fileId, UpdateSqlFileMetaRequest req, ProjectService svc)
+    => Results.Ok(svc.UpdateSqlFileMeta(projectId, fileId, req)));
+api.MapDelete("/projects/{projectId}/files/{fileId}", (string projectId, string fileId, bool? deleteFromDisk, ProjectService svc) =>
+{
+    svc.DeleteSqlFile(projectId, fileId, deleteFromDisk == true);
+    return Results.NoContent();
+});
 
 // File History (Right-click -> History -> Diff -> Revert)
 api.MapGet("/projects/{projectId}/files/{fileId}/history", (string projectId, string fileId, AppDatabase db)
@@ -125,15 +139,29 @@ api.MapGet("/history/{historyId:long}", (long historyId, AppDatabase db) =>
 api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (string projectId, string fileId, long historyId, ProjectService svc)
     => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId)));
 
-// Connections, SSH Profiles & Schema
+// Connections, SSH Profiles, Multi-DB Listing & Schema
 api.MapPost("/projects/{projectId}/connections", (string projectId, UpsertConnectionRequest req, ProjectService svc)
     => Results.Ok(svc.UpsertConnection(projectId, req)));
+api.MapDelete("/projects/{projectId}/connections/{connectionId}", (string projectId, string connectionId, ProjectService svc) =>
+{
+    svc.DeleteConnection(projectId, connectionId);
+    return Results.NoContent();
+});
 api.MapPost("/projects/{projectId}/ssh-profiles", (string projectId, UpsertSshProfileRequest req, ProjectService svc)
     => Results.Ok(svc.UpsertSshProfile(projectId, req)));
+api.MapDelete("/projects/{projectId}/ssh-profiles/{sshProfileId}", (string projectId, string sshProfileId, ProjectService svc) =>
+{
+    svc.DeleteSshProfile(projectId, sshProfileId);
+    return Results.NoContent();
+});
+api.MapPost("/projects/{projectId}/ssh-profiles/{sshProfileId}/test", (string projectId, string sshProfileId, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.TestSshProfileAsync(projectId, sshProfileId, ct));
 api.MapPost("/projects/{projectId}/connections/{connectionId}/test", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.TestConnectionAsync(projectId, connectionId, ct));
-api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, QueryExecutionService qsvc, CancellationToken ct)
-    => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct));
+api.MapGet("/projects/{projectId}/connections/{connectionId}/databases", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ListDatabasesAsync(projectId, connectionId, ct));
+api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, string? database, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct, database));
 
 // Query Execution & Cancellation
 api.MapPost("/queries/execute", (ExecuteQueryRequest req, QueryExecutionService qsvc, CancellationToken ct)

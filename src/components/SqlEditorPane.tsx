@@ -1,55 +1,82 @@
 import Editor from '@monaco-editor/react';
-import { History, Play, Save, Sparkles } from 'lucide-react';
+import { History, Play, Save, Search, Sparkles, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { EditorTabs } from './EditorTabs';
 
-export function SqlEditorPane() {
+interface SqlEditorPaneProps {
+  height: number;
+}
+
+export function SqlEditorPane({ height }: SqlEditorPaneProps) {
   const {
     projects,
     activeProjectId,
-    activeFile,
-    activeConnectionId,
-    editorContent,
-    isDirty,
-    isExecuting,
+    tabs,
+    activeTabId,
+    databasesByConn,
     showAiPanel,
-    setEditorContent,
-    setActiveConnectionId,
-    saveActiveFile,
+    setActiveTabContent,
+    setActiveTabConnection,
+    setActiveTabDatabase,
+    saveActiveTab,
     runActiveQuery,
+    cancelActiveQuery,
     openHistoryModal,
+    setShowCommandPalette,
     setShowAiPanel,
+    openScratchTab,
   } = useWorkspaceStore();
 
   const activeProject = projects.find((p) => p.id === activeProjectId);
+  const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+  const activeConn = activeProject?.connections.find((c) => c.id === activeTab?.connectionId) ?? null;
+  const availableDbs = activeConn ? (databasesByConn[activeConn.id] ?? []) : [];
+  const showDbPicker =
+    activeConn &&
+    (activeConn.kind === 'SqlServer' || activeConn.kind === 'Postgres' || activeConn.kind === 'MySql') &&
+    availableDbs.length > 0;
 
   return (
-    <div className="flex h-[46%] min-h-48 flex-col border-b border-zinc-800">
+    <div style={{ height }} className="flex min-h-36 shrink-0 flex-col">
+      <EditorTabs />
+
       {/* Editor Toolbar */}
-      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs">
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs">
         <div className="flex items-center gap-2">
-          <button
-            onClick={() => void runActiveQuery()}
-            disabled={isExecuting || !activeConnectionId}
-            className="flex items-center gap-1.5 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-            title="Run SQL (Ctrl+Enter)"
-          >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            {isExecuting ? 'Running…' : 'Run'}
-          </button>
+          {activeTab?.isExecuting ? (
+            <button
+              onClick={() => void cancelActiveQuery()}
+              className="flex items-center gap-1.5 rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-500"
+              title="Cancel running query"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              Cancel
+            </button>
+          ) : (
+            <button
+              onClick={() => void runActiveQuery()}
+              disabled={!activeTab || !activeTab.connectionId}
+              className="flex items-center gap-1.5 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              title="Run SQL (Ctrl+Enter)"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              Run
+            </button>
+          )}
 
           <button
-            onClick={() => void saveActiveFile('save')}
-            disabled={!activeFile}
+            onClick={() => void saveActiveTab('save')}
+            disabled={!activeTab}
             className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
-            title="Save file & record history snapshot (Ctrl+S)"
+            title={activeTab?.fileId ? 'Save file & snapshot (Ctrl+S)' : 'Save scratch console to project (Ctrl+S)'}
           >
             <Save className="h-3.5 w-3.5" />
-            Save{isDirty ? ' *' : ''}
+            Save{activeTab?.isDirty ? ' *' : ''}
           </button>
 
-          {activeFile && (
+          {activeTab?.fileId && (
             <button
-              onClick={() => openHistoryModal(activeFile.id)}
+              onClick={() => openHistoryModal(activeTab.fileId)}
               className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
               title="Inspect file revision history & diffs"
             >
@@ -57,19 +84,24 @@ export function SqlEditorPane() {
               History
             </button>
           )}
+
+          <button
+            onClick={() => setShowCommandPalette(true)}
+            className="hidden items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 lg:flex"
+            title="Quick Switcher (Ctrl+K)"
+          >
+            <Search className="h-3 w-3" />
+            <span>Quick Open</span>
+            <kbd className="rounded bg-zinc-800 px-1 text-[10px]">Ctrl+K</kbd>
+          </button>
         </div>
 
         <div className="flex items-center gap-2">
-          {activeFile && (
-            <span className="hidden text-zinc-400 md:inline">
-              {activeFile.displayName} <span className="text-zinc-600">({activeFile.relativePath})</span>
-            </span>
-          )}
-
           <select
-            className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 outline-none focus:border-sky-500"
-            value={activeConnectionId ?? ''}
-            onChange={(e) => setActiveConnectionId(e.target.value || null)}
+            className="max-w-48 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 outline-none focus:border-sky-500"
+            value={activeTab?.connectionId ?? ''}
+            onChange={(e) => setActiveTabConnection(e.target.value || null)}
+            disabled={!activeTab}
           >
             <option value="">No connection</option>
             {activeProject?.connections.map((c) => (
@@ -78,6 +110,21 @@ export function SqlEditorPane() {
               </option>
             ))}
           </select>
+
+          {showDbPicker && (
+            <select
+              className="max-w-36 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-sky-300 outline-none focus:border-sky-500"
+              value={activeTab?.database ?? activeConn.database ?? ''}
+              onChange={(e) => setActiveTabDatabase(e.target.value || null)}
+              title="Target database on this server"
+            >
+              {availableDbs.map((db) => (
+                <option key={db} value={db}>
+                  {db}
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
             onClick={() => setShowAiPanel(!showAiPanel)}
@@ -95,31 +142,44 @@ export function SqlEditorPane() {
 
       {/* Monaco SQL Editor */}
       <div className="min-h-0 flex-1">
-        <Editor
-          height="100%"
-          defaultLanguage="sql"
-          theme="vs-dark"
-          value={editorContent}
-          onChange={(val) => setEditorContent(val ?? '')}
-          onMount={(editor, monaco) => {
-            editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-              const sel = editor.getSelection();
-              const selectedText = sel && !sel.isEmpty() ? editor.getModel()?.getValueInRange(sel) : undefined;
-              void useWorkspaceStore.getState().runActiveQuery(selectedText);
-            });
-            editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-              void useWorkspaceStore.getState().saveActiveFile('save');
-            });
-          }}
-          options={{
-            minimap: { enabled: false },
-            fontSize: 13,
-            lineNumbersMinChars: 3,
-            scrollBeyondLastLine: false,
-            automaticLayout: true,
-            padding: { top: 8, bottom: 8 },
-          }}
-        />
+        {activeTab ? (
+          <Editor
+            key={activeTab.tabId}
+            height="100%"
+            defaultLanguage="sql"
+            theme="vs-dark"
+            value={activeTab.content}
+            onChange={(val) => setActiveTabContent(val ?? '')}
+            onMount={(editor, monaco) => {
+              editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
+                const sel = editor.getSelection();
+                const selectedText = sel && !sel.isEmpty() ? editor.getModel()?.getValueInRange(sel) : undefined;
+                void useWorkspaceStore.getState().runActiveQuery(selectedText);
+              });
+              editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+                void useWorkspaceStore.getState().saveActiveTab('save');
+              });
+            }}
+            options={{
+              minimap: { enabled: false },
+              fontSize: 13,
+              lineNumbersMinChars: 3,
+              scrollBeyondLastLine: false,
+              automaticLayout: true,
+              padding: { top: 8, bottom: 8 },
+            }}
+          />
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-zinc-500">
+            <div>No open SQL tabs.</div>
+            <button
+              onClick={() => openScratchTab()}
+              className="rounded border border-zinc-700 bg-zinc-800 px-3 py-1 text-zinc-200 hover:bg-zinc-700"
+            >
+              Open Scratch Console
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

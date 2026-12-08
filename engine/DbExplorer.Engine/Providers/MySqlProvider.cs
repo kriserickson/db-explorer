@@ -9,13 +9,13 @@ public sealed class MySqlProvider : IDatabaseProvider
     public DatabaseKind Kind => DatabaseKind.MySql;
     public int DefaultPort => 3306;
 
-    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride)
+    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {
         var builder = new MySqlConnectionStringBuilder
         {
             Server = hostOverride ?? config.Host ?? "localhost",
             Port = (uint)(portOverride ?? config.Port ?? DefaultPort),
-            Database = config.Database ?? string.Empty,
+            Database = databaseOverride ?? config.Database ?? string.Empty,
             UserID = config.Username ?? "root",
             Password = password ?? string.Empty,
             SslMode = config.Encrypt ? MySqlSslMode.Preferred : MySqlSslMode.None,
@@ -24,10 +24,27 @@ public sealed class MySqlProvider : IDatabaseProvider
         return new MySqlConnection(builder.ConnectionString);
     }
 
+    public async Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        var list = new List<string>();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SHOW DATABASES;";
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var db = reader.GetString(0);
+            if (db is not ("information_schema" or "performance_schema" or "mysql" or "sys"))
+            {
+                list.Add(db);
+            }
+        }
+        return list;
+    }
+
     public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
     {
         var tableMap = new Dictionary<(string Schema, string Name), SchemaTableInfo>();
-        var dbName = string.IsNullOrWhiteSpace(config.Database) ? connection.Database : config.Database;
+        var dbName = string.IsNullOrWhiteSpace(connection.Database) ? (config.Database ?? string.Empty) : connection.Database;
 
         await using (var cmd = connection.CreateCommand())
         {

@@ -103,6 +103,50 @@ public sealed class SshTunnelManager : IDisposable
         }
     }
 
+    public async Task<SshTestResponse> TestProfileAsync(SshProfile profile, CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var secret = _appDb.GetSecret(profile.SecretRef);
+            var authMethods = new List<AuthenticationMethod>();
+
+            if (profile.AuthType == SshAuthType.PrivateKey)
+            {
+                if (string.IsNullOrWhiteSpace(profile.PrivateKeyPath) || !File.Exists(profile.PrivateKeyPath))
+                {
+                    return new SshTestResponse(false, $"SSH private key not found: {profile.PrivateKeyPath}", sw.ElapsedMilliseconds);
+                }
+
+                var keyFile = string.IsNullOrEmpty(secret)
+                    ? new PrivateKeyFile(profile.PrivateKeyPath)
+                    : new PrivateKeyFile(profile.PrivateKeyPath, secret);
+                authMethods.Add(new PrivateKeyAuthenticationMethod(profile.Username, keyFile));
+            }
+            else
+            {
+                authMethods.Add(new PasswordAuthenticationMethod(profile.Username, secret ?? string.Empty));
+            }
+
+            var connInfo = new Renci.SshNet.ConnectionInfo(profile.Host, profile.Port, profile.Username, [.. authMethods])
+            {
+                Timeout = TimeSpan.FromSeconds(10)
+            };
+
+            using var client = new SshClient(connInfo);
+            await client.ConnectAsync(ct);
+            var serverInfo = client.ConnectionInfo.ServerVersion;
+            client.Disconnect();
+            sw.Stop();
+            return new SshTestResponse(true, $"Connected ({serverInfo})", sw.ElapsedMilliseconds);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return new SshTestResponse(false, ex.Message, sw.ElapsedMilliseconds);
+        }
+    }
+
     private void Release(string key)
     {
         if (!_tunnels.TryGetValue(key, out var tunnel)) return;

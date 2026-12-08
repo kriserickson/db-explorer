@@ -9,18 +9,24 @@ interface ChatTurn extends AiChatMessage {
   contextUsed?: string[];
 }
 
-export function AiChatPanel() {
+interface AiChatPanelProps {
+  width: number;
+}
+
+export function AiChatPanel({ width }: AiChatPanelProps) {
   const {
     activeProjectId,
-    activeConnectionId,
-    editorContent,
-    queryResult,
+    tabs,
+    activeTabId,
     showAiPanel,
     aiExposureMode,
     setAiExposureMode,
-    setEditorContent,
+    setActiveTabContent,
+    openScratchTab,
     setStatusMessage,
   } = useWorkspaceStore();
+
+  const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
 
   const [messages, setMessages] = useState<ChatTurn[]>([
     {
@@ -46,9 +52,9 @@ export function AiChatPanel() {
     try {
       const res = await api.aiChat({
         projectId: activeProjectId,
-        connectionId: activeConnectionId,
-        activeSql: editorContent,
-        lastError: queryResult?.error ?? null,
+        connectionId: activeTab?.connectionId ?? null,
+        activeSql: activeTab?.content ?? '',
+        lastError: activeTab?.queryResult?.error ?? null,
         exposureMode: aiExposureMode,
         messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
       });
@@ -73,7 +79,7 @@ export function AiChatPanel() {
   };
 
   return (
-    <aside className="flex h-full w-84 shrink-0 flex-col border-l border-zinc-800 bg-zinc-900/90 text-xs">
+    <aside style={{ width }} className="flex h-full shrink-0 flex-col bg-zinc-900/90 text-xs">
       <div className="border-b border-zinc-800 p-3">
         <div className="mb-2 flex items-center gap-1.5 font-semibold text-zinc-100">
           <Sparkles className="h-4 w-4 text-sky-400" />
@@ -94,7 +100,6 @@ export function AiChatPanel() {
         </select>
       </div>
 
-      {/* Chat Messages */}
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
         {messages.map((m, idx) => (
           <div
@@ -116,7 +121,11 @@ export function AiChatPanel() {
             {m.suggestedSql && (
               <button
                 onClick={() => {
-                  setEditorContent(m.suggestedSql!);
+                  if (activeTab) {
+                    setActiveTabContent(m.suggestedSql!);
+                  } else {
+                    openScratchTab({ title: 'AI Query', content: m.suggestedSql! });
+                  }
                   setStatusMessage('Inserted AI SQL into editor');
                 }}
                 className="mt-2 flex items-center gap-1 rounded bg-sky-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
@@ -130,7 +139,6 @@ export function AiChatPanel() {
         {busy && <div className="text-zinc-500">Thinking with schema context…</div>}
       </div>
 
-      {/* Input */}
       <div className="border-t border-zinc-800 p-2.5">
         <div className="flex gap-1.5">
           <input
