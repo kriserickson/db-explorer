@@ -67,7 +67,8 @@ builder.Services.AddSingleton<IDatabaseProvider, MySqlProvider>();
 builder.Services.AddSingleton<IDatabaseProvider, FirebirdProvider>();
 builder.Services.AddSingleton<ProviderRegistry>();
 builder.Services.AddSingleton<QueryExecutionService>();
-builder.Services.AddHttpClient<AiAssistantService>();
+builder.Services.AddHttpClient("ai");
+builder.Services.AddSingleton<AiAssistantService>();
 
 var app = builder.Build();
 app.UseCors();
@@ -128,7 +129,7 @@ api.MapDelete("/projects/{projectId}/files/{fileId}", (string projectId, string 
     return Results.NoContent();
 });
 
-// File History (Right-click -> History -> Diff -> Revert)
+// File History (Right-click -> History -> Diff -> Revert -> Checkpoints -> Prune)
 api.MapGet("/projects/{projectId}/files/{fileId}/history", (string projectId, string fileId, AppDatabase db)
     => Results.Ok(db.ListFileHistory(projectId, fileId)));
 api.MapGet("/history/{historyId:long}", (long historyId, AppDatabase db) =>
@@ -136,6 +137,14 @@ api.MapGet("/history/{historyId:long}", (long historyId, AppDatabase db) =>
     var detail = db.GetFileHistoryDetail(historyId);
     return detail is null ? Results.NotFound() : Results.Ok(detail);
 });
+api.MapPost("/projects/{projectId}/files/{fileId}/checkpoints", (string projectId, string fileId, CreateCheckpointRequest req, AppDatabase db) =>
+{
+    var label = string.IsNullOrWhiteSpace(req.Label) ? "Manual checkpoint" : req.Label.Trim();
+    var item = db.RecordFileSnapshot(projectId, fileId, req.Content, "checkpoint", label);
+    return Results.Ok(item);
+});
+api.MapDelete("/projects/{projectId}/files/{fileId}/history/prune", (string projectId, string fileId, int? keep, AppDatabase db)
+    => Results.Ok(db.PruneFileHistory(projectId, fileId, keep ?? 50)));
 api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (string projectId, string fileId, long historyId, ProjectService svc)
     => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId)));
 
@@ -184,9 +193,15 @@ api.MapPost("/grid/preview", (GridChangesetRequest req, QueryExecutionService qs
 api.MapPost("/grid/apply", (GridChangesetRequest req, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.ApplyGridChangesAsync(req, dryRun: false, ct));
 
-// Database-Aware AI Assistant
+// Database-Aware AI Assistant (Settings, Streaming SSE, Approval Gate)
+api.MapGet("/ai/settings", (AppDatabase db) => Results.Ok(db.GetAiSettingsWithKey().Public));
+api.MapPut("/ai/settings", (UpdateAiSettingsRequest req, AppDatabase db) => Results.Ok(db.SaveAiSettings(req)));
 api.MapPost("/ai/chat", (AiChatRequest req, AiAssistantService ai, CancellationToken ct)
     => ai.ChatAsync(req, ct));
+api.MapPost("/ai/chat/stream", async (AiChatRequest req, HttpContext ctx, AiAssistantService ai, CancellationToken ct)
+    => await ai.StreamChatAsync(req, ctx.Response, ct));
+api.MapPost("/ai/approvals/{approvalId}", (string approvalId, AiApprovalDecisionRequest req, AiAssistantService ai, CancellationToken ct)
+    => ai.ResolveSamplingApprovalAsync(approvalId, req.Approved, ct));
 
 await app.StartAsync();
 

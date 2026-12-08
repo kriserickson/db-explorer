@@ -208,10 +208,47 @@ export interface AiChatMessage {
 }
 
 export interface AiProviderSettings {
-  provider: 'openai' | 'ollama' | 'custom';
+  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama' | 'custom';
   baseUrl?: string;
   model?: string;
   apiKey?: string;
+}
+
+export interface AiSettingsResponse {
+  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama' | 'custom' | string;
+  baseUrl?: string | null;
+  model?: string | null;
+  hasApiKey: boolean;
+}
+
+export interface UpdateAiSettingsRequest {
+  provider: string;
+  baseUrl?: string | null;
+  model?: string | null;
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+}
+
+export interface AiToolTrace {
+  toolName: string;
+  argumentsSummary: string;
+  resultSummary: string;
+}
+
+export interface AiSamplingApprovalRequest {
+  approvalId: string;
+  sql: string;
+  reason: string;
+  connectionId: string;
+  database?: string | null;
+}
+
+export interface AiApprovalResultResponse {
+  approvalId: string;
+  approved: boolean;
+  columns?: string[] | null;
+  rows?: (unknown | null)[][] | null;
+  error?: string | null;
 }
 
 export interface AiChatResponse {
@@ -220,6 +257,13 @@ export interface AiChatResponse {
   contextUsed: string[];
   exposureMode: AiExposureMode;
   usedLocalFallback: boolean;
+  toolTraces?: AiToolTrace[] | null;
+  pendingApproval?: AiSamplingApprovalRequest | null;
+}
+
+export interface PruneHistoryResponse {
+  deletedCount: number;
+  remainingCount: number;
 }
 
 export interface ConnectionTestResponse {

@@ -83,6 +83,12 @@ public sealed class AppDatabase
                 payload_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS query_runs (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
@@ -287,6 +293,112 @@ public sealed class AppDatabase
             ));
         }
         return items;
+    }
+
+    public PruneHistoryResponse PruneFileHistory(string projectId, string fileId, int keepAutoSnapshots = 50)
+    {
+        var keep = Math.Clamp(keepAutoSnapshots, 1, 5000);
+        using var conn = Open();
+
+        // Keep all manual checkpoints plus the most recent `keep` automatic snapshots
+        using var delCmd = conn.CreateCommand();
+        delCmd.CommandText = """
+            DELETE FROM file_history
+            WHERE project_id = $pid
+              AND file_id = $fid
+              AND trigger <> 'checkpoint'
+              AND id NOT IN (
+                  SELECT id FROM file_history
+                  WHERE project_id = $pid AND file_id = $fid AND trigger <> 'checkpoint'
+                  ORDER BY id DESC
+                  LIMIT $keep
+              );
+            """;
+        delCmd.Parameters.AddWithValue("$pid", projectId);
+        delCmd.Parameters.AddWithValue("$fid", fileId);
+        delCmd.Parameters.AddWithValue("$keep", keep);
+        var deleted = delCmd.ExecuteNonQuery();
+
+        using var countCmd = conn.CreateCommand();
+        countCmd.CommandText = "SELECT COUNT(*) FROM file_history WHERE project_id = $pid AND file_id = $fid;";
+        countCmd.Parameters.AddWithValue("$pid", projectId);
+        countCmd.Parameters.AddWithValue("$fid", fileId);
+        var remaining = Convert.ToInt32(countCmd.ExecuteScalar());
+
+        return new PruneHistoryResponse(deleted, remaining);
+    }
+
+    private sealed record StoredAiSettingsRecord(string Provider, string? BaseUrl, string? Model, string? ApiKeySecretRef);
+
+    public (AiSettingsResponse Public, string? DecryptedApiKey) GetAiSettingsWithKey()
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value_json FROM app_settings WHERE key = 'ai_settings';";
+        var json = cmd.ExecuteScalar() as string;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false), null);
+        }
+
+        var stored = JsonSerializer.Deserialize<StoredAiSettingsRecord>(json);
+        if (stored is null)
+        {
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false), null);
+        }
+
+        var key = GetSecret(stored.ApiKeySecretRef);
+        var hasKey = !string.IsNullOrWhiteSpace(key);
+        return (new AiSettingsResponse(stored.Provider, stored.BaseUrl, stored.Model, hasKey), key);
+    }
+
+    public AiSettingsResponse SaveAiSettings(UpdateAiSettingsRequest req)
+    {
+        using var conn = Open();
+        string? existingSecretRef = null;
+
+        using (var readCmd = conn.CreateCommand())
+        {
+            readCmd.CommandText = "SELECT value_json FROM app_settings WHERE key = 'ai_settings';";
+            var existingJson = readCmd.ExecuteScalar() as string;
+            if (!string.IsNullOrWhiteSpace(existingJson))
+            {
+                existingSecretRef = JsonSerializer.Deserialize<StoredAiSettingsRecord>(existingJson)?.ApiKeySecretRef;
+            }
+        }
+
+        var nextSecretRef = existingSecretRef;
+        if (req.ClearApiKey)
+        {
+            DeleteSecret(existingSecretRef);
+            nextSecretRef = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(req.ApiKey))
+        {
+            nextSecretRef = SaveSecret(existingSecretRef, req.ApiKey.Trim());
+        }
+
+        var record = new StoredAiSettingsRecord(
+            string.IsNullOrWhiteSpace(req.Provider) ? "openai" : req.Provider.Trim().ToLowerInvariant(),
+            string.IsNullOrWhiteSpace(req.BaseUrl) ? null : req.BaseUrl.Trim(),
+            string.IsNullOrWhiteSpace(req.Model) ? null : req.Model.Trim(),
+            nextSecretRef
+        );
+
+        using var writeCmd = conn.CreateCommand();
+        writeCmd.CommandText = """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES ('ai_settings', $json, $ts)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at;
+            """;
+        writeCmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(record));
+        writeCmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
+        writeCmd.ExecuteNonQuery();
+
+        var hasKey = !string.IsNullOrWhiteSpace(nextSecretRef) && !string.IsNullOrWhiteSpace(GetSecret(nextSecretRef));
+        return new AiSettingsResponse(record.Provider, record.BaseUrl, record.Model, hasKey);
     }
 
     public FileHistoryDetail? GetFileHistoryDetail(long historyId)

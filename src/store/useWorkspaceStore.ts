@@ -96,6 +96,16 @@ interface WorkspaceState {
   showSshModal: boolean;
   showCommandPalette: boolean;
   showAiPanel: boolean;
+  showAiSettingsModal: boolean;
+  pendingAiDiff: {
+    projectId: string;
+    tabId: string;
+    fileId: string | null;
+    title: string;
+    originalSql: string;
+    proposedSql: string;
+  } | null;
+  pendingAiFixPrompt: { prompt: string; nonce: number } | null;
   aiExposureMode: AiExposureMode;
   statusMessage: string;
 
@@ -150,6 +160,13 @@ interface WorkspaceState {
   setShowSshModal: (open: boolean) => void;
   setShowCommandPalette: (open: boolean) => void;
   setShowAiPanel: (open: boolean) => void;
+  setShowAiSettingsModal: (open: boolean) => void;
+  openAiDiffModal: (proposedSql: string) => void;
+  closeAiDiffModal: () => void;
+  applyAiSqlToTab: (projectId: string, tabId: string, proposedSql: string) => Promise<void>;
+  requestAiFixForError: (errorMessage: string) => void;
+  consumePendingAiFixPrompt: () => void;
+  createManualCheckpoint: (fileId?: string | null) => Promise<void>;
   setAiExposureMode: (mode: AiExposureMode) => void;
   setStatusMessage: (msg: string) => void;
 }
@@ -280,6 +297,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     showSshModal: false,
     showCommandPalette: false,
     showAiPanel: true,
+    showAiSettingsModal: false,
+    pendingAiDiff: null,
+    pendingAiFixPrompt: null,
     aiExposureMode: 'SchemaOnly',
     statusMessage: 'Connecting to C# engine...',
 
@@ -881,6 +901,110 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     setShowSshModal: (open) => set({ showSshModal: open }),
     setShowCommandPalette: (open) => set({ showCommandPalette: open }),
     setShowAiPanel: (open) => set({ showAiPanel: open }),
+    setShowAiSettingsModal: (open) => set({ showAiSettingsModal: open }),
+
+    openAiDiffModal: (proposedSql) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!activeProjectId || !tab) {
+        get().openScratchTab({ title: 'AI Query', content: proposedSql });
+        return;
+      }
+      set({
+        pendingAiDiff: {
+          projectId: activeProjectId,
+          tabId: tab.tabId,
+          fileId: tab.fileId,
+          title: tab.title,
+          originalSql: tab.content,
+          proposedSql,
+        },
+      });
+    },
+
+    closeAiDiffModal: () => set({ pendingAiDiff: null }),
+
+    applyAiSqlToTab: async (projectId, tabId, proposedSql) => {
+      const state = get();
+      const tabList = state.activeProjectId === projectId ? state.tabs : (state.tabsByProject[projectId] ?? []);
+      const tab = tabList.find((t) => t.tabId === tabId);
+      if (!tab) return;
+
+      // Record a pre_ai_edit snapshot in local file history before overwriting editor content
+      if (tab.fileId) {
+        try {
+          await api.createCheckpoint(projectId, tab.fileId, tab.content, 'Before AI edit');
+        } catch {
+          // Best-effort snapshot
+        }
+      }
+
+      updateProjectTab(projectId, tabId, (t) => ({
+        ...t,
+        content: proposedSql,
+        isDirty: proposedSql !== t.savedContent,
+      }));
+      set({
+        pendingAiDiff: null,
+        statusMessage: tab.fileId
+          ? `Applied AI SQL to "${tab.title}" (pre-AI checkpoint saved)`
+          : `Applied AI SQL to "${tab.title}"`,
+      });
+    },
+
+    requestAiFixForError: (errorMessage) => {
+      const { aiExposureMode } = get();
+      const nextMode = aiExposureMode === 'SchemaOnly' ? 'SchemaAndDiagnostics' : aiExposureMode;
+      set({
+        showAiPanel: true,
+        aiExposureMode: nextMode,
+        pendingAiFixPrompt: {
+          prompt: `My query failed with this error:\n\n${errorMessage}\n\nPlease explain why it failed and provide a corrected SQL query.`,
+          nonce: Date.now(),
+        },
+        statusMessage:
+          aiExposureMode === 'SchemaOnly'
+            ? 'Switched AI exposure to Schema + Diagnostics to diagnose SQL error'
+            : 'Sending SQL error to AI assistant…',
+      });
+    },
+
+    consumePendingAiFixPrompt: () => set({ pendingAiFixPrompt: null }),
+
+    createManualCheckpoint: async (fileIdOverride) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      if (!activeProjectId) return;
+      const tab = fileIdOverride
+        ? tabs.find((t) => t.fileId === fileIdOverride)
+        : tabs.find((t) => t.tabId === activeTabId);
+      const targetFileId = fileIdOverride ?? tab?.fileId;
+      if (!targetFileId) return;
+
+      const res = await promptDialog({
+        title: 'Save Named History Checkpoint',
+        message: 'Named checkpoints are always preserved when pruning old auto-snapshots.',
+        fields: [
+          {
+            key: 'label',
+            label: 'Checkpoint Label',
+            placeholder: 'e.g. Before adding customer join',
+            required: true,
+          },
+        ],
+        confirmLabel: 'Save Checkpoint',
+      });
+      if (!res?.label.trim()) return;
+
+      let content = tab?.content;
+      if (content === undefined) {
+        const fileRes = await api.getSqlFile(activeProjectId, targetFileId);
+        content = fileRes.content;
+      }
+
+      await api.createCheckpoint(activeProjectId, targetFileId, content, res.label.trim());
+      set({ statusMessage: `Saved checkpoint "${res.label.trim()}"` });
+    },
+
     setAiExposureMode: (mode) => set({ aiExposureMode: mode }),
     setStatusMessage: (msg) => set({ statusMessage: msg }),
   };

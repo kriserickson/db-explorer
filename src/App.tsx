@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AiChatPanel } from './components/AiChatPanel';
+import { AiDiffModal } from './components/AiDiffModal';
+import { AiSettingsModal } from './components/AiSettingsModal';
 import { AppDialogHost } from './components/AppDialogHost';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionModal } from './components/ConnectionModal';
@@ -87,6 +89,8 @@ export function App() {
       <ProjectModal />
       <SshProfileModal />
       <CommandPalette />
+      <AiSettingsModal />
+      <AiDiffModal />
       <AppDialogHost />
     </div>
   );

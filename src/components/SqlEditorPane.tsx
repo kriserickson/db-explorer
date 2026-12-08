@@ -1,5 +1,5 @@
 import Editor from '@monaco-editor/react';
-import { History, Play, Save, Search, Sparkles, Square } from 'lucide-react';
+import { BookmarkPlus, History, Play, Save, Search, Sparkles, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
 import { EditorTabs } from './EditorTabs';
@@ -23,6 +23,7 @@ export function SqlEditorPane({ height }: SqlEditorPaneProps) {
     runActiveQuery,
     cancelActiveQuery,
     openHistoryModal,
+    createManualCheckpoint,
     setShowCommandPalette,
     setShowAiPanel,
     openScratchTab,
@@ -76,14 +77,24 @@ export function SqlEditorPane({ height }: SqlEditorPaneProps) {
           </button>
 
           {activeTab?.fileId && (
-            <button
-              onClick={() => openHistoryModal(activeTab.fileId)}
-              className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
-              title="Inspect file revision history & diffs"
-            >
-              <History className="h-3.5 w-3.5 text-sky-400" />
-              History
-            </button>
+            <>
+              <button
+                onClick={() => void createManualCheckpoint(activeTab.fileId)}
+                className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
+                title="Save a named history checkpoint"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5 text-amber-400" />
+                Checkpoint
+              </button>
+              <button
+                onClick={() => openHistoryModal(activeTab.fileId)}
+                className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
+                title="Inspect file revision history & diffs"
+              >
+                <History className="h-3.5 w-3.5 text-sky-400" />
+                History
+              </button>
+            </>
           )}
 
           <button

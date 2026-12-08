@@ -277,14 +277,54 @@ public sealed record AiChatRequest(
     string? LastError,
     AiExposureMode ExposureMode,
     List<AiChatMessage> Messages,
-    AiProviderSettings? ProviderSettings = null
+    AiProviderSettings? ProviderSettings = null,
+    string? Database = null
 );
 
 public sealed record AiProviderSettings(
-    string Provider, // openai | anthropic | ollama | custom
+    string Provider, // openai | anthropic | gemini | ollama | custom
     string? BaseUrl,
     string? Model,
     string? ApiKey
+);
+
+public sealed record AiSettingsResponse(
+    string Provider,
+    string? BaseUrl,
+    string? Model,
+    bool HasApiKey
+);
+
+public sealed record UpdateAiSettingsRequest(
+    string Provider,
+    string? BaseUrl,
+    string? Model,
+    string? ApiKey = null,
+    bool ClearApiKey = false
+);
+
+public sealed record AiToolTrace(
+    string ToolName,
+    string ArgumentsSummary,
+    string ResultSummary
+);
+
+public sealed record AiSamplingApprovalRequest(
+    string ApprovalId,
+    string Sql,
+    string Reason,
+    string ConnectionId,
+    string? Database
+);
+
+public sealed record AiApprovalDecisionRequest(bool Approved);
+
+public sealed record AiApprovalResultResponse(
+    string ApprovalId,
+    bool Approved,
+    List<string>? Columns = null,
+    List<object?[]>? Rows = null,
+    string? Error = null
 );
 
 public sealed record AiChatResponse(
@@ -292,7 +332,12 @@ public sealed record AiChatResponse(
     string? SuggestedSql,
     List<string> ContextUsed,
     AiExposureMode ExposureMode,
-    bool UsedLocalFallback
+    bool UsedLocalFallback,
+    List<AiToolTrace>? ToolTraces = null,
+    AiSamplingApprovalRequest? PendingApproval = null
 );
+
+public sealed record CreateCheckpointRequest(string Content, string Label);
+public sealed record PruneHistoryResponse(int DeletedCount, int RemainingCount);
 
 public sealed record ConnectionTestResponse(bool Success, string Message, long LatencyMs, string? ServerVersion = null);
