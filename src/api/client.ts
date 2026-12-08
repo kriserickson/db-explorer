@@ -1,8 +1,12 @@
 import type {
+  AiApprovalResultResponse,
   AiChatMessage,
   AiChatResponse,
   AiExposureMode,
   AiProviderSettings,
+  AiSamplingApprovalRequest,
+  AiSettingsResponse,
+  AiToolTrace,
   ConnectionConfig,
   ConnectionTestResponse,
   DatabaseListResponse,
@@ -13,10 +17,13 @@ import type {
   GridApplyResponse,
   GridChangesetRequest,
   ProjectManifest,
+  PruneHistoryResponse,
+  QueryRunItem,
   SqlFileContentResponse,
   SqlFileEntry,
   SshProfile,
   SshTestResponse,
+  UpdateAiSettingsRequest,
 } from './types';
 
 interface EngineConn {
@@ -151,9 +158,21 @@ export const api = {
 
   getHistoryDetail: (historyId: number) => request<FileHistoryDetail>(`/api/history/${historyId}`),
 
-  revertSqlFile: (projectId: string, fileId: string, historyId: number) =>
+  revertSqlFile: (projectId: string, fileId: string, historyId: number, currentBufferContent?: string) =>
     request<SqlFileContentResponse>(`/api/projects/${projectId}/files/${fileId}/revert/${historyId}`, {
       method: 'POST',
+      body: JSON.stringify({ currentBufferContent: currentBufferContent ?? null }),
+    }),
+
+  createCheckpoint: (projectId: string, fileId: string, content: string, label: string) =>
+    request<FileHistoryItem>(`/api/projects/${projectId}/files/${fileId}/checkpoints`, {
+      method: 'POST',
+      body: JSON.stringify({ content, label }),
+    }),
+
+  pruneFileHistory: (projectId: string, fileId: string, keep = 50) =>
+    request<PruneHistoryResponse>(`/api/projects/${projectId}/files/${fileId}/history/prune?keep=${keep}`, {
+      method: 'DELETE',
     }),
 
   // Connections & SSH Profiles
@@ -211,6 +230,9 @@ export const api = {
   cancelQuery: (queryId: string) =>
     request<{ cancelled: boolean }>(`/api/queries/${queryId}/cancel`, { method: 'POST' }),
 
+  listQueryRuns: (projectId: string, limit = 100) =>
+    request<QueryRunItem[]>(`/api/projects/${projectId}/query-runs?limit=${limit}`),
+
   previewGridChanges: (changeset: GridChangesetRequest) =>
     request<GridApplyResponse>('/api/grid/preview', {
       method: 'POST',
@@ -224,9 +246,24 @@ export const api = {
     }),
 
   // AI Assistant
+  getAiSettings: () => request<AiSettingsResponse>('/api/ai/settings'),
+
+  saveAiSettings: (payload: UpdateAiSettingsRequest) =>
+    request<AiSettingsResponse>('/api/ai/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  resolveAiApproval: (approvalId: string, approved: boolean) =>
+    request<AiApprovalResultResponse>(`/api/ai/approvals/${approvalId}`, {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    }),
+
   aiChat: (payload: {
     projectId: string;
     connectionId?: string | null;
+    database?: string | null;
     activeSql?: string;
     lastError?: string | null;
     exposureMode: AiExposureMode;
@@ -237,4 +274,85 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  streamAiChat: async (
+    payload: {
+      projectId: string;
+      connectionId?: string | null;
+      database?: string | null;
+      activeSql?: string;
+      lastError?: string | null;
+      exposureMode: AiExposureMode;
+      messages: AiChatMessage[];
+      providerSettings?: AiProviderSettings;
+    },
+    handlers: {
+      onContext?: (contextUsed: string[]) => void;
+      onTool?: (trace: AiToolTrace) => void;
+      onDelta?: (text: string) => void;
+      onApprovalRequired?: (req: AiSamplingApprovalRequest) => void;
+      onDone?: (res: AiChatResponse) => void;
+      onError?: (message: string) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const engine = await resolveEngine();
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (engine.sessionToken) {
+      headers.set('Authorization', `Bearer ${engine.sessionToken}`);
+    }
+
+    const res = await fetch(`${engine.baseUrl}/api/ai/chat/stream`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const text = await res.text();
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    const dispatchBlock = (block: string) => {
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith('event:')) eventName = rawLine.slice(6).trim();
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
+      }
+      if (dataLines.length === 0) return;
+      const rawJson = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (eventName === 'context') handlers.onContext?.(parsed.contextUsed ?? []);
+        else if (eventName === 'tool') handlers.onTool?.(parsed as AiToolTrace);
+        else if (eventName === 'delta') handlers.onDelta?.(String(parsed.text ?? ''));
+        else if (eventName === 'approval_required') handlers.onApprovalRequired?.(parsed as AiSamplingApprovalRequest);
+        else if (eventName === 'done') handlers.onDone?.(parsed as AiChatResponse);
+        else if (eventName === 'error') handlers.onError?.(String(parsed.message ?? 'Stream error'));
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const part of parts) {
+        if (part.trim()) dispatchBlock(part);
+      }
+    }
+
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+  },
 };

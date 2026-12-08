@@ -8,6 +8,20 @@ public sealed class FirebirdProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.Firebird;
     public int DefaultPort => 3050;
+    public bool SupportsDatabaseEnforcedReadOnly => true;
+
+    public Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+    {
+        if (connection is FbConnection fbConn)
+        {
+            var tx = fbConn.BeginTransaction(new FbTransactionOptions
+            {
+                TransactionBehavior = FbTransactionBehavior.Read | FbTransactionBehavior.ReadCommitted | FbTransactionBehavior.RecVersion
+            });
+            return Task.FromResult<DbTransaction>(tx);
+        }
+        throw new NotSupportedException("Expected FbConnection for read-only Firebird transaction.");
+    }
 
     public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {

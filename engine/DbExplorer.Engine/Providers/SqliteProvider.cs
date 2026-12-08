@@ -8,6 +8,7 @@ public sealed class SqliteProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.Sqlite;
     public int DefaultPort => 0;
+    public bool SupportsDatabaseEnforcedReadOnly => true;
 
     public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {
@@ -18,6 +19,33 @@ public sealed class SqliteProvider : IDatabaseProvider
             Mode = SqliteOpenMode.ReadWriteCreate
         };
         return new SqliteConnection(builder.ToString());
+    }
+
+    public DbConnection CreateReadOnlyConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
+    {
+        var path = config.FilePath ?? databaseOverride ?? config.Database ?? ":memory:";
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = path == ":memory:" ? SqliteOpenMode.Memory : SqliteOpenMode.ReadOnly
+        };
+        return new SqliteConnection(builder.ToString());
+    }
+
+    public async Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA query_only = ON;";
+            await pragma.ExecuteNonQueryAsync(ct);
+        }
+        // Microsoft.Data.Sqlite defaults BeginTransactionAsync() to BEGIN IMMEDIATE, which acquires a write lock
+        // and fails on SqliteOpenMode.ReadOnly / query_only connections. Use deferred: true (BEGIN DEFERRED).
+        if (connection is SqliteConnection sqliteConn)
+        {
+            return sqliteConn.BeginTransaction(deferred: true);
+        }
+        return await connection.BeginTransactionAsync(ct);
     }
 
     public async Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
@@ -36,12 +64,12 @@ public sealed class SqliteProvider : IDatabaseProvider
     public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
     {
         var objects = new List<SchemaTableInfo>();
-        var tableRows = new List<(string Name, string Type)>();
+        var tableRows = new List<(string Name, string Type, bool HasRowId)>();
 
         await using (var cmd = connection.CreateCommand())
         {
             cmd.CommandText = """
-                SELECT name, UPPER(type)
+                SELECT name, UPPER(type), COALESCE(sql, '')
                 FROM sqlite_master
                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
                 ORDER BY type, name;
@@ -49,11 +77,15 @@ public sealed class SqliteProvider : IDatabaseProvider
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                tableRows.Add((reader.GetString(0), reader.GetString(1)));
+                var name = reader.GetString(0);
+                var type = reader.GetString(1);
+                var ddl = reader.GetString(2);
+                var hasRowId = type == "TABLE" && !System.Text.RegularExpressions.Regex.IsMatch(ddl, @"\bWITHOUT\s+ROWID\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                tableRows.Add((name, type, hasRowId));
             }
         }
 
-        foreach (var (name, objType) in tableRows)
+        foreach (var (name, objType, hasRowId) in tableRows)
         {
             var columns = new List<SchemaColumnInfo>();
             var fks = new List<SchemaForeignKeyInfo>();
@@ -90,7 +122,7 @@ public sealed class SqliteProvider : IDatabaseProvider
                 }
             }
 
-            objects.Add(new SchemaTableInfo("main", name, objType, columns, fks));
+            objects.Add(new SchemaTableInfo("main", name, objType, columns, fks, hasRowId));
         }
 
         return new DatabaseSchemaResponse(

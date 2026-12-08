@@ -8,6 +8,11 @@ public sealed class SqlServerProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.SqlServer;
     public int DefaultPort => 1433;
+    // Standalone SQL Server & LocalDB do not enforce session-level READ ONLY transactions on writable logins
+    public bool SupportsDatabaseEnforcedReadOnly => false;
+
+    public Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+        => throw new NotSupportedException("Database-enforced read-only sampling is disabled for SQL Server on writable connections.");
 
     public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {

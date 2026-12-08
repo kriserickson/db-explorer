@@ -8,6 +8,17 @@ public sealed class MySqlProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.MySql;
     public int DefaultPort => 3306;
+    public bool SupportsDatabaseEnforcedReadOnly => true;
+
+    public async Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SET TRANSACTION READ ONLY;";
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        return await connection.BeginTransactionAsync(ct);
+    }
 
     public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {

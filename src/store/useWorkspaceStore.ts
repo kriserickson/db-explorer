@@ -6,6 +6,7 @@ import type {
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
   ProjectManifest,
+  QueryRunItem,
 } from '../api/types';
 import { confirmDialog, promptDialog } from './useDialogStore';
 
@@ -16,12 +17,40 @@ export interface PendingCellEdit {
   newValue: unknown;
 }
 
+export interface StagedInsertRow {
+  insertId: string;
+  values: Record<string, unknown>; // omitted key = DB default; explicit null = SQL NULL
+}
+
+export interface StagedResultChanges {
+  edits: Record<string, PendingCellEdit>;
+  inserts: StagedInsertRow[];
+  deletes: number[];
+}
+
+export const EMPTY_STAGED_CHANGES: StagedResultChanges = {
+  edits: {},
+  inserts: [],
+  deletes: [],
+};
+
 export interface ResultTarget {
   projectId: string;
   connectionId: string;
   database: string | null;
   sql: string;
   queryId: string;
+  safeToRefresh: boolean;
+}
+
+export interface AiFixRequestSnapshot {
+  prompt: string;
+  projectId: string;
+  connectionId: string | null;
+  database: string | null;
+  sql: string;
+  errorMessage: string;
+  nonce: number;
 }
 
 export interface EditorTab {
@@ -38,11 +67,17 @@ export interface EditorTab {
   activeQueryId: string | null;
   queryResult: ExecuteQueryResponse | null;
   resultTarget: ResultTarget | null;
-  pendingEdits: Record<string, PendingCellEdit>;
+  resultStale: boolean;
+  activeResultSetIndex: number;
+  stagedByResult: Record<string, StagedResultChanges>; // key: `${queryId}::${resultSetIndex}`
 }
 
 export function schemaCacheKey(connectionId: string, database?: string | null): string {
   return `${connectionId}::${database ?? ''}`;
+}
+
+export function stagedResultKey(queryId: string, resultSetIndex: number): string {
+  return `${queryId}::${resultSetIndex}`;
 }
 
 function generateQueryId(): string {
@@ -63,6 +98,7 @@ interface WorkspaceState {
   activeTabIdByProject: Record<string, string | null>;
   databasesByConn: Record<string, string[]>;
   schemas: Record<string, DatabaseSchemaResponse>;
+  queryRuns: QueryRunItem[];
   historyFileId: string | null;
   showConnectionModal: boolean;
   editingConnection: ConnectionConfig | null;
@@ -70,6 +106,17 @@ interface WorkspaceState {
   showSshModal: boolean;
   showCommandPalette: boolean;
   showAiPanel: boolean;
+  showAiSettingsModal: boolean;
+  pendingAiDiff: {
+    projectId: string;
+    tabId: string;
+    fileId: string | null;
+    title: string;
+    originalSql: string;
+    proposedSql: string;
+  } | null;
+  pendingAiFixPrompt: AiFixRequestSnapshot | null;
+  aiEndpointScopeKey: string;
   aiExposureMode: AiExposureMode;
   statusMessage: string;
 
@@ -100,13 +147,21 @@ interface WorkspaceState {
   deleteConnection: (connectionId: string) => Promise<void>;
   deleteSshProfile: (sshProfileId: string) => Promise<void>;
 
-  // Query Execution & Grid Edits
+  // Query Execution, History & Grid Edits (scoped by queryId + resultSetIndex)
   runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
   rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
   cancelActiveQuery: () => Promise<void>;
+  loadQueryRuns: () => Promise<void>;
+  setActiveResultSetIndex: (index: number) => void;
   stageCellEdit: (rowIndex: number, columnName: string, originalValue: unknown, newValue: unknown) => void;
+  addPendingInsertRow: () => void;
+  updatePendingInsertCell: (insertId: string, columnName: string, value: unknown) => void;
+  unsetPendingInsertCell: (insertId: string, columnName: string) => void;
+  removePendingInsertRow: (insertId: string) => void;
+  togglePendingDeleteRow: (rowIndex: number) => void;
   clearPendingEdits: () => void;
-  clearPendingEditsForTab: (projectId: string, tabId: string, expectedQueryId?: string) => void;
+  clearPendingEditsForResult: (projectId: string, tabId: string, queryId: string, resultSetIndex: number) => void;
+  markResultStale: (projectId: string, tabId: string, queryId: string) => void;
 
   // Modals & UI
   openHistoryModal: (fileId: string | null) => void;
@@ -116,6 +171,14 @@ interface WorkspaceState {
   setShowSshModal: (open: boolean) => void;
   setShowCommandPalette: (open: boolean) => void;
   setShowAiPanel: (open: boolean) => void;
+  setShowAiSettingsModal: (open: boolean) => void;
+  openAiDiffModal: (proposedSql: string) => void;
+  closeAiDiffModal: () => void;
+  applyAiSqlToTab: (projectId: string, tabId: string, proposedSql: string) => Promise<boolean>;
+  requestAiFixForError: (snapshot: Omit<AiFixRequestSnapshot, 'prompt' | 'nonce'>) => void;
+  consumePendingAiFixPrompt: () => void;
+  setAiEndpointScopeKey: (scopeKey: string) => void;
+  createManualCheckpoint: (fileId?: string | null) => Promise<void>;
   setAiExposureMode: (mode: AiExposureMode) => void;
   setStatusMessage: (msg: string) => void;
 }
@@ -153,6 +216,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     });
   };
 
+  const mutateActiveStaged = (updater: (cur: StagedResultChanges) => StagedResultChanges) => {
+    const { activeTabId } = get();
+    if (!activeTabId) return;
+    updateTab(activeTabId, (t) => {
+      // Never allow staging changes while a replacement query is executing or when no result is bound
+      if (t.isExecuting || !t.resultTarget) return t;
+      const key = stagedResultKey(t.resultTarget.queryId, t.activeResultSetIndex);
+      const cur = t.stagedByResult[key] ?? EMPTY_STAGED_CHANGES;
+      const next = updater(cur);
+      return {
+        ...t,
+        stagedByResult: { ...t.stagedByResult, [key]: next },
+      };
+    });
+  };
+
   const executeForTab = async (
     projectId: string,
     tabId: string,
@@ -166,18 +245,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       ...t,
       isExecuting: true,
       activeQueryId: queryId,
-      pendingEdits: {},
+      resultStale: false,
+      stagedByResult: {},
     }));
     set({ statusMessage: 'Executing query...' });
 
     try {
       const result = await api.executeQuery(projectId, connectionId, sql, fileId, database, queryId);
+      const setCount = result.resultSets?.length ?? 1;
       const target: ResultTarget = {
         projectId,
         connectionId,
         database,
         sql,
         queryId: result.queryId,
+        safeToRefresh: Boolean(result.safeToRefresh),
       };
       updateProjectTab(projectId, tabId, (t) =>
         t.activeQueryId === queryId
@@ -186,13 +268,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               isExecuting: false,
               queryResult: result,
               resultTarget: target,
+              resultStale: false,
+              activeResultSetIndex: 0,
+              stagedByResult: {},
             }
           : t
       );
+      if (get().activeProjectId === projectId) {
+        void get().loadQueryRuns();
+      }
       set({
         statusMessage: result.error
           ? `Query error (${result.durationMs} ms)`
-          : `${result.rows.length} rows in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
+          : `${result.rows.length} rows${setCount > 1 ? ` (${setCount} result sets)` : ''} in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
       });
     } catch (err) {
       updateProjectTab(projectId, tabId, (t) =>
@@ -213,6 +301,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     activeTabIdByProject: {},
     databasesByConn: {},
     schemas: {},
+    queryRuns: [],
     historyFileId: null,
     showConnectionModal: false,
     editingConnection: null,
@@ -220,13 +309,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     showSshModal: false,
     showCommandPalette: false,
     showAiPanel: true,
+    showAiSettingsModal: false,
+    pendingAiDiff: null,
+    pendingAiFixPrompt: null,
+    aiEndpointScopeKey: 'default',
     aiExposureMode: 'SchemaOnly',
     statusMessage: 'Connecting to C# engine...',
 
     bootstrap: async () => {
       try {
-        const projects = await api.listProjects();
-        set({ projects, statusMessage: 'Engine ready' });
+        const [projects, aiSettings] = await Promise.all([
+          api.listProjects(),
+          api.getAiSettings().catch(() => null),
+        ]);
+        const aiScope = aiSettings
+          ? `${aiSettings.provider}::${aiSettings.boundOrigin ?? aiSettings.baseUrl ?? ''}`
+          : 'default';
+        set({ projects, aiEndpointScopeKey: aiScope, statusMessage: 'Engine ready' });
         if (projects.length > 0) {
           const currentId = get().activeProjectId;
           const targetId = currentId && projects.some((p) => p.id === currentId) ? currentId : projects[0].id;
@@ -249,7 +348,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!project) return;
       if (state.activeProjectId === projectId && state.tabs.length > 0) return;
 
-      // Persist outgoing project's tabs so unsaved edits and scratch consoles are preserved
       const nextTabsByProject = { ...state.tabsByProject };
       const nextActiveByProject = { ...state.activeTabIdByProject };
       if (state.activeProjectId) {
@@ -266,7 +364,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeTabId: restoredActive,
         tabsByProject: nextTabsByProject,
         activeTabIdByProject: nextActiveByProject,
+        queryRuns: [],
       });
+
+      void get().loadQueryRuns();
 
       const defaultConn = project.connections[0] ?? null;
       if (defaultConn) {
@@ -278,7 +379,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }
       }
 
-      // Only open initial file/console if this project has never had tabs initialized yet
       if (restoredTabs === undefined) {
         if (project.files.length > 0) {
           await get().openFile(projectId, project.files[0].id);
@@ -332,10 +432,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeQueryId: null,
         queryResult: null,
         resultTarget: null,
-        pendingEdits: {},
+        resultStale: false,
+        activeResultSetIndex: 0,
+        stagedByResult: {},
       };
 
-      // Deduplicate against latest state after async fetch completes
       set((s) => {
         if (s.activeProjectId !== projectId) {
           const projTabs = s.tabsByProject[projectId] ?? [];
@@ -375,7 +476,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const activeTab = get().tabs.find((t) => t.tabId === get().activeTabId);
       const project = get().projects.find((p) => p.id === get().activeProjectId);
       const connId = opts?.connectionId ?? activeTab?.connectionId ?? project?.connections[0]?.id ?? null;
-      const db = opts?.database ?? activeTab?.database ?? null;
+      const db = opts?.database !== undefined ? opts.database : (activeTab?.database ?? null);
       const title = opts?.title ?? `Console ${scratchCounter++}`;
       const content = opts?.content ?? `-- ${title}\nSELECT 1;\n`;
 
@@ -392,7 +493,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeQueryId: null,
         queryResult: null,
         resultTarget: null,
-        pendingEdits: {},
+        resultStale: false,
+        activeResultSetIndex: 0,
+        stagedByResult: {},
       };
 
       set((s) => {
@@ -490,7 +593,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       await api.deleteSqlFile(activeProjectId, fileId, deleteFromDisk);
       await get().reloadProjects();
 
-      // Update against the latest tab state so concurrent typing in other tabs is preserved
       set((s) => {
         const nextProjTabs = (s.tabsByProject[activeProjectId] ?? []).filter((t) => t.fileId !== fileId);
         const nextTabsByProject = { ...s.tabsByProject, [activeProjectId]: nextProjTabs };
@@ -553,7 +655,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!activeProjectId || !tab) return;
 
-      // Saving a scratch console promotes it to a named SQL file in the project via in-app dialog
       if (!tab.fileId) {
         const result = await promptDialog({
           title: 'Save Scratch Console to Project',
@@ -707,35 +808,109 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!tab?.activeQueryId || !tab.isExecuting) return;
       set({ statusMessage: 'Cancelling query…' });
       await api.cancelQuery(tab.activeQueryId);
-      // Keep isExecuting=true until executeForTab resolves so the UI reflects real completion
+    },
+
+    loadQueryRuns: async () => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return;
+      try {
+        const queryRuns = await api.listQueryRuns(activeProjectId, 100);
+        if (get().activeProjectId === activeProjectId) {
+          set({ queryRuns });
+        }
+      } catch {
+        // Best effort
+      }
+    },
+
+    // Preserve staged changes per result set; selecting the active set is a no-op
+    setActiveResultSetIndex: (index) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => (t.activeResultSetIndex === index ? t : { ...t, activeResultSetIndex: index }));
     },
 
     stageCellEdit: (rowIndex, columnName, originalValue, newValue) => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
       const key = `${rowIndex}::${columnName}`;
-      updateTab(activeTabId, (t) => {
-        const next = { ...t.pendingEdits };
-        if (String(originalValue ?? '') === String(newValue ?? '')) {
-          delete next[key];
+      mutateActiveStaged((cur) => {
+        const nextEdits = { ...cur.edits };
+        const same =
+          (originalValue === null || originalValue === undefined) && (newValue === null || newValue === undefined)
+            ? true
+            : originalValue === newValue || (typeof originalValue === 'string' && originalValue === newValue);
+        if (same) {
+          delete nextEdits[key];
         } else {
-          next[key] = { rowIndex, columnName, originalValue, newValue };
+          nextEdits[key] = { rowIndex, columnName, originalValue, newValue };
         }
-        return { ...t, pendingEdits: next };
+        return { ...cur, edits: nextEdits };
+      });
+    },
+
+    addPendingInsertRow: () => {
+      const insertId = `ins_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: [{ insertId, values: {} }, ...cur.inserts],
+      }));
+    },
+
+    updatePendingInsertCell: (insertId, columnName, value) => {
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: cur.inserts.map((ins) =>
+          ins.insertId === insertId ? { ...ins, values: { ...ins.values, [columnName]: value } } : ins
+        ),
+      }));
+    },
+
+    unsetPendingInsertCell: (insertId, columnName) => {
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: cur.inserts.map((ins) => {
+          if (ins.insertId !== insertId) return ins;
+          const nextVals = { ...ins.values };
+          delete nextVals[columnName];
+          return { ...ins, values: nextVals };
+        }),
+      }));
+    },
+
+    removePendingInsertRow: (insertId) => {
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: cur.inserts.filter((ins) => ins.insertId !== insertId),
+      }));
+    },
+
+    togglePendingDeleteRow: (rowIndex) => {
+      mutateActiveStaged((cur) => {
+        const exists = cur.deletes.includes(rowIndex);
+        return {
+          ...cur,
+          deletes: exists ? cur.deletes.filter((r) => r !== rowIndex) : [...cur.deletes, rowIndex],
+        };
       });
     },
 
     clearPendingEdits: () => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
-      updateTab(activeTabId, (t) => ({ ...t, pendingEdits: {} }));
+      mutateActiveStaged(() => EMPTY_STAGED_CHANGES);
     },
 
-    clearPendingEditsForTab: (projectId, tabId, expectedQueryId) => {
+    clearPendingEditsForResult: (projectId, tabId, queryId, resultSetIndex) => {
+      const key = stagedResultKey(queryId, resultSetIndex);
       updateProjectTab(projectId, tabId, (t) => {
-        if (expectedQueryId && t.resultTarget?.queryId !== expectedQueryId) return t;
-        return { ...t, pendingEdits: {} };
+        if (!t.stagedByResult[key]) return t;
+        const nextStaged = { ...t.stagedByResult };
+        delete nextStaged[key];
+        return { ...t, stagedByResult: nextStaged };
       });
+    },
+
+    markResultStale: (projectId, tabId, queryId) => {
+      updateProjectTab(projectId, tabId, (t) =>
+        t.resultTarget?.queryId === queryId ? { ...t, resultStale: true } : t
+      );
     },
 
     openHistoryModal: (fileId) => set({ historyFileId: fileId }),
@@ -745,6 +920,155 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     setShowSshModal: (open) => set({ showSshModal: open }),
     setShowCommandPalette: (open) => set({ showCommandPalette: open }),
     setShowAiPanel: (open) => set({ showAiPanel: open }),
+    setShowAiSettingsModal: (open) => set({ showAiSettingsModal: open }),
+
+    openAiDiffModal: (proposedSql) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!activeProjectId || !tab) {
+        get().openScratchTab({ title: 'AI Query', content: proposedSql });
+        return;
+      }
+      set({
+        pendingAiDiff: {
+          projectId: activeProjectId,
+          tabId: tab.tabId,
+          fileId: tab.fileId,
+          title: tab.title,
+          originalSql: tab.content,
+          proposedSql,
+        },
+      });
+    },
+
+    closeAiDiffModal: () => set({ pendingAiDiff: null }),
+
+    applyAiSqlToTab: async (projectId, tabId, proposedSql) => {
+      const findTab = (s: WorkspaceState) => {
+        const tabList = s.activeProjectId === projectId ? s.tabs : (s.tabsByProject[projectId] ?? []);
+        return tabList.find((t) => t.tabId === tabId);
+      };
+
+      const initialTab = findTab(get());
+      if (!initialTab) return false;
+
+      const expectedContent = initialTab.content;
+
+      // Record a pre_ai_edit checkpoint BEFORE overwriting; abort if checkpoint fails so unsaved SQL is never lost
+      if (initialTab.fileId) {
+        try {
+          await api.createCheckpoint(projectId, initialTab.fileId, expectedContent, 'Before AI edit');
+        } catch (err) {
+          set({
+            statusMessage: `Pre-AI checkpoint failed — editor was not modified: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          return false;
+        }
+      }
+
+      // Only apply if the buffer still matches the exact checkpointed revision (prevent overwriting concurrent edits)
+      let applied = false;
+      let tabTitle = initialTab.title;
+      set((s) => {
+        const currentTab = findTab(s);
+        if (!currentTab || currentTab.content !== expectedContent) {
+          return s;
+        }
+
+        applied = true;
+        tabTitle = currentTab.title;
+        const applyUpdate = (t: EditorTab): EditorTab =>
+          t.tabId === tabId
+            ? { ...t, content: proposedSql, isDirty: proposedSql !== t.savedContent }
+            : t;
+
+        if (s.activeProjectId === projectId) {
+          const nextTabs = s.tabs.map(applyUpdate);
+          return {
+            tabs: nextTabs,
+            tabsByProject: { ...s.tabsByProject, [projectId]: nextTabs },
+            pendingAiDiff: null,
+          };
+        }
+
+        const stored = s.tabsByProject[projectId];
+        if (!stored) return s;
+        return {
+          tabsByProject: { ...s.tabsByProject, [projectId]: stored.map(applyUpdate) },
+          pendingAiDiff: null,
+        };
+      });
+
+      if (!applied) {
+        set({
+          statusMessage: 'Editor changed while saving pre-AI checkpoint — AI edit was not applied to avoid overwriting your typing.',
+        });
+        return false;
+      }
+
+      set({
+        statusMessage: initialTab.fileId
+          ? `Applied AI SQL to "${tabTitle}" (pre-AI checkpoint saved)`
+          : `Applied AI SQL to "${tabTitle}"`,
+      });
+      return true;
+    },
+
+    requestAiFixForError: (snapshot) => {
+      const { aiExposureMode } = get();
+      const nextMode = aiExposureMode === 'SchemaOnly' ? 'SchemaAndDiagnostics' : aiExposureMode;
+      set({
+        showAiPanel: true,
+        aiExposureMode: nextMode,
+        pendingAiFixPrompt: {
+          ...snapshot,
+          prompt: `My query failed with this error:\n\n${snapshot.errorMessage}\n\nPlease explain why it failed and provide a corrected SQL query.`,
+          nonce: Date.now(),
+        },
+        statusMessage:
+          aiExposureMode === 'SchemaOnly'
+            ? 'Switched AI exposure to Schema + Diagnostics to diagnose SQL error'
+            : 'Sending failed query & error snapshot to AI assistant…',
+      });
+    },
+
+    consumePendingAiFixPrompt: () => set({ pendingAiFixPrompt: null }),
+    setAiEndpointScopeKey: (scopeKey) => set({ aiEndpointScopeKey: scopeKey }),
+
+    createManualCheckpoint: async (fileIdOverride) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      if (!activeProjectId) return;
+      const tab = fileIdOverride
+        ? tabs.find((t) => t.fileId === fileIdOverride)
+        : tabs.find((t) => t.tabId === activeTabId);
+      const targetFileId = fileIdOverride ?? tab?.fileId;
+      if (!targetFileId) return;
+
+      const res = await promptDialog({
+        title: 'Save Named History Checkpoint',
+        message: 'Named checkpoints are always preserved when pruning old auto-snapshots.',
+        fields: [
+          {
+            key: 'label',
+            label: 'Checkpoint Label',
+            placeholder: 'e.g. Before adding customer join',
+            required: true,
+          },
+        ],
+        confirmLabel: 'Save Checkpoint',
+      });
+      if (!res?.label.trim()) return;
+
+      let content = tab?.content;
+      if (content === undefined) {
+        const fileRes = await api.getSqlFile(activeProjectId, targetFileId);
+        content = fileRes.content;
+      }
+
+      await api.createCheckpoint(activeProjectId, targetFileId, content, res.label.trim());
+      set({ statusMessage: `Saved checkpoint "${res.label.trim()}"` });
+    },
+
     setAiExposureMode: (mode) => set({ aiExposureMode: mode }),
     setStatusMessage: (msg) => set({ statusMessage: msg }),
   };

@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -8,46 +10,323 @@ namespace DbExplorer.Engine.Services;
 
 public sealed partial class AiAssistantService
 {
+    private static readonly JsonSerializerOptions CamelJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    private sealed record PendingSamplingApproval(
+        string ApprovalId,
+        string ProjectId,
+        string ConnectionId,
+        string? Database,
+        string Sql,
+        string Reason,
+        string TargetFingerprint,
+        string TargetSummary,
+        DateTimeOffset CreatedAt
+    );
+
     private readonly AppDatabase _appDb;
     private readonly ProjectService _projects;
-    private readonly HttpClient _http;
+    private readonly QueryExecutionService _queryExec;
+    private readonly IHttpClientFactory _httpFactory;
+    private readonly ConcurrentDictionary<string, PendingSamplingApproval> _pendingApprovals = new();
 
-    public AiAssistantService(AppDatabase appDb, ProjectService projects, HttpClient http)
+    public AiAssistantService(
+        AppDatabase appDb,
+        ProjectService projects,
+        QueryExecutionService queryExec,
+        IHttpClientFactory httpFactory)
     {
         _appDb = appDb;
         _projects = projects;
-        _http = http;
+        _queryExec = queryExec;
+        _httpFactory = httpFactory;
     }
 
+    private HttpClient CreateHttpClient() => _httpFactory.CreateClient("ai");
+
     public async Task<AiChatResponse> ChatAsync(AiChatRequest req, CancellationToken ct)
+    {
+        var collected = new StringBuilder();
+        var contextUsed = new List<string>();
+        var toolTraces = new List<AiToolTrace>();
+        var pendingApprovals = new List<AiSamplingApprovalRequest>();
+        var usedFallback = false;
+
+        await RunChatCoreAsync(
+            req,
+            onEvent: (eventName, payload) =>
+            {
+                switch (eventName)
+                {
+                    case "context":
+                        if (payload is List<string> ctx) contextUsed = ctx;
+                        break;
+                    case "tool":
+                        if (payload is AiToolTrace trace) toolTraces.Add(trace);
+                        break;
+                    case "delta":
+                        if (payload is string delta) collected.Append(delta);
+                        break;
+                    case "approval_required":
+                        if (payload is AiSamplingApprovalRequest appr) pendingApprovals.Add(appr);
+                        break;
+                    case "fallback":
+                        usedFallback = true;
+                        break;
+                }
+                return Task.CompletedTask;
+            },
+            ct);
+
+        var reply = collected.ToString();
+        return new AiChatResponse(
+            reply,
+            ExtractSqlBlock(reply),
+            contextUsed,
+            req.ExposureMode,
+            usedFallback,
+            toolTraces.Count > 0 ? toolTraces : null,
+            pendingApprovals.FirstOrDefault(),
+            pendingApprovals.Count > 0 ? pendingApprovals : null
+        );
+    }
+
+    public async Task StreamChatAsync(AiChatRequest req, HttpResponse response, CancellationToken ct)
+    {
+        response.StatusCode = StatusCodes.Status200OK;
+        response.ContentType = "text/event-stream; charset=utf-8";
+        response.Headers.CacheControl = "no-cache";
+        response.Headers.Connection = "keep-alive";
+        response.Headers["X-Accel-Buffering"] = "no";
+
+        var fullReply = new StringBuilder();
+        var contextUsed = new List<string>();
+        var toolTraces = new List<AiToolTrace>();
+        var pendingApprovals = new List<AiSamplingApprovalRequest>();
+        var usedFallback = false;
+
+        async Task WriteSseAsync(string eventName, object data, CancellationToken writeCt)
+        {
+            var json = JsonSerializer.Serialize(data, CamelJson);
+            await response.WriteAsync($"event: {eventName}\ndata: {json}\n\n", writeCt);
+            await response.Body.FlushAsync(writeCt);
+        }
+
+        try
+        {
+            await RunChatCoreAsync(
+                req,
+                onEvent: async (eventName, payload) =>
+                {
+                    switch (eventName)
+                    {
+                        case "context":
+                            if (payload is List<string> ctx)
+                            {
+                                contextUsed = ctx;
+                                await WriteSseAsync("context", new { contextUsed = ctx }, ct);
+                            }
+                            break;
+                        case "tool":
+                            if (payload is AiToolTrace trace)
+                            {
+                                toolTraces.Add(trace);
+                                await WriteSseAsync("tool", trace, ct);
+                            }
+                            break;
+                        case "delta":
+                            if (payload is string delta)
+                            {
+                                fullReply.Append(delta);
+                                await WriteSseAsync("delta", new { text = delta }, ct);
+                            }
+                            break;
+                        case "approval_required":
+                            if (payload is AiSamplingApprovalRequest appr)
+                            {
+                                pendingApprovals.Add(appr);
+                                await WriteSseAsync("approval_required", appr, ct);
+                            }
+                            break;
+                        case "fallback":
+                            usedFallback = true;
+                            break;
+                    }
+                },
+                ct);
+
+            var finalText = fullReply.ToString();
+            await WriteSseAsync("done", new
+            {
+                reply = finalText,
+                suggestedSql = ExtractSqlBlock(finalText),
+                contextUsed,
+                exposureMode = req.ExposureMode,
+                usedLocalFallback = usedFallback,
+                toolTraces,
+                pendingApproval = pendingApprovals.FirstOrDefault(),
+                pendingApprovals
+            }, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Browser disconnected or user clicked Stop
+        }
+        catch (OperationCanceledException)
+        {
+            // Provider HttpClient timeout while browser is still connected — emit a terminal SSE error!
+            await WriteSseAsync("error", new { message = "AI provider request timed out." }, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                await WriteSseAsync("error", new { message = ex.Message }, CancellationToken.None);
+            }
+        }
+    }
+
+    public async Task<AiApprovalResultResponse> ResolveSamplingApprovalAsync(
+        string approvalId,
+        bool approved,
+        CancellationToken ct)
+    {
+        PruneExpiredApprovals();
+        if (!_pendingApprovals.TryRemove(approvalId, out var pending))
+        {
+            return new AiApprovalResultResponse(approvalId, false, Error: "Approval request expired or already used.");
+        }
+
+        if (!approved)
+        {
+            return new AiApprovalResultResponse(approvalId, false);
+        }
+
+        if (!QueryExecutionService.IsSingleReadOnlySelect(pending.Sql))
+        {
+            return new AiApprovalResultResponse(approvalId, false, Error: "Blocked: only a single read-only SELECT statement is allowed for sampling.");
+        }
+
+        try
+        {
+            var project = _projects.GetProject(pending.ProjectId);
+            var connConfig = project.Connections.FirstOrDefault(c => c.Id == pending.ConnectionId);
+            if (connConfig is null)
+            {
+                return new AiApprovalResultResponse(approvalId, false, Error: "Approval invalidated: connection no longer exists.");
+            }
+
+            // Verify connection target has not been repointed since approval was issued
+            var currentEffectiveDb = QueryExecutionService.ResolveEffectiveDatabase(connConfig, pending.Database);
+            var currentFingerprint = ComputeTargetFingerprint(connConfig, currentEffectiveDb);
+            if (!string.Equals(currentFingerprint, pending.TargetFingerprint, StringComparison.Ordinal))
+            {
+                return new AiApprovalResultResponse(
+                    approvalId,
+                    false,
+                    Error: "Approval invalidated: connection target changed since this sampling request was issued.");
+            }
+
+            if (!_queryExec.SupportsDatabaseEnforcedReadOnly(connConfig.Kind))
+            {
+                return new AiApprovalResultResponse(
+                    approvalId,
+                    false,
+                    Error: $"Database-enforced read-only sampling is disabled for {connConfig.Kind} connections.");
+            }
+
+            // Open a database-enforced read-only connection & read-only transaction (always rolled back)
+            var (conn, provider, tunnel) = await _queryExec.OpenReadOnlyConnectionAsync(project, connConfig, ct, pending.Database);
+            using (tunnel)
+            await using (conn)
+            {
+                await using var tx = await provider.BeginReadOnlyTransactionAsync(conn, ct);
+                try
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = pending.Sql;
+                    cmd.CommandTimeout = 15;
+
+                    await using var reader = await cmd.ExecuteReaderAsync(ct);
+                    var cols = new List<string>();
+                    for (var i = 0; i < reader.FieldCount; i++)
+                    {
+                        cols.Add(reader.GetName(i));
+                    }
+
+                    var rows = new List<object?[]>();
+                    const int maxSampleRows = 5;
+                    while (rows.Count < maxSampleRows && await reader.ReadAsync(ct))
+                    {
+                        var row = new object?[reader.FieldCount];
+                        for (var i = 0; i < reader.FieldCount; i++)
+                        {
+                            var val = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                            row[i] = val is byte[] b ? $"<{b.Length} bytes>" : val?.ToString();
+                        }
+                        rows.Add(row);
+                    }
+
+                    return new AiApprovalResultResponse(approvalId, true, cols, rows);
+                }
+                finally
+                {
+                    try { await tx.RollbackAsync(ct); } catch { }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return new AiApprovalResultResponse(approvalId, false, Error: ex.Message);
+        }
+    }
+
+    private async Task RunChatCoreAsync(
+        AiChatRequest req,
+        Func<string, object, Task> onEvent,
+        CancellationToken ct)
     {
         var contextUsed = new List<string>();
         var systemPrompt = new StringBuilder();
         systemPrompt.AppendLine("You are an expert SQL assistant embedded inside DB Explorer.");
         systemPrompt.AppendLine("Write concise, dialect-accurate SQL. Wrap runnable SQL in a single ```sql code block.");
+        systemPrompt.AppendLine("Use schema tools when you need exact column names, types, or foreign key relationships.");
 
         DatabaseSchemaResponse? schema = null;
         ConnectionConfig? conn = null;
+        string? effectiveDb = null;
+
         if (!string.IsNullOrWhiteSpace(req.ConnectionId))
         {
             var project = _projects.GetProject(req.ProjectId);
             conn = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId);
-            var effectiveDb = conn is null ? null : QueryExecutionService.ResolveEffectiveDatabase(conn, null);
-            schema = _appDb.GetCachedSchema(req.ConnectionId, effectiveDb);
+            if (conn is not null)
+            {
+                effectiveDb = QueryExecutionService.ResolveEffectiveDatabase(conn, req.Database);
+                schema = _appDb.GetCachedSchema(req.ConnectionId, effectiveDb);
+            }
         }
 
         if (conn is not null)
         {
             systemPrompt.AppendLine($"Target Dialect: {conn.Kind}");
             contextUsed.Add($"Dialect: {conn.Kind}");
+            if (!string.IsNullOrWhiteSpace(effectiveDb))
+            {
+                systemPrompt.AppendLine($"Target Database: {effectiveDb}");
+                contextUsed.Add($"DB: {effectiveDb}");
+            }
         }
 
         if (schema is not null && schema.Objects.Count > 0)
         {
-            // Filter to most relevant tables if schema is huge, otherwise include concise DDL summary
             var lastUserMsg = req.Messages.LastOrDefault(m => m.Role == "user")?.Content ?? string.Empty;
-            var relevant = SelectRelevantTables(schema.Objects, lastUserMsg, 25);
-            systemPrompt.AppendLine("\nDatabase Schema (cached metadata — zero row data):");
+            var relevant = SelectRelevantTables(schema.Objects, lastUserMsg, 20);
+            systemPrompt.AppendLine($"\nDatabase Schema ({relevant.Count}/{schema.Objects.Count} tables/views — cached metadata, zero row data):");
             foreach (var tbl in relevant)
             {
                 var cols = string.Join(", ", tbl.Columns.Select(c =>
@@ -58,13 +337,13 @@ public sealed partial class AiAssistantService
                     systemPrompt.AppendLine($"    FK {fk.ColumnName} -> {fk.ReferencedSchema}.{fk.ReferencedTable}.{fk.ReferencedColumn}");
                 }
             }
-            contextUsed.Add($"Schema: {relevant.Count}/{schema.Objects.Count} tables/views");
+            contextUsed.Add($"Schema: {relevant.Count}/{schema.Objects.Count} objects");
         }
 
         if (!string.IsNullOrWhiteSpace(req.ActiveSql))
         {
             systemPrompt.AppendLine("\nActive SQL Editor Content:\n```sql\n" + req.ActiveSql + "\n```");
-            contextUsed.Add("Active SQL buffer");
+            contextUsed.Add("Active SQL");
         }
 
         if (req.ExposureMode >= AiExposureMode.SchemaAndDiagnostics && !string.IsNullOrWhiteSpace(req.LastError))
@@ -73,100 +352,824 @@ public sealed partial class AiAssistantService
             contextUsed.Add("Last SQL error");
         }
 
-        // Resolve provider configuration (request settings or environment variables)
-        var provider = req.ProviderSettings?.Provider ?? "openai";
-        var apiKey = req.ProviderSettings?.ApiKey ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-        var baseUrl = req.ProviderSettings?.BaseUrl
-            ?? (provider == "ollama" ? "http://localhost:11434/v1" : "https://api.openai.com/v1");
-        var model = req.ProviderSettings?.Model
-            ?? (provider == "ollama" ? "llama3.1" : "gpt-4o-mini");
+        await onEvent("context", contextUsed);
 
-        if (string.IsNullOrWhiteSpace(apiKey) && provider != "ollama")
+        // Resolve provider & endpoint-scoped credentials (NEVER reuse a secret across different providers or origins)
+        var (storedPublic, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
+        var provider = (req.ProviderSettings?.Provider ?? storedPublic.Provider ?? "openai").Trim().ToLowerInvariant();
+        var model = req.ProviderSettings?.Model ?? storedPublic.Model ?? DefaultModelFor(provider);
+        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(provider);
+        var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
+
+        string? apiKey = null;
+        if (!string.IsNullOrWhiteSpace(req.ProviderSettings?.ApiKey))
         {
-            return BuildLocalFallback(req, schema, contextUsed);
+            apiKey = req.ProviderSettings.ApiKey;
+        }
+        else if (!string.IsNullOrWhiteSpace(storedKey) &&
+                 string.Equals(boundProvider, provider, StringComparison.OrdinalIgnoreCase) &&
+                 !string.IsNullOrWhiteSpace(resolvedOrigin) &&
+                 string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
+        {
+            apiKey = storedKey;
+        }
+        else
+        {
+            apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
         }
 
-        try
-        {
-            var payloadMessages = new List<object>
-            {
-                new { role = "system", content = systemPrompt.ToString() }
-            };
-            payloadMessages.AddRange(req.Messages.Select(m => (object)new { role = m.Role, content = m.Content }));
+        // Allow keyless requests for `ollama` AND for `custom` when a valid baseUrl is configured
+        var requiresApiKey = provider is "openai" or "anthropic" or "gemini";
+        var missingBaseUrl = string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null;
 
+        if (missingBaseUrl || (requiresApiKey && string.IsNullOrWhiteSpace(apiKey)))
+        {
+            await onEvent("fallback", true);
+            await RunLocalFallbackAsync(req, conn, effectiveDb, schema, contextUsed, onEvent, ct);
+            return;
+        }
+
+        var samplingSupported = conn is not null && _queryExec.SupportsDatabaseEnforcedReadOnly(conn.Kind);
+
+        switch (provider)
+        {
+            case "anthropic":
+                await RunAnthropicWithToolsAsync(req, conn, effectiveDb, schema, samplingSupported, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
+                break;
+            case "gemini":
+                await RunGeminiStreamAsync(req, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
+                break;
+            default:
+                await RunOpenAiCompatibleWithToolsAsync(req, conn, effectiveDb, schema, samplingSupported, systemPrompt.ToString(), baseUrl, model, apiKey, onEvent, ct);
+                break;
+        }
+    }
+
+    private async Task RunOpenAiCompatibleWithToolsAsync(
+        AiChatRequest req,
+        ConnectionConfig? conn,
+        string? effectiveDb,
+        DatabaseSchemaResponse? schema,
+        bool samplingSupported,
+        string systemPrompt,
+        string baseUrl,
+        string model,
+        string? apiKey,
+        Func<string, object, Task> onEvent,
+        CancellationToken ct)
+    {
+        var messages = new List<object>
+        {
+            new { role = "system", content = systemPrompt }
+        };
+        messages.AddRange(req.Messages.Select(m => (object)new { role = m.Role, content = m.Content }));
+
+        var tools = BuildOpenAiToolDefinitions(req.ExposureMode, schema is not null, conn is not null, samplingSupported);
+
+        for (var round = 0; round < 4; round++)
+        {
+            var allowToolsThisRound = tools.Count > 0 && round < 3;
             using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/chat/completions");
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
                 httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             }
-            httpReq.Content = new StringContent(JsonSerializer.Serialize(new
-            {
-                model,
-                messages = payloadMessages,
-                temperature = 0.2
-            }), Encoding.UTF8, "application/json");
 
-            using var res = await _http.SendAsync(httpReq, ct);
-            var body = await res.Content.ReadAsStringAsync(ct);
+            var bodyObj = allowToolsThisRound
+                ? (object)new { model, messages, tools, temperature = 0.2, stream = true }
+                : new { model, messages, temperature = 0.2, stream = true };
+
+            httpReq.Content = new StringContent(JsonSerializer.Serialize(bodyObj), Encoding.UTF8, "application/json");
+
+            using var res = await CreateHttpClient().SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!res.IsSuccessStatusCode)
             {
-                return new AiChatResponse(
-                    $"AI provider returned {(int)res.StatusCode}: {body}",
-                    null,
-                    contextUsed,
-                    req.ExposureMode,
-                    UsedLocalFallback: true
-                );
+                var errBody = await res.Content.ReadAsStringAsync(ct);
+                await onEvent("delta", $"AI provider returned {(int)res.StatusCode}: {errBody}");
+                return;
             }
 
-            using var doc = JsonDocument.Parse(body);
-            var reply = doc.RootElement
-                .GetProperty("choices")[0]
-                .GetProperty("message")
-                .GetProperty("content")
-                .GetString() ?? string.Empty;
+            var toolCallsByIndex = new Dictionary<int, (string Id, string Name, StringBuilder Args)>();
+            var assistantText = new StringBuilder();
 
-            return new AiChatResponse(reply, ExtractSqlBlock(reply), contextUsed, req.ExposureMode, UsedLocalFallback: false);
-        }
-        catch (Exception ex)
-        {
-            return new AiChatResponse(
-                $"Could not reach AI endpoint ({ex.Message}). Configure an API key or local Ollama endpoint in the AI drawer.",
-                null,
-                contextUsed,
-                req.ExposureMode,
-                UsedLocalFallback: true
-            );
+            await using var stream = await res.Content.ReadAsStreamAsync(ct);
+            using var reader = new StreamReader(stream);
+            string? line;
+            while ((line = await reader.ReadLineAsync(ct)) is not null)
+            {
+                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                var data = line[5..].Trim();
+                if (string.IsNullOrEmpty(data) || data == "[DONE]") break;
+
+                using var doc = JsonDocument.Parse(data);
+                if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
+                {
+                    continue;
+                }
+
+                var delta = choices[0].GetProperty("delta");
+                if (delta.TryGetProperty("content", out var contentProp) && contentProp.ValueKind == JsonValueKind.String)
+                {
+                    var chunk = contentProp.GetString();
+                    if (!string.IsNullOrEmpty(chunk))
+                    {
+                        assistantText.Append(chunk);
+                        await onEvent("delta", chunk);
+                    }
+                }
+
+                if (delta.TryGetProperty("tool_calls", out var tcArray) && tcArray.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var tc in tcArray.EnumerateArray())
+                    {
+                        var idx = tc.TryGetProperty("index", out var idxProp) ? idxProp.GetInt32() : 0;
+                        if (!toolCallsByIndex.TryGetValue(idx, out var entry))
+                        {
+                            entry = (string.Empty, string.Empty, new StringBuilder());
+                        }
+                        if (tc.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String)
+                        {
+                            entry.Id = idProp.GetString() ?? entry.Id;
+                        }
+                        if (tc.TryGetProperty("function", out var fn))
+                        {
+                            if (fn.TryGetProperty("name", out var nProp) && nProp.ValueKind == JsonValueKind.String)
+                            {
+                                entry.Name += nProp.GetString();
+                            }
+                            if (fn.TryGetProperty("arguments", out var aProp) && aProp.ValueKind == JsonValueKind.String)
+                            {
+                                entry.Args.Append(aProp.GetString());
+                            }
+                        }
+                        toolCallsByIndex[idx] = entry;
+                    }
+                }
+            }
+
+            if (toolCallsByIndex.Count == 0)
+            {
+                return;
+            }
+
+            var orderedCalls = toolCallsByIndex.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
+            messages.Add(new
+            {
+                role = "assistant",
+                content = assistantText.Length > 0 ? assistantText.ToString() : null,
+                tool_calls = orderedCalls.Select(c => new
+                {
+                    id = c.Id,
+                    type = "function",
+                    function = new { name = c.Name, arguments = c.Args.ToString() }
+                }).ToList()
+            });
+
+            var approvalsIssued = 0;
+            foreach (var call in orderedCalls)
+            {
+                var (toolOutput, trace, approvalReq) = await ExecuteToolAsync(
+                    call.Name, call.Args.ToString(), req, conn, effectiveDb, schema, samplingSupported, ct);
+                await onEvent("tool", trace);
+                if (approvalReq is not null)
+                {
+                    await onEvent("approval_required", approvalReq);
+                    approvalsIssued++;
+                }
+                messages.Add(new { role = "tool", tool_call_id = call.Id, content = toolOutput });
+            }
+
+            if (approvalsIssued > 0)
+            {
+                await onEvent("delta", $"\n\nPlease approve or deny the {approvalsIssued} read-only sampling request(s) below.");
+                return;
+            }
         }
     }
 
-    private static AiChatResponse BuildLocalFallback(AiChatRequest req, DatabaseSchemaResponse? schema, List<string> contextUsed)
+    private async Task RunAnthropicWithToolsAsync(
+        AiChatRequest req,
+        ConnectionConfig? conn,
+        string? effectiveDb,
+        DatabaseSchemaResponse? schema,
+        bool samplingSupported,
+        string systemPrompt,
+        string baseUrl,
+        string model,
+        string apiKey,
+        Func<string, object, Task> onEvent,
+        CancellationToken ct)
     {
-        var tableSummary = schema is { Objects.Count: > 0 }
-            ? string.Join(", ", schema.Objects.Take(8).Select(o => o.Name))
-            : "(run a query or refresh schema first)";
+        var messages = req.Messages.Select(m => (object)new { role = m.Role, content = m.Content }).ToList();
+        var tools = BuildAnthropicToolDefinitions(req.ExposureMode, schema is not null, conn is not null, samplingSupported);
 
-        var firstTable = schema?.Objects.FirstOrDefault(o => o.ObjectType == "TABLE");
+        for (var round = 0; round < 4; round++)
+        {
+            using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/messages");
+            httpReq.Headers.Add("x-api-key", apiKey);
+            httpReq.Headers.Add("anthropic-version", "2023-06-01");
+
+            var bodyObj = tools.Count > 0 && round < 3
+                ? (object)new { model, max_tokens = 2048, system = systemPrompt, messages, tools, stream = true }
+                : new { model, max_tokens = 2048, system = systemPrompt, messages, stream = true };
+
+            httpReq.Content = new StringContent(JsonSerializer.Serialize(bodyObj), Encoding.UTF8, "application/json");
+            using var res = await CreateHttpClient().SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!res.IsSuccessStatusCode)
+            {
+                var err = await res.Content.ReadAsStringAsync(ct);
+                await onEvent("delta", $"Anthropic API returned {(int)res.StatusCode}: {err}");
+                return;
+            }
+
+            var toolUses = new List<(string Id, string Name, StringBuilder Args)>();
+            (string Id, string Name, StringBuilder Args)? activeTool = null;
+
+            await using var stream = await res.Content.ReadAsStreamAsync(ct);
+            using var reader = new StreamReader(stream);
+            string? line;
+            while ((line = await reader.ReadLineAsync(ct)) is not null)
+            {
+                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                var data = line[5..].Trim();
+                if (string.IsNullOrEmpty(data)) continue;
+
+                using var doc = JsonDocument.Parse(data);
+                var type = doc.RootElement.TryGetProperty("type", out var tProp) ? tProp.GetString() : null;
+                if (type == "content_block_start" && doc.RootElement.TryGetProperty("content_block", out var cb))
+                {
+                    if (cb.TryGetProperty("type", out var cbType) && cbType.GetString() == "tool_use")
+                    {
+                        activeTool = (cb.GetProperty("id").GetString() ?? "", cb.GetProperty("name").GetString() ?? "", new StringBuilder());
+                    }
+                }
+                else if (type == "content_block_delta" && doc.RootElement.TryGetProperty("delta", out var d))
+                {
+                    var dType = d.TryGetProperty("type", out var dt) ? dt.GetString() : null;
+                    if (dType == "text_delta" && d.TryGetProperty("text", out var txt))
+                    {
+                        var chunk = txt.GetString();
+                        if (!string.IsNullOrEmpty(chunk)) await onEvent("delta", chunk);
+                    }
+                    else if (dType == "input_json_delta" && activeTool is not null && d.TryGetProperty("partial_json", out var pj))
+                    {
+                        activeTool.Value.Args.Append(pj.GetString());
+                    }
+                }
+                else if (type == "content_block_stop" && activeTool is not null)
+                {
+                    toolUses.Add(activeTool.Value);
+                    activeTool = null;
+                }
+            }
+
+            if (toolUses.Count == 0) return;
+
+            messages.Add(new
+            {
+                role = "assistant",
+                content = toolUses.Select(t => new
+                {
+                    type = "tool_use",
+                    id = t.Id,
+                    name = t.Name,
+                    input = JsonDocument.Parse(string.IsNullOrWhiteSpace(t.Args.ToString()) ? "{}" : t.Args.ToString()).RootElement.Clone()
+                }).ToList()
+            });
+
+            var toolResults = new List<object>();
+            var approvalsIssued = 0;
+            foreach (var call in toolUses)
+            {
+                var (toolOutput, trace, approvalReq) = await ExecuteToolAsync(
+                    call.Name, call.Args.ToString(), req, conn, effectiveDb, schema, samplingSupported, ct);
+                await onEvent("tool", trace);
+                if (approvalReq is not null)
+                {
+                    await onEvent("approval_required", approvalReq);
+                    approvalsIssued++;
+                }
+                toolResults.Add(new { type = "tool_result", tool_use_id = call.Id, content = toolOutput });
+            }
+
+            if (approvalsIssued > 0)
+            {
+                await onEvent("delta", $"\n\nPlease approve or deny the {approvalsIssued} read-only sampling request(s) below.");
+                return;
+            }
+            messages.Add(new { role = "user", content = toolResults });
+        }
+    }
+
+    private async Task RunGeminiStreamAsync(
+        AiChatRequest req,
+        string systemPrompt,
+        string baseUrl,
+        string model,
+        string apiKey,
+        Func<string, object, Task> onEvent,
+        CancellationToken ct)
+    {
+        var url = $"{baseUrl.TrimEnd('/')}/models/{model}:streamGenerateContent?alt=sse&key={Uri.EscapeDataString(apiKey)}";
+        var contents = req.Messages.Select(m => new
+        {
+            role = m.Role == "assistant" ? "model" : "user",
+            parts = new[] { new { text = m.Content } }
+        }).ToList();
+
+        using var httpReq = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                systemInstruction = new { parts = new[] { new { text = systemPrompt } } },
+                contents
+            }), Encoding.UTF8, "application/json")
+        };
+
+        using var res = await CreateHttpClient().SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!res.IsSuccessStatusCode)
+        {
+            var err = await res.Content.ReadAsStringAsync(ct);
+            await onEvent("delta", $"Gemini API returned {(int)res.StatusCode}: {err}");
+            return;
+        }
+
+        await using var stream = await res.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        string? line;
+        while ((line = await reader.ReadLineAsync(ct)) is not null)
+        {
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            var data = line[5..].Trim();
+            if (string.IsNullOrEmpty(data)) continue;
+
+            using var doc = JsonDocument.Parse(data);
+            if (doc.RootElement.TryGetProperty("candidates", out var cands) && cands.GetArrayLength() > 0)
+            {
+                var content = cands[0].GetProperty("content");
+                if (content.TryGetProperty("parts", out var parts))
+                {
+                    foreach (var p in parts.EnumerateArray())
+                    {
+                        if (p.TryGetProperty("text", out var txt) && txt.ValueKind == JsonValueKind.String)
+                        {
+                            var chunk = txt.GetString();
+                            if (!string.IsNullOrEmpty(chunk)) await onEvent("delta", chunk);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task<(string Output, AiToolTrace Trace, AiSamplingApprovalRequest? Approval)> ExecuteToolAsync(
+        string toolName,
+        string argsJson,
+        AiChatRequest req,
+        ConnectionConfig? conn,
+        string? effectiveDb,
+        DatabaseSchemaResponse? schema,
+        bool samplingSupported,
+        CancellationToken ct)
+    {
+        using var argsDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson);
+        var root = argsDoc.RootElement;
+
+        switch (toolName)
+        {
+            case "list_tables":
+            {
+                var search = root.TryGetProperty("search", out var sp) ? sp.GetString() ?? "" : "";
+                var all = schema?.Objects ?? [];
+                var matches = string.IsNullOrWhiteSpace(search)
+                    ? all.Take(50).ToList()
+                    : all.Where(o => o.Name.Contains(search, StringComparison.OrdinalIgnoreCase) || o.Schema.Contains(search, StringComparison.OrdinalIgnoreCase)).Take(50).ToList();
+                var text = string.Join("\n", matches.Select(m => $"{m.Schema}.{m.Name} ({m.ObjectType}, {m.Columns.Count} cols)"));
+                return (
+                    string.IsNullOrEmpty(text) ? "No matching tables found." : text,
+                    new AiToolTrace("list_tables", string.IsNullOrEmpty(search) ? "all" : $"search=\"{search}\"", $"{matches.Count} object(s)"),
+                    null
+                );
+            }
+
+            case "describe_table":
+            {
+                var tableName = root.TryGetProperty("table", out var tp) ? tp.GetString() ?? "" : "";
+                var schemaName = root.TryGetProperty("schema", out var sp) ? sp.GetString() : null;
+                var tbl = schema?.Objects.FirstOrDefault(o =>
+                    o.Name.Equals(tableName, StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrWhiteSpace(schemaName) || o.Schema.Equals(schemaName, StringComparison.OrdinalIgnoreCase)));
+                if (tbl is null)
+                {
+                    return ($"Table '{tableName}' not found in cached schema.", new AiToolTrace("describe_table", tableName, "not found"), null);
+                }
+                var sb = new StringBuilder();
+                sb.AppendLine($"{tbl.Schema}.{tbl.Name} ({tbl.ObjectType}):");
+                foreach (var c in tbl.Columns)
+                {
+                    sb.AppendLine($"  - {c.Name}: {c.DataType}{(c.IsPrimaryKey ? " PRIMARY KEY" : "")}{(!c.IsNullable ? " NOT NULL" : "")}{(c.DefaultValue is not null ? $" DEFAULT {c.DefaultValue}" : "")}");
+                }
+                foreach (var fk in tbl.ForeignKeys)
+                {
+                    sb.AppendLine($"  - FK {fk.ColumnName} -> {fk.ReferencedSchema}.{fk.ReferencedTable}.{fk.ReferencedColumn}");
+                }
+                return (sb.ToString(), new AiToolTrace("describe_table", $"{tbl.Schema}.{tbl.Name}", $"{tbl.Columns.Count} cols, {tbl.ForeignKeys.Count} FKs"), null);
+            }
+
+            case "find_relationships":
+            {
+                var tableName = root.TryGetProperty("table", out var tp) ? tp.GetString() ?? "" : "";
+                var objs = schema?.Objects ?? [];
+                var rels = new List<string>();
+                foreach (var o in objs)
+                {
+                    foreach (var fk in o.ForeignKeys)
+                    {
+                        if (o.Name.Equals(tableName, StringComparison.OrdinalIgnoreCase) ||
+                            fk.ReferencedTable.Equals(tableName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            rels.Add($"{o.Schema}.{o.Name}.{fk.ColumnName} -> {fk.ReferencedSchema}.{fk.ReferencedTable}.{fk.ReferencedColumn}");
+                        }
+                    }
+                }
+                return (
+                    rels.Count > 0 ? string.Join("\n", rels) : $"No foreign key relationships found for '{tableName}'.",
+                    new AiToolTrace("find_relationships", tableName, $"{rels.Count} relationship(s)"),
+                    null
+                );
+            }
+
+            case "explain_query":
+            {
+                if (req.ExposureMode < AiExposureMode.SchemaAndDiagnostics || conn is null)
+                {
+                    return ("EXPLAIN is disabled in current exposure mode.", new AiToolTrace("explain_query", "blocked", "disabled"), null);
+                }
+                var sql = root.TryGetProperty("sql", out var qp) ? qp.GetString() ?? "" : "";
+                if (!QueryExecutionService.IsSingleReadOnlySelect(sql))
+                {
+                    return ("Blocked: only single read-only SELECT statements can be explained.", new AiToolTrace("explain_query", "blocked", "non-SELECT"), null);
+                }
+                var planSql = conn.Kind switch
+                {
+                    DatabaseKind.Sqlite => $"EXPLAIN QUERY PLAN {sql}",
+                    DatabaseKind.Postgres => $"EXPLAIN {sql}",
+                    DatabaseKind.MySql => $"EXPLAIN {sql}",
+                    _ => null
+                };
+                if (planSql is null)
+                {
+                    return ($"EXPLAIN tool is not supported for {conn.Kind} yet.", new AiToolTrace("explain_query", conn.Kind.ToString(), "unsupported"), null);
+                }
+                var planRes = await _queryExec.ExecuteAsync(new ExecuteQueryRequest(req.ProjectId, conn.Id, planSql, null, 50, effectiveDb), ct);
+                var planText = planRes.Error is not null
+                    ? $"EXPLAIN failed: {planRes.Error}"
+                    : string.Join("\n", planRes.Rows.Select(r => string.Join(" | ", r.Select(v => v?.ToString() ?? "NULL"))));
+                return (planText, new AiToolTrace("explain_query", $"{conn.Kind}", $"{planRes.Rows.Count} plan line(s)"), null);
+            }
+
+            case "sample_query":
+            {
+                if (req.ExposureMode < AiExposureMode.ReadOnlySampling || conn is null)
+                {
+                    return ("Read-only sampling is disabled in the current exposure tier.", new AiToolTrace("sample_query", "blocked", "tier < ReadOnlySampling"), null);
+                }
+                if (!samplingSupported)
+                {
+                    return (
+                        $"Read-only sampling is disabled for {conn.Kind} because database-enforced read-only transactions are not guaranteed on writable logins.",
+                        new AiToolTrace("sample_query", "blocked", "read-only not enforced"),
+                        null
+                    );
+                }
+                var sql = root.TryGetProperty("sql", out var qp) ? qp.GetString() ?? "" : "";
+                var reason = root.TryGetProperty("reason", out var rp) ? rp.GetString() ?? "Inspect sample values" : "Inspect sample values";
+                if (!QueryExecutionService.IsSingleReadOnlySelect(sql))
+                {
+                    return ("Blocked: sample_query only allows a single read-only SELECT statement.", new AiToolTrace("sample_query", "blocked", "non-SELECT"), null);
+                }
+                var approvalReq = RegisterSamplingApproval(req.ProjectId, conn, effectiveDb, sql, reason);
+                return (
+                    "Pending explicit user approval before executing sample_query.",
+                    new AiToolTrace("sample_query", reason, "awaiting user approval"),
+                    approvalReq
+                );
+            }
+
+            default:
+                return ($"Unknown tool '{toolName}'.", new AiToolTrace(toolName, "", "unknown"), null);
+        }
+    }
+
+    private AiSamplingApprovalRequest RegisterSamplingApproval(
+        string projectId,
+        ConnectionConfig conn,
+        string? effectiveDb,
+        string sql,
+        string reason)
+    {
+        var approvalId = $"apr_{Guid.NewGuid():N}";
+        var fingerprint = ComputeTargetFingerprint(conn, effectiveDb);
+        var targetSummary = BuildTargetSummary(conn, effectiveDb);
+
+        _pendingApprovals[approvalId] = new PendingSamplingApproval(
+            approvalId,
+            projectId,
+            conn.Id,
+            effectiveDb,
+            sql,
+            reason,
+            fingerprint,
+            targetSummary,
+            DateTimeOffset.UtcNow
+        );
+
+        return new AiSamplingApprovalRequest(approvalId, sql, reason, conn.Id, effectiveDb, targetSummary);
+    }
+
+    private async Task RunLocalFallbackAsync(
+        AiChatRequest req,
+        ConnectionConfig? conn,
+        string? effectiveDb,
+        DatabaseSchemaResponse? schema,
+        List<string> contextUsed,
+        Func<string, object, Task> onEvent,
+        CancellationToken ct)
+    {
+        var tableList = schema?.Objects ?? [];
+        var lastPrompt = req.Messages.LastOrDefault(m => m.Role == "user")?.Content ?? string.Empty;
+
+        if (tableList.Count > 0)
+        {
+            await onEvent("tool", new AiToolTrace("list_tables", "local schema cache", $"{tableList.Count} object(s)"));
+        }
+
+        var firstTable = SelectRelevantTables(tableList, lastPrompt, 1).FirstOrDefault()
+                         ?? tableList.FirstOrDefault(o => o.ObjectType == "TABLE");
         var sampleSql = firstTable is not null
             ? $"SELECT {string.Join(", ", firstTable.Columns.Select(c => c.Name))}\nFROM {firstTable.Name}\nLIMIT 50;"
             : "SELECT 1;";
 
+        var samplingBlockedNote = string.Empty;
+        if (req.ExposureMode == AiExposureMode.ReadOnlySampling &&
+            conn is not null &&
+            firstTable is not null &&
+            Regex.IsMatch(lastPrompt, @"\b(sample|example|preview|values|rows)\b", RegexOptions.IgnoreCase))
+        {
+            if (_queryExec.SupportsDatabaseEnforcedReadOnly(conn.Kind))
+            {
+                var probeSql = $"SELECT * FROM \"{firstTable.Name}\" LIMIT 5;";
+                var approvalReq = RegisterSamplingApproval(
+                    req.ProjectId, conn, effectiveDb, probeSql, $"Inspect up to 5 sample rows from {firstTable.Name}");
+                await onEvent("approval_required", approvalReq);
+            }
+            else
+            {
+                samplingBlockedNote = $"\n- **Sampling Notice:** Database-enforced read-only sampling is disabled for `{conn.Kind}` connections.";
+            }
+        }
+
+        var errorHint = req.ExposureMode >= AiExposureMode.SchemaAndDiagnostics && !string.IsNullOrWhiteSpace(req.LastError)
+            ? $"\n- **Captured SQL Error:** `{req.LastError}`"
+            : string.Empty;
+
+        var tableSummary = tableList.Count > 0
+            ? string.Join(", ", tableList.Take(8).Select(o => o.Name))
+            : "(run a query or refresh schema first)";
+
         var reply = $"""
-            **Offline Schema-Aware Preview** *(No API key configured yet — set an OpenAI-compatible key or switch provider to local Ollama)*
+            **Offline Schema-Aware Preview** *(Configure OpenAI, Anthropic, Gemini, local Ollama, or a custom endpoint via the AI Settings gear icon)*
 
-            - **Exposure Mode:** `{req.ExposureMode}` (strictly enforced by the C# engine)
-            - **Loaded Context:** {(contextUsed.Count > 0 ? string.Join(" · ", contextUsed) : "None")}
+            - **Exposure Tier:** `{req.ExposureMode}`
+            - **Loaded Context:** {(contextUsed.Count > 0 ? string.Join(" · ", contextUsed) : "None")}{errorHint}{samplingBlockedNote}
             - **Known Tables:** {tableSummary}
-
-            Here is a starter query based on your introspected schema:
 
             ```sql
             {sampleSql}
             ```
             """;
 
-        return new AiChatResponse(reply, sampleSql, contextUsed, req.ExposureMode, UsedLocalFallback: true);
+        const int chunkSize = 48;
+        for (var i = 0; i < reply.Length; i += chunkSize)
+        {
+            ct.ThrowIfCancellationRequested();
+            var len = Math.Min(chunkSize, reply.Length - i);
+            await onEvent("delta", reply.Substring(i, len));
+        }
     }
+
+    private static string ComputeTargetFingerprint(ConnectionConfig conn, string? effectiveDb)
+    {
+        var canonical = JsonSerializer.Serialize(new
+        {
+            conn.Kind,
+            Host = conn.Host?.Trim().ToLowerInvariant(),
+            conn.Port,
+            FilePath = string.IsNullOrWhiteSpace(conn.FilePath) ? null : Path.GetFullPath(conn.FilePath).ToLowerInvariant(),
+            Database = effectiveDb?.Trim().ToLowerInvariant(),
+            Username = conn.Username?.Trim(),
+            conn.SshProfileId,
+            conn.SqlServerAuthMode
+        });
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    private static string BuildTargetSummary(ConnectionConfig conn, string? effectiveDb)
+    {
+        if (conn.Kind is DatabaseKind.Sqlite or DatabaseKind.Firebird)
+        {
+            var path = conn.FilePath ?? effectiveDb ?? "(unknown)";
+            return $"{conn.Name} ({conn.Kind} · {path})";
+        }
+        var hostPart = conn.Port is > 0 ? $"{conn.Host}:{conn.Port}" : (conn.Host ?? "localhost");
+        var dbPart = string.IsNullOrWhiteSpace(effectiveDb) ? string.Empty : $" / {effectiveDb}";
+        return $"{conn.Name} ({conn.Kind} · {hostPart}{dbPart})";
+    }
+
+    private static List<object> BuildOpenAiToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn, bool samplingSupported)
+    {
+        var list = new List<object>();
+        if (hasSchema)
+        {
+            list.Add(new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "list_tables",
+                    description = "Search tables and views in the cached database schema (zero row data).",
+                    parameters = new { type = "object", properties = new { search = new { type = "string" } } }
+                }
+            });
+            list.Add(new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "describe_table",
+                    description = "Get columns, data types, PKs, nullability, and FKs for a table.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new { table = new { type = "string" }, schema = new { type = "string" } },
+                        required = new[] { "table" }
+                    }
+                }
+            });
+            list.Add(new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "find_relationships",
+                    description = "Find inbound and outbound foreign key relationships for a table.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new { table = new { type = "string" } },
+                        required = new[] { "table" }
+                    }
+                }
+            });
+        }
+
+        if (hasConn && mode >= AiExposureMode.SchemaAndDiagnostics)
+        {
+            list.Add(new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "explain_query",
+                    description = "Run read-only EXPLAIN on a single SELECT statement.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new { sql = new { type = "string" } },
+                        required = new[] { "sql" }
+                    }
+                }
+            });
+        }
+
+        if (hasConn && samplingSupported && mode == AiExposureMode.ReadOnlySampling)
+        {
+            list.Add(new
+            {
+                type = "function",
+                function = new
+                {
+                    name = "sample_query",
+                    description = "Request user approval to run a capped 5-row database-enforced read-only SELECT sample query.",
+                    parameters = new
+                    {
+                        type = "object",
+                        properties = new { sql = new { type = "string" }, reason = new { type = "string" } },
+                        required = new[] { "sql", "reason" }
+                    }
+                }
+            });
+        }
+
+        return list;
+    }
+
+    private static List<object> BuildAnthropicToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn, bool samplingSupported)
+    {
+        var list = new List<object>();
+        if (hasSchema)
+        {
+            list.Add(new
+            {
+                name = "list_tables",
+                description = "Search tables and views in the cached database schema (zero row data).",
+                input_schema = new { type = "object", properties = new { search = new { type = "string" } } }
+            });
+            list.Add(new
+            {
+                name = "describe_table",
+                description = "Get columns, data types, PKs, nullability, and FKs for a table.",
+                input_schema = new
+                {
+                    type = "object",
+                    properties = new { table = new { type = "string" }, schema = new { type = "string" } },
+                    required = new[] { "table" }
+                }
+            });
+            list.Add(new
+            {
+                name = "find_relationships",
+                description = "Find inbound and outbound foreign key relationships for a table.",
+                input_schema = new
+                {
+                    type = "object",
+                    properties = new { table = new { type = "string" } },
+                    required = new[] { "table" }
+                }
+            });
+        }
+
+        if (hasConn && mode >= AiExposureMode.SchemaAndDiagnostics)
+        {
+            list.Add(new
+            {
+                name = "explain_query",
+                description = "Run read-only EXPLAIN on a single SELECT statement.",
+                input_schema = new
+                {
+                    type = "object",
+                    properties = new { sql = new { type = "string" } },
+                    required = new[] { "sql" }
+                }
+            });
+        }
+
+        if (hasConn && samplingSupported && mode == AiExposureMode.ReadOnlySampling)
+        {
+            list.Add(new
+            {
+                name = "sample_query",
+                description = "Request user approval to run a capped 5-row database-enforced read-only SELECT sample query.",
+                input_schema = new
+                {
+                    type = "object",
+                    properties = new { sql = new { type = "string" }, reason = new { type = "string" } },
+                    required = new[] { "sql", "reason" }
+                }
+            });
+        }
+
+        return list;
+    }
+
+    private void PruneExpiredApprovals()
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddMinutes(-10);
+        foreach (var (id, item) in _pendingApprovals)
+        {
+            if (item.CreatedAt < cutoff) _pendingApprovals.TryRemove(id, out _);
+        }
+    }
+
+    private static string DefaultModelFor(string provider) => provider switch
+    {
+        "anthropic" => "claude-sonnet-4-20250514",
+        "gemini" => "gemini-2.5-flash",
+        "ollama" => "llama3.1",
+        _ => "gpt-4o-mini"
+    };
+
+    // Only apply cloud environment variable keys to their official first-party origins
+    private static string? FallbackEnvApiKeyForOfficialOrigin(string provider, string? resolvedOrigin) => provider switch
+    {
+        "openai" when string.Equals(resolvedOrigin, "https://api.openai.com", StringComparison.OrdinalIgnoreCase)
+            => Environment.GetEnvironmentVariable("OPENAI_API_KEY"),
+        "anthropic" when string.Equals(resolvedOrigin, "https://api.anthropic.com", StringComparison.OrdinalIgnoreCase)
+            => Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY"),
+        "gemini" when string.Equals(resolvedOrigin, "https://generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase)
+            => Environment.GetEnvironmentVariable("GEMINI_API_KEY"),
+        _ => null
+    };
 
     private static List<SchemaTableInfo> SelectRelevantTables(List<SchemaTableInfo> all, string prompt, int max)
     {
