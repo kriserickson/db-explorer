@@ -117,24 +117,50 @@ jobs:
         shell: bash
         env:
           UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          UPDATER_ENDPOINT: ${{ secrets.TAURI_UPDATER_ENDPOINT || vars.TAURI_UPDATER_ENDPOINT }}
           WIN_CERT_THUMBPRINT: ${{ steps.win-cert.outputs.thumbprint }}
           REPO: ${{ github.repository }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           node -e '
             const fs = require("node:fs");
             const overlay = {};
             const pubkey = (process.env.UPDATER_PUBKEY || "").trim();
+            const explicitEndpoint = (process.env.UPDATER_ENDPOINT || "").trim();
             const thumbprint = (process.env.WIN_CERT_THUMBPRINT || "").trim();
             const repo = process.env.REPO;
+            const isPrivate = process.env.REPO_PRIVATE !== "false";
 
-            if (pubkey) {
+            // Installed desktop clients fetch latest.json without GitHub credentials.
+            // Only point at GitHub Releases directly when the repo is public; private repos
+            // must supply a publicly accessible TAURI_UPDATER_ENDPOINT (e.g. CDN/R2/public releases repo).
+            let updaterEndpoint = explicitEndpoint;
+            if (!updaterEndpoint && !isPrivate && repo) {
+              updaterEndpoint = `https://github.com/${repo}/releases/latest/download/latest.json`;
+            }
+
+            if (pubkey && updaterEndpoint) {
+              let parsed;
+              try {
+                parsed = new URL(updaterEndpoint);
+              } catch {
+                throw new Error(`Invalid TAURI_UPDATER_ENDPOINT URL: ${updaterEndpoint}`);
+              }
+              if (parsed.protocol !== "https:") {
+                throw new Error("TAURI_UPDATER_ENDPOINT must use https://");
+              }
               overlay.bundle = { ...(overlay.bundle || {}), createUpdaterArtifacts: true };
               overlay.plugins = {
                 updater: {
                   pubkey,
-                  endpoints: [`https://github.com/${repo}/releases/latest/download/latest.json`],
+                  endpoints: [updaterEndpoint],
                 },
               };
+            } else if (pubkey && isPrivate) {
+              console.log(
+                "::notice::TAURI_UPDATER_PUBKEY is set on a private repository without TAURI_UPDATER_ENDPOINT. " +
+                "Leaving updater disabled so clients are not pointed at an inaccessible private GitHub Releases URL (see docs/RELEASE.md)."
+              );
             }
 
             if (thumbprint) {

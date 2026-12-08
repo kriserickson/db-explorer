@@ -12,13 +12,14 @@ pnpm tauri signer generate -w ~/.tauri/db-explorer.key
 
 Add these GitHub repository secrets (**Settings → Secrets and variables → Actions**):
 
-| Secret | Value |
+| Secret / Variable | Value |
 | :--- | :--- |
 | `TAURI_SIGNING_PRIVATE_KEY` | Contents of `~/.tauri/db-explorer.key` |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password you chose when generating the key |
 | `TAURI_UPDATER_PUBKEY` | Contents of `~/.tauri/db-explorer.key.pub` |
+| `TAURI_UPDATER_ENDPOINT` *(required for private repos)* | Public `https://` URL serving `latest.json` and signed updater artifacts (e.g., S3/R2/CDN or a public releases mirror repo), since installed clients call `check()` without GitHub credentials |
 
-When `TAURI_UPDATER_PUBKEY` is present, the release workflow automatically enables `createUpdaterArtifacts` and configures `latest.json` on GitHub Releases.
+When `TAURI_UPDATER_PUBKEY` and an accessible feed URL are available (`TAURI_UPDATER_ENDPOINT`, or GitHub Releases automatically when the repository is public), the release workflow enables `createUpdaterArtifacts` and configures the updater endpoint. On private repositories without `TAURI_UPDATER_ENDPOINT`, the updater remains safely disabled so installed builds do not point at an inaccessible private release URL.
 
 ## 2. macOS Signing & Apple Notarization
 

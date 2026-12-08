@@ -221,6 +221,11 @@ public sealed partial class ProjectService
         }
     }
 
+    private static readonly HashSet<string> SupportedSqlExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".sql", ".ddl", ".dml"
+    };
+
     public ExternalSqlFileInspectResponse InspectExternalSqlFile(string projectId, string filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath))
@@ -229,6 +234,8 @@ public sealed partial class ProjectService
         }
 
         var fullPath = Path.GetFullPath(filePath.Trim());
+        EnsureSupportedSqlExtension(fullPath);
+
         if (!File.Exists(fullPath))
         {
             throw new FileNotFoundException($"SQL file not found: '{fullPath}'.", fullPath);
@@ -241,6 +248,11 @@ public sealed partial class ProjectService
         }
 
         var project = GetProject(projectId);
+        if (IsInternalProjectMetadataPath(fullPath, project.RootPath))
+        {
+            throw new InvalidOperationException("Internal project metadata files inside '.dbproj' cannot be opened as SQL files.");
+        }
+
         var content = File.ReadAllText(fullPath);
         var fileName = Path.GetFileName(fullPath);
 
@@ -279,12 +291,17 @@ public sealed partial class ProjectService
             throw new InvalidOperationException("File is outside the current project directory.");
         }
 
+        var project = GetProject(projectId);
+        if (IsInternalProjectMetadataPath(inspected.AbsolutePath, project.RootPath))
+        {
+            throw new InvalidOperationException("Internal project metadata files inside '.dbproj' cannot be registered as SQL files.");
+        }
+
         if (!string.IsNullOrWhiteSpace(inspected.ExistingFileId))
         {
             return GetSqlFile(projectId, inspected.ExistingFileId);
         }
 
-        var project = GetProject(projectId);
         var relPath = inspected.RelativePath.Replace('\\', '/');
         var parentDir = Path.GetDirectoryName(relPath)?.Replace('\\', '/').Trim('/') ?? string.Empty;
         string? folder = null;
@@ -330,12 +347,39 @@ public sealed partial class ProjectService
             throw new InvalidOperationException("External file path must be an absolute path.");
         }
         var fullPath = Path.GetFullPath(trimmed);
+        EnsureSupportedSqlExtension(fullPath);
+        if (ContainsInternalMetadataSegment(fullPath))
+        {
+            throw new InvalidOperationException("Internal project metadata files inside '.dbproj' cannot be overwritten as SQL files.");
+        }
+
         var dir = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrWhiteSpace(dir))
         {
             Directory.CreateDirectory(dir);
         }
         File.WriteAllText(fullPath, content ?? string.Empty);
+    }
+
+    private static void EnsureSupportedSqlExtension(string fullPath)
+    {
+        var ext = Path.GetExtension(fullPath);
+        if (string.IsNullOrWhiteSpace(ext) || !SupportedSqlExtensions.Contains(ext))
+        {
+            throw new InvalidOperationException("Only SQL files (.sql, .ddl, .dml) are supported.");
+        }
+    }
+
+    private static bool IsInternalProjectMetadataPath(string fullFilePath, string projectRootPath)
+    {
+        var dbProjDir = Path.Combine(Path.GetFullPath(projectRootPath), ".dbproj");
+        return IsPathInsideDirectory(fullFilePath, dbProjDir) || ContainsInternalMetadataSegment(fullFilePath);
+    }
+
+    private static bool ContainsInternalMetadataSegment(string fullPath)
+    {
+        var segments = fullPath.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        return segments.Any(s => s.Equals(".dbproj", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsPathInsideDirectory(string fullFilePath, string rootPath)

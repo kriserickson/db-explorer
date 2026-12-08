@@ -304,6 +304,49 @@ describe('useWorkspaceStore', () => {
     expect(api.createSqlFile).toHaveBeenCalledWith('proj_a', expect.objectContaining({ displayName: 'imported', initialContent: 'SELECT 42;' }));
   });
 
+  it('keeps external SQL tab attached to the origin project if active project changes mid-dialog', async () => {
+    useWorkspaceStore.setState({
+      activeProjectId: 'proj_a',
+      tabs: [],
+      activeTabId: null,
+      tabsByProject: { proj_a: [], proj_b: [] },
+      activeTabIdByProject: { proj_a: null, proj_b: null },
+    });
+
+    vi.mocked(api.inspectExternalSqlFile).mockResolvedValueOnce({
+      absolutePath: '/outside/cross-project.sql',
+      fileName: 'cross-project.sql',
+      content: 'SELECT 123;',
+      isInProject: false,
+      existingFileId: null,
+      relativePath: null,
+    });
+
+    const openPromise = useWorkspaceStore.getState().openSqlFileFromDisk('/outside/cross-project.sql');
+    await Promise.resolve();
+
+    // User switches to Project B while the import choice dialog is open
+    await useWorkspaceStore.getState().selectProject('proj_b');
+    expect(useWorkspaceStore.getState().activeProjectId).toBe('proj_b');
+
+    const dlg = useDialogStore.getState().active;
+    expect(dlg?.kind).toBe('choice');
+    if (dlg?.kind === 'choice') {
+      useDialogStore.getState().close();
+      dlg.resolve('external');
+    }
+    await openPromise;
+
+    // Must NOT appear in Project B's active tabs
+    expect(useWorkspaceStore.getState().tabs.some((t) => t.externalPath === '/outside/cross-project.sql')).toBe(false);
+    // Must be stored on Project A with Project A's connection (c1)
+    const projATab = (useWorkspaceStore.getState().tabsByProject.proj_a ?? []).find(
+      (t) => t.externalPath === '/outside/cross-project.sql'
+    );
+    expect(projATab).toBeDefined();
+    expect(projATab?.connectionId).toBe('c1');
+  });
+
   it('toggles layout sidebars, bottom panel, and opens Settings modal to requested tab', () => {
     useWorkspaceStore.getState().setShowLeftSidebar(false);
     useWorkspaceStore.getState().setShowBottomPanel(false);

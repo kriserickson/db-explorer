@@ -48,8 +48,16 @@ public sealed class VaultAndHistoryTests : IDisposable
         Assert.Equal("anthropic", boundProvider);
         Assert.Equal("https://api.anthropic.com", boundOrigin);
 
+        // Legacy "ollama" -> "custom" at the same origin preserves the stored API key
+        var ollamaSaved = appDb.SaveAiSettings(new UpdateAiSettingsRequest("ollama", "http://localhost:11434/v1", "llama3.2", "sk-local-proxy"));
+        Assert.True(ollamaSaved.HasApiKey);
+        Assert.Equal("custom", ollamaSaved.Provider);
+        var migrated = appDb.SaveAiSettings(new UpdateAiSettingsRequest("custom", "http://localhost:11434/v1", "llama3.2"));
+        Assert.True(migrated.HasApiKey);
+        Assert.Equal("sk-local-proxy", appDb.GetAiSettingsWithKey().DecryptedApiKey);
+
         // Changing endpoint origin without supplying a new key MUST clear the old credential
-        var switched = appDb.SaveAiSettings(new UpdateAiSettingsRequest("custom", "http://127.0.0.1:11434/v1", "llama3"));
+        var switched = appDb.SaveAiSettings(new UpdateAiSettingsRequest("custom", "http://127.0.0.1:1234/v1", "llama3"));
         Assert.False(switched.HasApiKey);
         Assert.Null(appDb.GetAiSettingsWithKey().DecryptedApiKey);
 
@@ -159,5 +167,17 @@ public sealed class VaultAndHistoryTests : IDisposable
         // 4. SaveExternalSqlFile updates disk content directly
         projects.SaveExternalSqlFile(externalPath, "SELECT 99;");
         Assert.Equal("SELECT 99;", File.ReadAllText(externalPath));
+
+        // 5. Reject non-SQL files and internal .dbproj metadata files (even .sql inside .dbproj)
+        var manifestPath = Path.Combine(projRoot, ".dbproj", "project.json");
+        Assert.Throws<InvalidOperationException>(() => projects.InspectExternalSqlFile(proj.Id, manifestPath));
+        Assert.Throws<InvalidOperationException>(() => projects.RegisterExistingProjectFile(proj.Id, manifestPath));
+        Assert.Throws<InvalidOperationException>(() => projects.SaveExternalSqlFile(manifestPath, "{}"));
+
+        var hiddenSql = Path.Combine(projRoot, ".dbproj", "internal.sql");
+        File.WriteAllText(hiddenSql, "SELECT 0;");
+        Assert.Throws<InvalidOperationException>(() => projects.InspectExternalSqlFile(proj.Id, hiddenSql));
+        Assert.Throws<InvalidOperationException>(() => projects.RegisterExistingProjectFile(proj.Id, hiddenSql));
+        Assert.Throws<InvalidOperationException>(() => projects.SaveExternalSqlFile(hiddenSql, "SELECT 1;"));
     }
 }

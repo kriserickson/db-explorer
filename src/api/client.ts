@@ -280,10 +280,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  listAiModels: (payload: { provider: string; baseUrl?: string | null; apiKey?: string | null }) =>
+  listAiModels: (payload: { provider: string; baseUrl?: string | null; apiKey?: string | null }, signal?: AbortSignal) =>
     request<AiModelsResponse>('/api/ai/models', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
 
   resolveAiApproval: (approvalId: string, approved: boolean) =>

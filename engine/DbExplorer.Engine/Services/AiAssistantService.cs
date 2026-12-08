@@ -356,9 +356,10 @@ public sealed partial class AiAssistantService
 
         // Resolve provider & endpoint-scoped credentials (NEVER reuse a secret across different providers or origins)
         var (storedPublic, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
-        var provider = (req.ProviderSettings?.Provider ?? storedPublic.Provider ?? "openai").Trim().ToLowerInvariant();
-        var model = req.ProviderSettings?.Model ?? storedPublic.Model ?? DefaultModelFor(provider);
-        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(provider);
+        var rawProvider = (req.ProviderSettings?.Provider ?? storedPublic.Provider ?? "openai").Trim().ToLowerInvariant();
+        var provider = AppDatabase.NormalizeProvider(rawProvider);
+        var model = req.ProviderSettings?.Model ?? storedPublic.Model ?? DefaultModelFor(rawProvider);
+        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider);
         var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
 
         string? apiKey = null;
@@ -367,7 +368,7 @@ public sealed partial class AiAssistantService
             apiKey = req.ProviderSettings.ApiKey;
         }
         else if (!string.IsNullOrWhiteSpace(storedKey) &&
-                 string.Equals(boundProvider, provider, StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
                  !string.IsNullOrWhiteSpace(resolvedOrigin) &&
                  string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
         {
@@ -1176,7 +1177,7 @@ public sealed partial class AiAssistantService
             apiKey = req.ApiKey.Trim();
         }
         else if (!string.IsNullOrWhiteSpace(storedKey) &&
-                 string.Equals(boundProvider, rawProvider, StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
                  !string.IsNullOrWhiteSpace(resolvedOrigin) &&
                  string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
         {

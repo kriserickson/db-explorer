@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   KeyRound,
@@ -107,45 +107,88 @@ export function SettingsModal() {
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
-  // Dynamic model catalog state
+  // Dynamic model catalog state (sequence + abort guard prevents stale responses overwriting newer provider selections)
   const [models, setModels] = useState<AiModelInfo[]>([]);
   const [modelsSource, setModelsSource] = useState<string>('curated');
   const [modelsWarning, setModelsWarning] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
+  const modelsRequestSeqRef = useRef(0);
+  const modelsAbortRef = useRef<AbortController | null>(null);
+  const activeModelTargetRef = useRef<{ provider: string; baseUrl: string }>({
+    provider: 'openai',
+    baseUrl: AI_PROVIDER_PRESETS.openai.baseUrl,
+  });
 
   // Updater state for General tab
   const [updaterAvailable, setUpdaterAvailable] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   const fetchModels = useCallback(async (targetProvider: string, targetBaseUrl: string, targetApiKey?: string) => {
+    const normalizedUrl = targetBaseUrl.trim();
+    const requestId = ++modelsRequestSeqRef.current;
+    activeModelTargetRef.current = { provider: targetProvider, baseUrl: normalizedUrl };
+
+    modelsAbortRef.current?.abort();
+    const controller = new AbortController();
+    modelsAbortRef.current = controller;
+
     setLoadingModels(true);
     try {
-      const res = await api.listAiModels({
-        provider: targetProvider,
-        baseUrl: targetBaseUrl.trim() || null,
-        apiKey: targetApiKey?.trim() || null,
-      });
+      const res = await api.listAiModels(
+        {
+          provider: targetProvider,
+          baseUrl: normalizedUrl || null,
+          apiKey: targetApiKey?.trim() || null,
+        },
+        controller.signal
+      );
+      if (
+        modelsRequestSeqRef.current !== requestId ||
+        activeModelTargetRef.current.provider !== targetProvider ||
+        activeModelTargetRef.current.baseUrl !== normalizedUrl
+      ) {
+        return;
+      }
       setModels(res.models);
       setModelsSource(res.source);
       setModelsWarning(res.warning ?? null);
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      if (
+        modelsRequestSeqRef.current !== requestId ||
+        activeModelTargetRef.current.provider !== targetProvider ||
+        activeModelTargetRef.current.baseUrl !== normalizedUrl
+      ) {
+        return;
+      }
       setModelsWarning(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingModels(false);
+      if (modelsRequestSeqRef.current === requestId) {
+        setLoadingModels(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!showSettingsModal) return;
+    if (!showSettingsModal) {
+      modelsRequestSeqRef.current += 1;
+      modelsAbortRef.current?.abort();
+      modelsAbortRef.current = null;
+      return;
+    }
     setError(null);
     setSavedNotice(null);
     setApiKeyInput('');
 
-    void isAppUpdaterAvailable().then(setUpdaterAvailable);
+    let active = true;
+    void isAppUpdaterAvailable().then((avail) => {
+      if (active) setUpdaterAvailable(avail);
+    });
 
     void (async () => {
       try {
         const res = await api.getAiSettings();
+        if (!active) return;
         // Migrate legacy "ollama" provider seamlessly into OpenAI-Compatible ("custom")
         const rawProvider = (res.provider || 'openai').toLowerCase();
         const normalizedProvider = rawProvider === 'ollama' ? 'custom' : rawProvider;
@@ -159,13 +202,20 @@ export function SettingsModal() {
         setBaseUrl(effectiveUrl);
         setModel(effectiveModel);
         setHasApiKey(res.hasApiKey);
-        setBoundProvider(rawProvider);
+        setBoundProvider(normalizedProvider);
         setBoundOrigin(res.boundOrigin ?? normalizeOrigin(effectiveUrl));
         void fetchModels(effectiveProvider, effectiveUrl);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (active) setError(err instanceof Error ? err.message : String(err));
       }
     })();
+
+    return () => {
+      active = false;
+      modelsRequestSeqRef.current += 1;
+      modelsAbortRef.current?.abort();
+      modelsAbortRef.current = null;
+    };
   }, [showSettingsModal, fetchModels]);
 
   if (!showSettingsModal) return null;
@@ -467,7 +517,14 @@ export function SettingsModal() {
                   <input
                     className="w-full rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100 outline-none focus:border-sky-500"
                     value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value;
+                      setBaseUrl(nextUrl);
+                      activeModelTargetRef.current = { provider, baseUrl: nextUrl.trim() };
+                      modelsRequestSeqRef.current += 1;
+                      modelsAbortRef.current?.abort();
+                      setLoadingModels(false);
+                    }}
                     placeholder={preset.baseUrl}
                   />
                 </div>

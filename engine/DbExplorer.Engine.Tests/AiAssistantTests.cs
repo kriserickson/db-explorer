@@ -184,5 +184,16 @@ public sealed class AiAssistantTests : IDisposable
         Assert.True(testRes.Success);
         // Must NOT persist into project.json
         Assert.Equal(initialCount, projects.GetProject(proj.Id).Connections.Count);
+
+        // Missing SQLite file must fail AND must NOT create an empty file on disk
+        var missingPath = Path.Combine(_tempDir, "does-not-exist.sqlite");
+        var missingRes = await queryExec.TestAdHocConnectionAsync(
+            proj.Id,
+            new UpsertConnectionRequest(
+                new ConnectionConfig { Id = "", Name = "Typo SQLite", Kind = DatabaseKind.Sqlite, FilePath = missingPath },
+                null),
+            CancellationToken.None);
+        Assert.False(missingRes.Success);
+        Assert.False(File.Exists(missingPath));
     }
 }
