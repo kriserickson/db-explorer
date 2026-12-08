@@ -87,6 +87,7 @@ public sealed class AppDatabase
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
                 connection_id TEXT NOT NULL,
+                database_name TEXT NULL,
                 file_id TEXT NULL,
                 sql_text TEXT NOT NULL,
                 started_at TEXT NOT NULL,
@@ -96,6 +97,28 @@ public sealed class AppDatabase
             );
             """;
         cmd.ExecuteNonQuery();
+
+        // Migrate existing query_runs table if created before database_name column was added
+        using var colCheck = conn.CreateCommand();
+        colCheck.CommandText = "PRAGMA table_info(query_runs);";
+        var hasDatabaseCol = false;
+        using (var r = colCheck.ExecuteReader())
+        {
+            while (r.Read())
+            {
+                if (r.GetString(1).Equals("database_name", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasDatabaseCol = true;
+                    break;
+                }
+            }
+        }
+        if (!hasDatabaseCol)
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE query_runs ADD COLUMN database_name TEXT NULL;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public List<(string Id, string Name, string RootPath)> ListProjectRoots()
@@ -330,17 +353,18 @@ public sealed class AppDatabase
     private static string BuildSchemaCacheKey(string connectionId, string? databaseName)
         => string.IsNullOrWhiteSpace(databaseName) ? connectionId : $"{connectionId}::{databaseName}";
 
-    public void RecordQueryRun(string queryId, string projectId, string connectionId, string? fileId, string sql, long durationMs, int rowCount, string? error)
+    public void RecordQueryRun(string queryId, string projectId, string connectionId, string? databaseName, string? fileId, string sql, long durationMs, int rowCount, string? error)
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO query_runs (id, project_id, connection_id, file_id, sql_text, started_at, duration_ms, row_count, error)
-            VALUES ($id, $pid, $cid, $fid, $sql, $ts, $dur, $rows, $err);
+            INSERT INTO query_runs (id, project_id, connection_id, database_name, file_id, sql_text, started_at, duration_ms, row_count, error)
+            VALUES ($id, $pid, $cid, $db, $fid, $sql, $ts, $dur, $rows, $err);
             """;
         cmd.Parameters.AddWithValue("$id", queryId);
         cmd.Parameters.AddWithValue("$pid", projectId);
         cmd.Parameters.AddWithValue("$cid", connectionId);
+        cmd.Parameters.AddWithValue("$db", (object?)databaseName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$fid", (object?)fileId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$sql", sql);
         cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
@@ -355,7 +379,7 @@ public sealed class AppDatabase
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, project_id, connection_id, file_id, sql_text, started_at, duration_ms, row_count, error
+            SELECT id, project_id, connection_id, database_name, file_id, sql_text, started_at, duration_ms, row_count, error
             FROM query_runs
             WHERE project_id = $pid
             ORDER BY started_at DESC
@@ -373,11 +397,12 @@ public sealed class AppDatabase
                 reader.GetString(1),
                 reader.GetString(2),
                 reader.IsDBNull(3) ? null : reader.GetString(3),
-                reader.GetString(4),
-                DateTimeOffset.Parse(reader.GetString(5)),
-                reader.GetInt64(6),
-                reader.GetInt32(7),
-                reader.IsDBNull(8) ? null : reader.GetString(8)
+                reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.GetString(5),
+                DateTimeOffset.Parse(reader.GetString(6)),
+                reader.GetInt64(7),
+                reader.GetInt32(8),
+                reader.IsDBNull(9) ? null : reader.GetString(9)
             ));
         }
         return list;

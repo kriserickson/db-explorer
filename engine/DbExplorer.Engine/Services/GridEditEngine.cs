@@ -12,115 +12,142 @@ public sealed partial class GridEditEngine
         string sql,
         List<ResultColumnInfo> columns,
         DatabaseSchemaResponse? cachedSchema,
-        DatabaseKind kind = DatabaseKind.Sqlite)
+        DatabaseKind kind = DatabaseKind.Sqlite,
+        bool isSingleStatement = true)
     {
         if (columns.Count == 0)
         {
             return new EditabilityReport(false, "Query returned no columns.", null, null, [], []);
         }
 
-        // Guard against aggregates, DISTINCT, GROUP BY, UNION, or multi-table joins in v1
-        var normalized = StripComments(sql);
-        if (DisallowedClauseRegex().IsMatch(normalized))
+        // Only check statement-level clauses when analyzing a single statement;
+        // for multi-statement batches, rely strictly on per-column ADO.NET metadata.
+        if (isSingleStatement)
         {
-            return new EditabilityReport(
-                false,
-                "Read-only: query uses DISTINCT, GROUP BY, HAVING, UNION, or JOIN.",
-                null, null, [], []);
+            var normalized = StripComments(sql);
+            if (DisallowedClauseRegex().IsMatch(normalized))
+            {
+                return new EditabilityReport(
+                    false,
+                    "Read-only: query uses DISTINCT, GROUP BY, HAVING, UNION, or JOIN.",
+                    null, null, [], []);
+            }
         }
 
-        // Determine base table from ADO.NET DbColumn metadata first, fallback to SQL FROM clause
+        // Resolve base table strictly from ADO.NET DbColumn metadata (never guess via regex across statements)
         var baseTables = columns
             .Where(c => !string.IsNullOrWhiteSpace(c.BaseTableName))
             .Select(c => (Schema: c.BaseSchemaName, Table: c.BaseTableName!))
             .Distinct()
             .ToList();
 
-        string? targetSchema = null;
-        string? targetTable = null;
-
-        if (baseTables.Count == 1)
+        if (baseTables.Count == 0)
         {
-            targetSchema = baseTables[0].Schema;
-            targetTable = baseTables[0].Table;
+            return new EditabilityReport(
+                false,
+                "Read-only: result columns do not map to an identifiable base table.",
+                null, null, [], []);
         }
-        else if (baseTables.Count > 1)
+
+        if (baseTables.Count > 1)
         {
             return new EditabilityReport(false, "Read-only: result spans multiple base tables.", null, null, [], []);
         }
-        else
-        {
-            var match = SimpleFromRegex().Match(normalized);
-            if (!match.Success)
-            {
-                return new EditabilityReport(false, "Read-only: could not resolve a single base table.", null, null, [], []);
-            }
 
-            targetSchema = match.Groups["schema"].Success ? Unquote(match.Groups["schema"].Value) : null;
-            targetTable = Unquote(match.Groups["table"].Value);
-        }
-
-        // 1. Primary keys from ADO.NET metadata
-        var keyColumns = columns
-            .Where(c => c.IsKey)
-            .Select(c => c.BaseColumnName ?? c.Name)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var targetSchema = baseTables[0].Schema;
+        var targetTable = baseTables[0].Table;
 
         var schemaTable = cachedSchema?.Objects.FirstOrDefault(t =>
             t.Name.Equals(targetTable, StringComparison.OrdinalIgnoreCase) &&
             (string.IsNullOrWhiteSpace(targetSchema) || t.Schema.Equals(targetSchema, StringComparison.OrdinalIgnoreCase)));
 
-        if (schemaTable is not null)
+        if (schemaTable is not null && schemaTable.ObjectType.Equals("VIEW", StringComparison.OrdinalIgnoreCase))
         {
-            if (schemaTable.ObjectType.Equals("VIEW", StringComparison.OrdinalIgnoreCase))
-            {
-                return new EditabilityReport(false, "Read-only: target object is a VIEW.", targetSchema, targetTable, [], []);
-            }
+            return new EditabilityReport(false, "Read-only: target object is a VIEW.", targetSchema, targetTable, [], []);
+        }
 
-            // 2. Fallback to introspected table PKs present in the result set
-            if (keyColumns.Count == 0)
-            {
-                var tablePks = schemaTable.Columns
-                    .Where(c => c.IsPrimaryKey)
-                    .Select(c => c.Name)
-                    .ToList();
+        // Only columns genuinely backed by targetTable can serve as row locator keys
+        var tableBackedColumns = columns
+            .Where(c => c.BaseTableName is not null && c.BaseTableName.Equals(targetTable, StringComparison.OrdinalIgnoreCase))
+            .ToList();
 
-                var resultColNames = columns.Select(c => c.BaseColumnName ?? c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                if (tablePks.Count > 0 && tablePks.All(pk => resultColNames.Contains(pk)))
-                {
-                    keyColumns = tablePks;
-                }
+        // 1. Primary keys from ADO.NET metadata (table-backed only)
+        var keyColumns = tableBackedColumns
+            .Where(c => c.IsKey)
+            .Select(c => c.BaseColumnName ?? c.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // 2. Fallback to introspected table PKs present as table-backed columns in the result
+        if (keyColumns.Count == 0 && schemaTable is not null)
+        {
+            var tablePks = schemaTable.Columns
+                .Where(c => c.IsPrimaryKey)
+                .Select(c => c.Name)
+                .ToList();
+
+            var backedColNames = tableBackedColumns
+                .Select(c => c.BaseColumnName ?? c.Name)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            if (tablePks.Count > 0 && tablePks.All(pk => backedColNames.Contains(pk)))
+            {
+                keyColumns = tablePks;
             }
         }
 
-        // 3. Fallback to NOT NULL UNIQUE column
+        // 3. Fallback to NOT NULL UNIQUE column (table-backed only)
         if (keyColumns.Count == 0)
         {
-            var uniqueCol = columns.FirstOrDefault(c => c.IsUnique && !c.AllowDbNull);
+            var uniqueCol = tableBackedColumns.FirstOrDefault(c => c.IsUnique && !c.AllowDbNull);
             if (uniqueCol is not null)
             {
                 keyColumns = [uniqueCol.BaseColumnName ?? uniqueCol.Name];
             }
         }
 
-        // 4. Fallback to engine row-ID pseudo-column (rowid / ctid / RDB$DB_KEY)
-        var pseudoRowIdNames = GetEngineRowIdNames(kind);
-        if (keyColumns.Count == 0 && pseudoRowIdNames.Length > 0)
+        // 4. Verified SQLite hidden rowid fallback (checking WITHOUT ROWID, user-column shadowing,
+        //    and direct SELECT projection so aliased expressions like `1 AS rowid` are rejected).
+        //    PostgreSQL ctid / Firebird RDB$DB_KEY remain read-only until typed locator binding is implemented.
+        string? verifiedSqliteRowIdCol = null;
+        if (keyColumns.Count == 0 && isSingleStatement && kind == DatabaseKind.Sqlite && schemaTable is { HasRowId: true })
         {
-            var rowIdCol = columns.FirstOrDefault(c =>
-                pseudoRowIdNames.Contains(c.Name, StringComparer.OrdinalIgnoreCase) ||
-                (c.BaseColumnName is not null && pseudoRowIdNames.Contains(c.BaseColumnName, StringComparer.OrdinalIgnoreCase)));
-            if (rowIdCol is not null)
+            var declaredColNames = schemaTable.Columns
+                .Select(c => c.Name)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var selectList = ExtractTopLevelSelectItems(StripComments(sql));
+            var candidate = columns.FirstOrDefault(c =>
             {
-                keyColumns = [rowIdCol.Name];
+                var colName = c.Name;
+                if (!SqliteRowIdNames.Contains(colName, StringComparer.OrdinalIgnoreCase)) return false;
+
+                // Ensure the key column name we will emit in WHERE "<colName>" = @p0 is NOT shadowed
+                if (declaredColNames.Contains(colName)) return false;
+
+                // Verify the SELECT projection directly references an unshadowed rowid alias matching colName
+                // (supports `rowid`, `t.rowid`, `_rowid_ AS _rowid_`, and rejects `1 AS rowid` or shadowed columns)
+                if (c.Ordinal >= selectList.Count) return false;
+                var proj = selectList[c.Ordinal].Trim();
+                var m = DirectSqliteRowIdProjectionRegex().Match(proj);
+                if (!m.Success) return false;
+
+                var projIdent = m.Groups["ident"].Value;
+                if (declaredColNames.Contains(projIdent)) return false;
+                return projIdent.Equals(colName, StringComparison.OrdinalIgnoreCase);
+            });
+
+            if (candidate is not null)
+            {
+                verifiedSqliteRowIdCol = candidate.Name;
+                keyColumns = [candidate.Name];
             }
         }
 
         if (keyColumns.Count == 0)
         {
-            var hint = pseudoRowIdNames.Length > 0
-                ? $" (or include `{pseudoRowIdNames[0]}`)"
+            var hint = kind == DatabaseKind.Sqlite && schemaTable is { HasRowId: true }
+                ? " (or include unshadowed `rowid`)"
                 : string.Empty;
             return new EditabilityReport(
                 false,
@@ -128,25 +155,16 @@ public sealed partial class GridEditEngine
                 targetSchema, targetTable, [], []);
         }
 
-        var editableCols = columns
+        var editableCols = tableBackedColumns
             .Where(c =>
                 !c.IsReadOnly &&
                 !c.IsAutoIncrement &&
-                !pseudoRowIdNames.Contains(c.Name, StringComparer.OrdinalIgnoreCase) &&
-                (string.IsNullOrWhiteSpace(c.BaseTableName) || c.BaseTableName.Equals(targetTable, StringComparison.OrdinalIgnoreCase)))
+                (verifiedSqliteRowIdCol is null || !c.Name.Equals(verifiedSqliteRowIdCol, StringComparison.OrdinalIgnoreCase)))
             .Select(c => c.Name)
             .ToList();
 
         return new EditabilityReport(true, null, targetSchema, targetTable, keyColumns, editableCols);
     }
-
-    private static string[] GetEngineRowIdNames(DatabaseKind kind) => kind switch
-    {
-        DatabaseKind.Sqlite => ["rowid", "_rowid_", "oid"],
-        DatabaseKind.Postgres => ["ctid"],
-        DatabaseKind.Firebird => ["RDB$DB_KEY"],
-        _ => []
-    };
 
     public List<GeneratedStatement> BuildStatements(IDatabaseProvider provider, GridChangesetRequest changeset)
     {
@@ -235,7 +253,18 @@ public sealed partial class GridEditEngine
                     cmd.Parameters.Add(p);
                 }
 
-                affected += await cmd.ExecuteNonQueryAsync(ct);
+                var stmtAffected = await cmd.ExecuteNonQueryAsync(ct);
+                var isSingleRowMutation =
+                    stmt.Sql.StartsWith("UPDATE ", StringComparison.OrdinalIgnoreCase) ||
+                    stmt.Sql.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase);
+
+                if (isSingleRowMutation && stmtAffected > 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Safety abort: single-row grid statement matched {stmtAffected} rows. Transaction rolled back to prevent unintended mass modification.");
+                }
+
+                affected += stmtAffected;
             }
 
             await tx.CommitAsync(ct);
@@ -247,6 +276,8 @@ public sealed partial class GridEditEngine
             return new GridApplyResponse(false, 0, statements, ex.Message);
         }
     }
+
+    private static readonly string[] SqliteRowIdNames = ["rowid", "_rowid_", "oid"];
 
     private static List<string> BuildWhereClauses(
         IDatabaseProvider provider,
@@ -287,7 +318,9 @@ public sealed partial class GridEditEngine
             JsonValueKind.String => el.GetString(),
             JsonValueKind.True => true,
             JsonValueKind.False => false,
-            JsonValueKind.Number => el.TryGetInt64(out var i) ? i : el.GetDouble(),
+            JsonValueKind.Number => el.TryGetInt64(out var i)
+                ? i
+                : el.TryGetDecimal(out var dec) ? dec : el.GetDouble(),
             _ => el.GetRawText()
         };
     }
@@ -298,7 +331,51 @@ public sealed partial class GridEditEngine
         return LineCommentRegex().Replace(noBlock, " ");
     }
 
-    private static string Unquote(string token) => token.Trim('"', '`', '[', ']');
+    private static List<string> ExtractTopLevelSelectItems(string sql)
+    {
+        var trimmed = sql.TrimStart();
+        if (!trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)) return [];
+
+        var pos = 6;
+        var depth = 0;
+        var inSingle = false;
+        var inDouble = false;
+        var items = new List<string>();
+        var start = pos;
+
+        for (var i = pos; i < trimmed.Length; i++)
+        {
+            var ch = trimmed[i];
+            if (inSingle) { if (ch == '\'') inSingle = false; continue; }
+            if (inDouble) { if (ch == '"') inDouble = false; continue; }
+            if (ch == '\'') { inSingle = true; continue; }
+            if (ch == '"') { inDouble = true; continue; }
+            if (ch == '(') { depth++; continue; }
+            if (ch == ')') { depth = Math.Max(0, depth - 1); continue; }
+
+            if (depth == 0)
+            {
+                if (ch == ',')
+                {
+                    items.Add(trimmed[start..i].Trim());
+                    start = i + 1;
+                    continue;
+                }
+
+                if ((ch == 'F' || ch == 'f') &&
+                    i + 4 <= trimmed.Length &&
+                    (i == 0 || char.IsWhiteSpace(trimmed[i - 1])) &&
+                    trimmed.AsSpan(i, 4).Equals("FROM", StringComparison.OrdinalIgnoreCase) &&
+                    (i + 4 == trimmed.Length || char.IsWhiteSpace(trimmed[i + 4])))
+                {
+                    items.Add(trimmed[start..i].Trim());
+                    return items;
+                }
+            }
+        }
+
+        return items;
+    }
 
     [GeneratedRegex(@"/\*[\s\S]*?\*/")]
     private static partial Regex BlockCommentRegex();
@@ -309,6 +386,6 @@ public sealed partial class GridEditEngine
     [GeneratedRegex(@"\b(DISTINCT|GROUP\s+BY|HAVING|UNION|INTERSECT|EXCEPT|JOIN)\b", RegexOptions.IgnoreCase)]
     private static partial Regex DisallowedClauseRegex();
 
-    [GeneratedRegex(@"\bFROM\s+(?:(?<schema>[\w""`\[\]]+)\.)?(?<table>[\w""`\[\]]+)", RegexOptions.IgnoreCase)]
-    private static partial Regex SimpleFromRegex();
+    [GeneratedRegex(@"^(?:[\w""`\[\]]+\.)?[""`\[\]]?(?<ident>rowid|_rowid_|oid)[""`\[\]]?(?:\s+(?:AS\s+)?[""`\[\]]?(?<alias>rowid|_rowid_|oid)[""`\[\]]?)?$", RegexOptions.IgnoreCase)]
+    private static partial Regex DirectSqliteRowIdProjectionRegex();
 }

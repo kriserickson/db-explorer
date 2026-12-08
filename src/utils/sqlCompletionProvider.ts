@@ -2,6 +2,7 @@ import type { Monaco } from '@monaco-editor/react';
 import type * as monacoNs from 'monaco-editor';
 import type { DatabaseKind, DatabaseSchemaResponse, SchemaTableInfo } from '../api/types';
 import { schemaCacheKey, useWorkspaceStore } from '../store/useWorkspaceStore';
+import { formatQualifiedObject } from './sqlFormatting';
 
 const COMMON_KEYWORDS = [
   'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'AS',
@@ -15,33 +16,85 @@ const COMMON_KEYWORDS = [
 
 const DIALECT_KEYWORDS: Record<DatabaseKind, string[]> = {
   SqlServer: ['TOP', 'GO', 'GETDATE()', 'SYSDATETIME()', 'NOLOCK', 'OFFSET', 'FETCH NEXT', 'ISNULL', 'IDENTITY'],
-  Postgres: ['LIMIT', 'OFFSET', 'RETURNING', 'ILIKE', 'NOW()', 'CTID', 'ON CONFLICT', 'JSONB', 'SERIAL'],
+  Postgres: ['LIMIT', 'OFFSET', 'RETURNING', 'ILIKE', 'NOW()', 'ON CONFLICT', 'JSONB', 'SERIAL'],
   MySql: ['LIMIT', 'OFFSET', 'IFNULL', 'NOW()', 'AUTO_INCREMENT', 'ON DUPLICATE KEY UPDATE', 'SHOW TABLES'],
   Sqlite: ['LIMIT', 'OFFSET', 'RETURNING', 'ROWID', 'IFNULL', 'DATETIME(\'now\')', 'ON CONFLICT', 'PRAGMA'],
-  Firebird: ['FIRST', 'SKIP', 'ROWS', 'TO', 'RETURNING', 'RDB$DB_KEY', 'CURRENT_TIMESTAMP', 'GEN_ID'],
+  Firebird: ['FIRST', 'SKIP', 'ROWS', 'TO', 'RETURNING', 'CURRENT_TIMESTAMP', 'GEN_ID'],
 };
 
 let registered = false;
 
-function extractAliases(sql: string, tables: SchemaTableInfo[]): Map<string, SchemaTableInfo> {
-  const byName = new Map<string, SchemaTableInfo>();
+function unquoteIdent(token: string): string {
+  return token.replace(/^["`[]|["`\]]$/g, '').replace(/""|``|\]\]/g, (m) => m[0]);
+}
+
+function defaultSchemaForKind(kind: DatabaseKind): string | null {
+  switch (kind) {
+    case 'Postgres':
+      return 'public';
+    case 'SqlServer':
+      return 'dbo';
+    case 'Sqlite':
+      return 'main';
+    case 'Firebird':
+      return 'default';
+    default:
+      return null;
+  }
+}
+
+export function extractAliases(
+  sql: string,
+  tables: SchemaTableInfo[],
+  kind: DatabaseKind
+): Map<string, SchemaTableInfo> {
+  const byQualified = new Map<string, SchemaTableInfo>();
+  const byUnqualified = new Map<string, SchemaTableInfo[]>();
+
   for (const t of tables) {
-    byName.set(t.name.toLowerCase(), t);
+    byQualified.set(`${t.schema.toLowerCase()}.${t.name.toLowerCase()}`, t);
+    const list = byUnqualified.get(t.name.toLowerCase()) ?? [];
+    list.push(t);
+    byUnqualified.set(t.name.toLowerCase(), list);
   }
 
+  const defaultSchema = defaultSchemaForKind(kind);
   const aliasMap = new Map<string, SchemaTableInfo>();
-  // Match FROM/JOIN [schema.]table [AS] [alias]
-  const regex = /\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:[\w"`[\]]+\.)?([\w"`[\]]+)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
-  const reserved = new Set(['where', 'on', 'set', 'inner', 'left', 'right', 'full', 'cross', 'join', 'group', 'order', 'having', 'limit', 'union', 'values', 'select']);
+  const regex =
+    /\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:([\w"`[\]]+)\.)?([\w"`[\]]+)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
+  const reserved = new Set([
+    'where', 'on', 'set', 'inner', 'left', 'right', 'full', 'cross', 'join',
+    'group', 'order', 'having', 'limit', 'union', 'values', 'select',
+  ]);
 
   let m: RegExpExecArray | null;
   while ((m = regex.exec(sql)) !== null) {
-    const rawTable = m[1].replace(/["`[\]]/g, '').toLowerCase();
-    const tbl = byName.get(rawTable);
+    const rawSchema = m[1] ? unquoteIdent(m[1]).toLowerCase() : null;
+    const rawTable = unquoteIdent(m[2]).toLowerCase();
+
+    let tbl: SchemaTableInfo | undefined;
+    if (rawSchema) {
+      tbl = byQualified.get(`${rawSchema}.${rawTable}`);
+    } else {
+      const candidates = byUnqualified.get(rawTable);
+      if (candidates && candidates.length === 1) {
+        tbl = candidates[0];
+      } else if (candidates && candidates.length > 1) {
+        tbl =
+          (defaultSchema
+            ? candidates.find((c) => c.schema.toLowerCase() === defaultSchema)
+            : undefined) ?? candidates[0];
+      }
+    }
+
     if (!tbl) continue;
 
-    aliasMap.set(tbl.name.toLowerCase(), tbl);
-    const maybeAlias = m[2]?.toLowerCase();
+    aliasMap.set(`${tbl.schema.toLowerCase()}.${tbl.name.toLowerCase()}`, tbl);
+    if (!aliasMap.has(tbl.name.toLowerCase()) || rawSchema) {
+      aliasMap.set(tbl.name.toLowerCase(), tbl);
+    }
+
+    const maybeAlias = m[3]?.toLowerCase();
     if (maybeAlias && !reserved.has(maybeAlias)) {
       aliasMap.set(maybeAlias, tbl);
     }
@@ -86,13 +139,16 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
       const linePrefix = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
       const fullSql = model.getValue();
       const objects = schema?.objects ?? [];
-      const aliases = extractAliases(fullSql, objects);
+      const aliases = extractAliases(fullSql, objects, kind);
 
-      // 1. Dot-triggered completion: `alias.` or `table.`
-      const dotMatch = /([\w"`[\]]+)\.\w*$/.exec(linePrefix);
-      if (dotMatch && objects.length > 0) {
-        const qualifier = dotMatch[1].replace(/["`[\]]/g, '').toLowerCase();
-        const target = aliases.get(qualifier) ?? objects.find((t) => t.name.toLowerCase() === qualifier);
+      // 1. Dot-triggered completion: `schema.table.`, `alias.`, or `schema.`
+      const qualifiedDotMatch = /([\w"`[\]]+)\.([\w"`[\]]+)\.\w*$/.exec(linePrefix);
+      if (qualifiedDotMatch && objects.length > 0) {
+        const sName = unquoteIdent(qualifiedDotMatch[1]).toLowerCase();
+        const tName = unquoteIdent(qualifiedDotMatch[2]).toLowerCase();
+        const target = objects.find(
+          (t) => t.schema.toLowerCase() === sName && t.name.toLowerCase() === tName
+        );
         if (target) {
           return {
             suggestions: target.columns.map((col, idx) => ({
@@ -108,24 +164,83 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
         }
       }
 
+      const dotMatch = /([\w"`[\]]+)\.\w*$/.exec(linePrefix);
+      if (dotMatch && objects.length > 0) {
+        const qualifier = unquoteIdent(dotMatch[1]).toLowerCase();
+        const target = aliases.get(qualifier) ?? objects.find((t) => t.name.toLowerCase() === qualifier);
+        if (target) {
+          return {
+            suggestions: target.columns.map((col, idx) => ({
+              label: col.name,
+              kind: monaco.languages.CompletionItemKind.Field,
+              insertText: col.name,
+              range,
+              sortText: `0_${String(idx).padStart(3, '0')}`,
+              detail: `${col.dataType}${col.isPrimaryKey ? ' · PK' : ''}${col.isNullable ? '' : ' · NOT NULL'}`,
+              documentation: `Column of ${target.schema}.${target.name}`,
+            })),
+          };
+        }
+
+        // Schema prefix completion: `sales.` -> tables in schema `sales`
+        const schemaMatches = objects.filter((t) => t.schema.toLowerCase() === qualifier);
+        if (schemaMatches.length > 0) {
+          return {
+            suggestions: schemaMatches.map((obj) => ({
+              label: obj.name,
+              kind:
+                obj.objectType === 'VIEW'
+                  ? monaco.languages.CompletionItemKind.Interface
+                  : monaco.languages.CompletionItemKind.Struct,
+              insertText: obj.name,
+              range,
+              sortText: `0_${obj.name}`,
+              detail: `${obj.objectType} · ${obj.schema} (${obj.columns.length} cols)`,
+            })),
+          };
+        }
+      }
+
       const suggestions: monacoNs.languages.CompletionItem[] = [];
       const inTablePosition = /\b(?:FROM|JOIN|UPDATE|INTO)\s+\w*$/i.test(linePrefix);
 
-      // 2. Tables & Views
+      // Count how many schemas share the same table name so duplicate names are always qualified
+      const nameCounts = new Map<string, number>();
       for (const obj of objects) {
+        const k = obj.name.toLowerCase();
+        nameCounts.set(k, (nameCounts.get(k) ?? 0) + 1);
+      }
+
+      const defaultSchema = defaultSchemaForKind(kind);
+
+      // 2. Tables & Views (schema-qualified when non-default or ambiguous across schemas)
+      for (const obj of objects) {
+        const isMultiSchemaDb = kind === 'Postgres' || kind === 'SqlServer' || kind === 'MySql';
+        const needsQualification =
+          isMultiSchemaDb &&
+          Boolean(obj.schema) &&
+          ((nameCounts.get(obj.name.toLowerCase()) ?? 0) > 1 ||
+            obj.schema.toLowerCase() !== defaultSchema);
+
+        const label = needsQualification ? `${obj.schema}.${obj.name}` : obj.name;
+        const insertText = needsQualification
+          ? formatQualifiedObject(kind, obj.schema, obj.name)
+          : obj.name;
+
         const colPreview = obj.columns
           .slice(0, 8)
           .map((c) => `${c.name} (${c.dataType})`)
           .join(', ');
+
         suggestions.push({
-          label: obj.name,
+          label,
           kind:
             obj.objectType === 'VIEW'
               ? monaco.languages.CompletionItemKind.Interface
               : monaco.languages.CompletionItemKind.Struct,
-          insertText: obj.name,
+          insertText,
           range,
-          sortText: inTablePosition ? `0_${obj.name}` : `2_${obj.name}`,
+          sortText: inTablePosition ? `0_${label}` : `2_${label}`,
           detail: `${obj.objectType} · ${obj.schema} (${obj.columns.length} cols)`,
           documentation: colPreview || undefined,
         });
@@ -137,7 +252,7 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
         const referencedTables = Array.from(new Set(aliases.values()));
         for (const tbl of referencedTables) {
           for (const col of tbl.columns) {
-            const key = `${tbl.name}.${col.name}`;
+            const key = `${tbl.schema}.${tbl.name}.${col.name}`;
             if (seenCols.has(key)) continue;
             seenCols.add(key);
             suggestions.push({
@@ -146,7 +261,7 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
               insertText: col.name,
               range,
               sortText: `1_${col.name}`,
-              detail: `${tbl.name}.${col.name} · ${col.dataType}${col.isPrimaryKey ? ' PK' : ''}`,
+              detail: `${tbl.schema}.${tbl.name}.${col.name} · ${col.dataType}${col.isPrimaryKey ? ' PK' : ''}`,
             });
           }
         }

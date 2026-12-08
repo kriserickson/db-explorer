@@ -1,4 +1,5 @@
-import type { ResultColumnInfo } from '../api/types';
+import type { DatabaseKind, ResultColumnInfo } from '../api/types';
+import { formatQualifiedObject, quoteIdentifier } from './sqlFormatting';
 
 function escapeCsvCell(val: unknown): string {
   if (val === null || val === undefined) return '';
@@ -26,24 +27,31 @@ export function formatAsJson(columns: ResultColumnInfo[], rows: (unknown | null)
   return JSON.stringify(objects, null, 2);
 }
 
-function sqlLiteral(val: unknown): string {
+function sqlLiteral(val: unknown, kind: DatabaseKind): string {
   if (val === null || val === undefined) return 'NULL';
   if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
-  if (typeof val === 'boolean') return val ? '1' : '0';
+  if (typeof val === 'boolean') {
+    if (kind === 'Postgres' || kind === 'Firebird' || kind === 'MySql') {
+      return val ? 'TRUE' : 'FALSE';
+    }
+    return val ? '1' : '0';
+  }
   return `'${String(val).replace(/'/g, "''")}'`;
 }
 
 export function formatAsSqlInserts(
+  kind: DatabaseKind,
+  schema: string | null | undefined,
   tableName: string,
   columns: ResultColumnInfo[],
   rows: (unknown | null)[][]
 ): string {
-  const safeTable = tableName || 'results';
-  const colList = columns.map((c) => `"${c.name.replace(/"/g, '""')}"`).join(', ');
+  const targetSql = formatQualifiedObject(kind, schema, tableName || 'results');
+  const colList = columns.map((c) => quoteIdentifier(kind, c.name)).join(', ');
   return rows
     .map((row) => {
-      const vals = columns.map((c) => sqlLiteral(row[c.ordinal])).join(', ');
-      return `INSERT INTO "${safeTable.replace(/"/g, '""')}" (${colList}) VALUES (${vals});`;
+      const vals = columns.map((c) => sqlLiteral(row[c.ordinal], kind)).join(', ');
+      return `INSERT INTO ${targetSql} (${colList}) VALUES (${vals});`;
     })
     .join('\n');
 }

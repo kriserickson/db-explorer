@@ -36,12 +36,12 @@ public sealed class SqliteProvider : IDatabaseProvider
     public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
     {
         var objects = new List<SchemaTableInfo>();
-        var tableRows = new List<(string Name, string Type)>();
+        var tableRows = new List<(string Name, string Type, bool HasRowId)>();
 
         await using (var cmd = connection.CreateCommand())
         {
             cmd.CommandText = """
-                SELECT name, UPPER(type)
+                SELECT name, UPPER(type), COALESCE(sql, '')
                 FROM sqlite_master
                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
                 ORDER BY type, name;
@@ -49,11 +49,15 @@ public sealed class SqliteProvider : IDatabaseProvider
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
-                tableRows.Add((reader.GetString(0), reader.GetString(1)));
+                var name = reader.GetString(0);
+                var type = reader.GetString(1);
+                var ddl = reader.GetString(2);
+                var hasRowId = type == "TABLE" && !System.Text.RegularExpressions.Regex.IsMatch(ddl, @"\bWITHOUT\s+ROWID\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                tableRows.Add((name, type, hasRowId));
             }
         }
 
-        foreach (var (name, objType) in tableRows)
+        foreach (var (name, objType, hasRowId) in tableRows)
         {
             var columns = new List<SchemaColumnInfo>();
             var fks = new List<SchemaForeignKeyInfo>();
@@ -90,7 +94,7 @@ public sealed class SqliteProvider : IDatabaseProvider
                 }
             }
 
-            objects.Add(new SchemaTableInfo("main", name, objType, columns, fks));
+            objects.Add(new SchemaTableInfo("main", name, objType, columns, fks, hasRowId));
         }
 
         return new DatabaseSchemaResponse(

@@ -18,20 +18,25 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { GeneratedStatement, GridChangesetRequest, QueryResultSet } from '../api/types';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import type { DatabaseKind, GeneratedStatement, GridChangesetRequest, QueryResultSet } from '../api/types';
+import {
+  EMPTY_STAGED_CHANGES,
+  stagedResultKey,
+  useWorkspaceStore,
+} from '../store/useWorkspaceStore';
+import { isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
 import { downloadTextFile, formatAsCsv, formatAsJson, formatAsSqlInserts } from '../utils/gridExport';
 import { QueryHistoryPanel } from './QueryHistoryPanel';
 
 interface PopoverEditorState {
-  mode: 'update' | 'insert';
-  rowIndex?: number;
-  insertId?: string;
+  rowIndex: number;
   colName: string;
+  dataTypeName: string;
   allowNull: boolean;
   originalValue?: unknown;
   draft: string;
   isNull: boolean;
+  error?: string | null;
 }
 
 export function ResultsGrid() {
@@ -44,10 +49,12 @@ export function ResultsGrid() {
     stageCellEdit,
     addPendingInsertRow,
     updatePendingInsertCell,
+    unsetPendingInsertCell,
     removePendingInsertRow,
     togglePendingDeleteRow,
     clearPendingEdits,
-    clearPendingEditsForTab,
+    clearPendingEditsForResult,
+    markResultStale,
     rerunTabQuery,
     setStatusMessage,
   } = useWorkspaceStore();
@@ -55,13 +62,14 @@ export function ResultsGrid() {
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
   const queryResult = activeTab?.queryResult ?? null;
   const resultTarget = activeTab?.resultTarget ?? null;
-  const pendingEdits = activeTab?.pendingEdits ?? {};
-  const pendingInserts = activeTab?.pendingInserts ?? [];
-  const pendingDeletes = activeTab?.pendingDeletes ?? [];
   const activeResultSetIndex = activeTab?.activeResultSetIndex ?? 0;
+  const isExecuting = Boolean(activeTab?.isExecuting);
 
   const [bottomView, setBottomView] = useState<'results' | 'history'>('results');
-  const [editingCell, setEditingCell] = useState<{ row: number; col: string; draft: string } | null>(null);
+  const [editingCell, setEditingCell] = useState<{ row: number; col: string; dataTypeName: string; draft: string } | null>(null);
+  const [insertDrafts, setInsertDrafts] = useState<Record<string, string>>({});
+  const [insertErrors, setInsertErrors] = useState<Record<string, string>>({});
+  const [cellValidationError, setCellValidationError] = useState<string | null>(null);
   const [popoverEditor, setPopoverEditor] = useState<PopoverEditorState | null>(null);
   const [previewStatements, setPreviewStatements] = useState<GeneratedStatement[] | null>(null);
   const [applying, setApplying] = useState(false);
@@ -89,10 +97,31 @@ export function ResultsGrid() {
 
   const currentSet = resultSets[activeResultSetIndex] ?? resultSets[0] ?? null;
 
+  // Bind staged edits strictly to (resultTarget.queryId, currentSet.index)
+  const activeStaged = useMemo(() => {
+    if (!activeTab || !resultTarget || !currentSet) return EMPTY_STAGED_CHANGES;
+    return activeTab.stagedByResult[stagedResultKey(resultTarget.queryId, currentSet.index)] ?? EMPTY_STAGED_CHANGES;
+  }, [activeTab, resultTarget, currentSet]);
+
+  const pendingEdits = activeStaged.edits;
+  const pendingInserts = activeStaged.inserts;
+  const pendingDeletes = activeStaged.deletes;
+
   const editableColSet = useMemo(
     () => new Set(currentSet?.editability.editableColumns ?? []),
     [currentSet]
   );
+
+  const boundConnection = useMemo(() => {
+    if (!resultTarget) return null;
+    return (
+      projects
+        .find((p) => p.id === resultTarget.projectId)
+        ?.connections.find((c) => c.id === resultTarget.connectionId) ?? null
+    );
+  }, [projects, resultTarget]);
+
+  const boundKind: DatabaseKind = boundConnection?.kind ?? 'Sqlite';
 
   const displayedRows = useMemo(() => {
     if (!currentSet) return [];
@@ -132,9 +161,10 @@ export function ResultsGrid() {
   const totalPendingCount =
     Object.keys(pendingEdits).length + pendingInserts.length + pendingDeletes.length;
 
-  // Bind grid changesets strictly to the connection & database that produced the displayed rows
+  const hasInsertErrors = Object.keys(insertErrors).length > 0;
+
   const buildChangeset = (): GridChangesetRequest | null => {
-    if (!currentSet || !resultTarget || !currentSet.editability.editable) {
+    if (!currentSet || !resultTarget || !currentSet.editability.editable || isExecuting) {
       return null;
     }
 
@@ -183,7 +213,62 @@ export function ResultsGrid() {
     };
   };
 
+  const commitInlineEdit = (
+    rowIndex: number,
+    colName: string,
+    dataTypeName: string,
+    originalValue: unknown,
+    draft: string
+  ) => {
+    const parsed = parseTypedCellValue(draft, dataTypeName);
+    if (!parsed.ok) {
+      setCellValidationError(`${colName}: ${parsed.error}`);
+      return;
+    }
+    setCellValidationError(null);
+    stageCellEdit(rowIndex, colName, originalValue, parsed.value);
+    setEditingCell(null);
+  };
+
+  const handleInsertInputChange = (
+    insertId: string,
+    colName: string,
+    dataTypeName: string,
+    raw: string
+  ) => {
+    const draftKey = `${insertId}::${colName}`;
+    setInsertDrafts((d) => ({ ...d, [draftKey]: raw }));
+
+    // Empty input on non-string column reverts to omitted (DB default); on string column binds ""
+    if (raw === '' && !isStringLikeType(dataTypeName)) {
+      setInsertErrors((e) => {
+        const next = { ...e };
+        delete next[draftKey];
+        return next;
+      });
+      unsetPendingInsertCell(insertId, colName);
+      return;
+    }
+
+    const parsed = parseTypedCellValue(raw, dataTypeName);
+    if (!parsed.ok) {
+      setInsertErrors((e) => ({ ...e, [draftKey]: parsed.error }));
+      return;
+    }
+
+    setInsertErrors((e) => {
+      const next = { ...e };
+      delete next[draftKey];
+      return next;
+    });
+    updatePendingInsertCell(insertId, colName, parsed.value);
+  };
+
   const handlePreview = async () => {
+    if (hasInsertErrors) {
+      setStatusMessage('Fix invalid typed values in staged new rows before previewing.');
+      return;
+    }
     const cs = buildChangeset();
     if (!cs) return;
     const res = await api.previewGridChanges(cs);
@@ -191,12 +276,16 @@ export function ResultsGrid() {
   };
 
   const handleApply = async () => {
+    if (hasInsertErrors) {
+      setStatusMessage('Fix invalid typed values in staged new rows before applying.');
+      return;
+    }
     const cs = buildChangeset();
-    if (!cs || !activeTab || !resultTarget) return;
+    if (!cs || !activeTab || !resultTarget || !currentSet) return;
 
-    // Capture originating tab & target before awaiting so switching tabs mid-apply never affects another tab
     const originTabId = activeTab.tabId;
     const originTarget = { ...resultTarget };
+    const originResultSetIndex = currentSet.index;
 
     setApplying(true);
     try {
@@ -205,9 +294,20 @@ export function ResultsGrid() {
         setStatusMessage(`Grid apply failed: ${res.error}`);
       } else {
         setPreviewStatements(null);
-        clearPendingEditsForTab(originTarget.projectId, originTabId, originTarget.queryId);
+        setInsertDrafts({});
+        setInsertErrors({});
+        clearPendingEditsForResult(originTarget.projectId, originTabId, originTarget.queryId, originResultSetIndex);
         setStatusMessage(`Committed ${res.affectedRows} row change(s) in transaction.`);
-        await rerunTabQuery(originTarget.projectId, originTabId, originTarget);
+
+        // Only auto-refresh if the original query was a single read-only SELECT statement
+        if (originTarget.safeToRefresh) {
+          await rerunTabQuery(originTarget.projectId, originTabId, originTarget);
+        } else {
+          markResultStale(originTarget.projectId, originTabId, originTarget.queryId);
+          setStatusMessage(
+            `Committed ${res.affectedRows} row change(s). Script not auto-re-executed because it contains multiple or non-SELECT statements.`
+          );
+        }
       }
     } finally {
       setApplying(false);
@@ -219,6 +319,7 @@ export function ResultsGrid() {
     setShowExportMenu(false);
     const rows = displayedRows.map((d) => d.row);
     const tableName = currentSet.editability.targetTable ?? 'query_results';
+    const targetSchema = currentSet.editability.targetSchema;
 
     if (mode === 'copy-csv') {
       await navigator.clipboard.writeText(formatAsCsv(currentSet.columns, rows));
@@ -227,8 +328,10 @@ export function ResultsGrid() {
       await navigator.clipboard.writeText(formatAsJson(currentSet.columns, rows));
       setStatusMessage(`Copied ${rows.length} rows as JSON`);
     } else if (mode === 'copy-sql') {
-      await navigator.clipboard.writeText(formatAsSqlInserts(tableName, currentSet.columns, rows));
-      setStatusMessage(`Copied ${rows.length} SQL INSERT statements`);
+      await navigator.clipboard.writeText(
+        formatAsSqlInserts(boundKind, targetSchema, tableName, currentSet.columns, rows)
+      );
+      setStatusMessage(`Copied ${rows.length} ${boundKind} SQL INSERT statements`);
     } else if (mode === 'dl-csv') {
       downloadTextFile(`${tableName}.csv`, formatAsCsv(currentSet.columns, rows), 'text/csv;charset=utf-8');
       setStatusMessage(`Downloaded ${tableName}.csv`);
@@ -251,12 +354,6 @@ export function ResultsGrid() {
     activeTab &&
     (resultTarget.connectionId !== activeTab.connectionId || resultTarget.database !== activeTab.database);
 
-  const boundConnName = resultTarget
-    ? projects
-        .find((p) => p.id === resultTarget.projectId)
-        ?.connections.find((c) => c.id === resultTarget.connectionId)?.name
-    : undefined;
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Sub-tabs: Result Sets + Query History */}
@@ -265,22 +362,34 @@ export function ResultsGrid() {
           {resultSets.length > 0 ? (
             resultSets.map((rs) => {
               const isSelected = bottomView === 'results' && activeResultSetIndex === rs.index;
+              const rsStaged = resultTarget
+                ? activeTab?.stagedByResult[stagedResultKey(resultTarget.queryId, rs.index)]
+                : undefined;
+              const rsPending =
+                (rsStaged ? Object.keys(rsStaged.edits).length + rsStaged.inserts.length + rsStaged.deletes.length : 0);
+
               return (
                 <button
                   key={rs.index}
                   onClick={() => {
                     setBottomView('results');
-                    setActiveResultSetIndex(rs.index);
-                    setSortState(null);
-                    setPreviewStatements(null);
+                    if (activeResultSetIndex !== rs.index) {
+                      setActiveResultSetIndex(rs.index);
+                      setSortState(null);
+                      setPreviewStatements(null);
+                      setEditingCell(null);
+                    }
                   }}
-                  className={`border-b-2 px-3 py-1.5 text-[11px] font-medium transition ${
+                  className={`flex items-center gap-1 border-b-2 px-3 py-1.5 text-[11px] font-medium transition ${
                     isSelected
                       ? 'border-sky-500 text-sky-300'
                       : 'border-transparent text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  {rs.label} <span className="text-zinc-500">({rs.rows.length})</span>
+                  <span>
+                    {rs.label} <span className="text-zinc-500">({rs.rows.length})</span>
+                  </span>
+                  {rsPending > 0 && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" title={`${rsPending} staged edit(s)`} />}
                 </button>
               );
             })
@@ -330,7 +439,7 @@ export function ResultsGrid() {
 
             {showExportMenu && (
               <div
-                className="absolute top-full right-0 z-30 mt-1 w-44 rounded-md border border-zinc-700 bg-zinc-900 py-1 text-xs shadow-xl"
+                className="absolute top-full right-0 z-30 mt-1 w-48 rounded-md border border-zinc-700 bg-zinc-900 py-1 text-xs shadow-xl"
                 onMouseLeave={() => setShowExportMenu(false)}
               >
                 <button
@@ -349,7 +458,7 @@ export function ResultsGrid() {
                   onClick={() => void handleExport('copy-sql')}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-800"
                 >
-                  <Code2 className="h-3 w-3" /> Copy SQL INSERTs
+                  <Code2 className="h-3 w-3" /> Copy {boundKind} INSERTs
                 </button>
                 <div className="my-1 border-t border-zinc-800" />
                 <button
@@ -392,7 +501,11 @@ export function ResultsGrid() {
                 {queryResult.durationMs} ms
               </span>
 
-              {currentSet.editability.editable ? (
+              {isExecuting ? (
+                <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
+                  Executing replacement query… editing paused
+                </span>
+              ) : currentSet.editability.editable ? (
                 <>
                   <span className="flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
                     <Pencil className="h-3 w-3" />
@@ -400,7 +513,8 @@ export function ResultsGrid() {
                   </span>
                   <button
                     onClick={addPendingInsertRow}
-                    className="flex items-center gap-1 rounded border border-emerald-700/60 bg-emerald-950/40 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-900/50"
+                    disabled={isExecuting}
+                    className="flex items-center gap-1 rounded border border-emerald-700/60 bg-emerald-950/40 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-900/50 disabled:opacity-40"
                     title="Stage a new INSERT row"
                   >
                     <Plus className="h-3 w-3" />
@@ -416,24 +530,25 @@ export function ResultsGrid() {
 
               {targetDiffersFromDropdown && resultTarget && (
                 <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
-                  Bound to: {boundConnName ?? resultTarget.connectionId}
+                  Bound to: {boundConnection?.name ?? resultTarget.connectionId}
                   {resultTarget.database ? ` / ${resultTarget.database}` : ''}
                 </span>
               )}
             </div>
 
-            {totalPendingCount > 0 && (
+            {totalPendingCount > 0 && !isExecuting && (
               <div className="flex items-center gap-2">
                 <span className="text-amber-300">{totalPendingCount} pending change(s)</span>
                 <button
                   onClick={() => void handlePreview()}
-                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-zinc-200 hover:bg-zinc-700"
+                  disabled={hasInsertErrors}
+                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
                 >
                   <Code2 className="h-3 w-3" /> Preview SQL
                 </button>
                 <button
                   onClick={() => void handleApply()}
-                  disabled={applying}
+                  disabled={applying || hasInsertErrors}
                   className="flex items-center gap-1 rounded bg-amber-600 px-2.5 py-0.5 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
                 >
                   <Check className="h-3 w-3" /> {applying ? 'Applying…' : 'Apply'}
@@ -442,6 +557,9 @@ export function ResultsGrid() {
                   onClick={() => {
                     clearPendingEdits();
                     setPreviewStatements(null);
+                    setInsertDrafts({});
+                    setInsertErrors({});
+                    setCellValidationError(null);
                   }}
                   className="flex items-center gap-1 rounded border border-zinc-700 px-2 py-0.5 text-zinc-400 hover:text-zinc-200"
                 >
@@ -450,6 +568,26 @@ export function ResultsGrid() {
               </div>
             )}
           </div>
+
+          {/* Stale Notice (when Apply committed on a multi-statement/non-SELECT script) */}
+          {activeTab?.resultStale && (
+            <div className="border-b border-amber-800/50 bg-amber-950/25 px-3 py-1.5 text-[11px] text-amber-200">
+              Changes were committed to the database, but this grid was not auto-refreshed because the script contains
+              multiple or non-SELECT statements. Re-run the relevant SELECT query manually to view updated rows.
+            </div>
+          )}
+
+          {/* Type Validation Banner */}
+          {(cellValidationError || hasInsertErrors) && (
+            <div className="flex items-center justify-between border-b border-red-900/60 bg-red-950/30 px-3 py-1.5 text-[11px] text-red-300">
+              <span>{cellValidationError ?? Object.values(insertErrors)[0]}</span>
+              {cellValidationError && (
+                <button onClick={() => setCellValidationError(null)} className="text-zinc-400 hover:text-zinc-100">
+                  Dismiss
+                </button>
+              )}
+            </div>
+          )}
 
           {/* SQL Preview Drawer */}
           {previewStatements && (
@@ -478,7 +616,7 @@ export function ResultsGrid() {
                     #
                   </th>
                   {currentSet.columns.map((col) => {
-                    const canEdit = currentSet.editability.editable && editableColSet.has(col.name);
+                    const canEdit = currentSet.editability.editable && editableColSet.has(col.name) && !isExecuting;
                     const sorted = sortState?.colOrdinal === col.ordinal ? sortState.dir : null;
                     return (
                       <th
@@ -502,14 +640,23 @@ export function ResultsGrid() {
               </thead>
 
               <tbody>
-                {/* Staged INSERT Rows */}
+                {/* Staged INSERT Rows (distinguishing omitted / DB default, explicit NULL, and typed value) */}
                 {pendingInserts.map((ins) => (
                   <tr key={ins.insertId} className="border-b border-emerald-900/50 bg-emerald-950/30">
                     <td className="border-r border-zinc-800/80 px-2 py-1 text-right text-[10px] text-emerald-400">
                       <div className="flex items-center justify-end gap-1">
                         <span>NEW</span>
                         <button
-                          onClick={() => removePendingInsertRow(ins.insertId)}
+                          onClick={() => {
+                            removePendingInsertRow(ins.insertId);
+                            setInsertErrors((prev) => {
+                              const next = { ...prev };
+                              for (const k of Object.keys(next)) {
+                                if (k.startsWith(`${ins.insertId}::`)) delete next[k];
+                              }
+                              return next;
+                            });
+                          }}
                           className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
                           title="Remove staged insert row"
                         >
@@ -518,24 +665,68 @@ export function ResultsGrid() {
                       </div>
                     </td>
                     {currentSet.columns.map((col) => {
-                      const canEdit = editableColSet.has(col.name);
-                      const hasVal = Object.prototype.hasOwnProperty.call(ins.values, col.name);
-                      const val = ins.values[col.name];
+                      const canEdit = editableColSet.has(col.name) && !isExecuting;
+                      const draftKey = `${ins.insertId}::${col.name}`;
+                      const hasExplicitVal = Object.prototype.hasOwnProperty.call(ins.values, col.name);
+                      const isExplicitNull = hasExplicitVal && ins.values[col.name] === null;
+                      const draftText =
+                        draftKey in insertDrafts
+                          ? insertDrafts[draftKey]
+                          : hasExplicitVal && !isExplicitNull
+                            ? String(ins.values[col.name])
+                            : '';
+                      const fieldErr = insertErrors[draftKey];
+
                       return (
                         <td key={col.ordinal} className="border-r border-zinc-800/60 px-1.5 py-0.5">
                           {canEdit ? (
-                            <input
-                              className="w-full rounded bg-zinc-950/80 px-1.5 py-0.5 text-xs text-emerald-200 outline-none focus:ring-1 focus:ring-emerald-500"
-                              placeholder={col.allowDbNull ? 'NULL' : col.dataTypeName}
-                              value={!hasVal || val === null ? '' : String(val)}
-                              onChange={(e) =>
-                                updatePendingInsertCell(
-                                  ins.insertId,
-                                  col.name,
-                                  e.target.value === '' && col.allowDbNull ? null : e.target.value
-                                )
-                              }
-                            />
+                            <div className="flex items-center gap-1">
+                              <input
+                                className={`min-w-0 flex-1 rounded bg-zinc-950/80 px-1.5 py-0.5 text-xs outline-none ${
+                                  fieldErr
+                                    ? 'text-red-300 ring-1 ring-red-500'
+                                    : isExplicitNull
+                                      ? 'italic text-amber-300'
+                                      : 'text-emerald-200 focus:ring-1 focus:ring-emerald-500'
+                                }`}
+                                placeholder={isExplicitNull ? 'NULL' : `default (${col.dataTypeName})`}
+                                value={isExplicitNull ? '' : draftText}
+                                title={fieldErr ?? undefined}
+                                onChange={(e) =>
+                                  handleInsertInputChange(ins.insertId, col.name, col.dataTypeName, e.target.value)
+                                }
+                              />
+                              {col.allowDbNull && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setInsertErrors((prev) => {
+                                      const next = { ...prev };
+                                      delete next[draftKey];
+                                      return next;
+                                    });
+                                    setInsertDrafts((prev) => {
+                                      const next = { ...prev };
+                                      delete next[draftKey];
+                                      return next;
+                                    });
+                                    if (isExplicitNull) {
+                                      unsetPendingInsertCell(ins.insertId, col.name);
+                                    } else {
+                                      updatePendingInsertCell(ins.insertId, col.name, null);
+                                    }
+                                  }}
+                                  className={`shrink-0 rounded px-1 py-0.5 text-[9px] ${
+                                    isExplicitNull
+                                      ? 'bg-amber-600/40 text-amber-200'
+                                      : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'
+                                  }`}
+                                  title={isExplicitNull ? 'Click to omit (use DB default)' : 'Click to bind SQL NULL'}
+                                >
+                                  NULL
+                                </button>
+                              )}
+                            </div>
                           ) : (
                             <span className="px-1 text-[10px] italic text-zinc-500">auto</span>
                           )}
@@ -570,7 +761,7 @@ export function ResultsGrid() {
                     >
                       <td className="border-r border-zinc-800/80 px-2 py-1 text-right text-[10px] text-zinc-500">
                         <div className="flex items-center justify-end gap-1">
-                          {currentSet.editability.editable && (
+                          {currentSet.editability.editable && !isExecuting && (
                             <button
                               onClick={() => togglePendingDeleteRow(originalIndex)}
                               className={`rounded p-0.5 ${
@@ -592,16 +783,22 @@ export function ResultsGrid() {
                         const staged = pendingEdits[key];
                         const rawVal = staged ? staged.newValue : row[col.ordinal];
                         const isEditing = editingCell?.row === originalIndex && editingCell?.col === col.name;
-                        const canEdit = currentSet.editability.editable && editableColSet.has(col.name) && !isDeleted;
+                        const canEdit =
+                          currentSet.editability.editable &&
+                          editableColSet.has(col.name) &&
+                          !isDeleted &&
+                          !isExecuting;
 
                         return (
                           <td
                             key={col.ordinal}
                             onDoubleClick={() => {
                               if (!canEdit) return;
+                              setCellValidationError(null);
                               setEditingCell({
                                 row: originalIndex,
                                 col: col.name,
+                                dataTypeName: col.dataTypeName,
                                 draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
                               });
                             }}
@@ -616,25 +813,26 @@ export function ResultsGrid() {
                                   className="min-w-0 flex-1 rounded bg-zinc-950 px-1 py-0.5 text-xs text-zinc-100 ring-1 ring-sky-500 outline-none"
                                   value={editingCell.draft}
                                   onChange={(e) => setEditingCell({ ...editingCell, draft: e.target.value })}
-                                  onBlur={() => {
-                                    stageCellEdit(
+                                  onBlur={() =>
+                                    commitInlineEdit(
                                       originalIndex,
                                       col.name,
+                                      col.dataTypeName,
                                       row[col.ordinal],
-                                      editingCell.draft === '' && col.allowDbNull ? null : editingCell.draft
-                                    );
-                                    setEditingCell(null);
-                                  }}
+                                      editingCell.draft
+                                    )
+                                  }
                                   onKeyDown={(e) => {
                                     if (e.key === 'Enter') {
-                                      stageCellEdit(
+                                      commitInlineEdit(
                                         originalIndex,
                                         col.name,
+                                        col.dataTypeName,
                                         row[col.ordinal],
-                                        editingCell.draft === '' && col.allowDbNull ? null : editingCell.draft
+                                        editingCell.draft
                                       );
-                                      setEditingCell(null);
                                     } else if (e.key === 'Escape') {
+                                      setCellValidationError(null);
                                       setEditingCell(null);
                                     }
                                   }}
@@ -643,6 +841,7 @@ export function ResultsGrid() {
                                   <button
                                     onMouseDown={(e) => {
                                       e.preventDefault();
+                                      setCellValidationError(null);
                                       stageCellEdit(originalIndex, col.name, row[col.ordinal], null);
                                       setEditingCell(null);
                                     }}
@@ -667,13 +866,14 @@ export function ResultsGrid() {
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setPopoverEditor({
-                                        mode: 'update',
                                         rowIndex: originalIndex,
                                         colName: col.name,
+                                        dataTypeName: col.dataTypeName,
                                         allowNull: col.allowDbNull,
                                         originalValue: row[col.ordinal],
                                         draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
                                         isNull: rawVal === null || rawVal === undefined,
+                                        error: null,
                                       });
                                     }}
                                     className="shrink-0 rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-800 hover:text-sky-300 group-hover/cell:opacity-100"
@@ -723,7 +923,9 @@ export function ResultsGrid() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
-              <span className="font-mono font-medium text-zinc-100">Edit Cell: {popoverEditor.colName}</span>
+              <span className="font-mono font-medium text-zinc-100">
+                Edit Cell: {popoverEditor.colName} <span className="text-zinc-500">({popoverEditor.dataTypeName})</span>
+              </span>
               <button onClick={() => setPopoverEditor(null)} className="text-zinc-400 hover:text-zinc-100">
                 <X className="h-4 w-4" />
               </button>
@@ -735,15 +937,22 @@ export function ResultsGrid() {
                 disabled={popoverEditor.isNull}
                 className="w-full rounded border border-zinc-700 bg-zinc-900 p-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500 disabled:opacity-40"
                 value={popoverEditor.draft}
-                onChange={(e) => setPopoverEditor({ ...popoverEditor, draft: e.target.value })}
+                onChange={(e) => setPopoverEditor({ ...popoverEditor, draft: e.target.value, error: null })}
               />
+              {popoverEditor.error && (
+                <div className="rounded border border-red-900/60 bg-red-950/30 p-2 text-red-300">
+                  {popoverEditor.error}
+                </div>
+              )}
               <div className="flex items-center justify-between">
                 {popoverEditor.allowNull ? (
                   <label className="flex cursor-pointer items-center gap-2 text-zinc-300">
                     <input
                       type="checkbox"
                       checked={popoverEditor.isNull}
-                      onChange={(e) => setPopoverEditor({ ...popoverEditor, isNull: e.target.checked })}
+                      onChange={(e) =>
+                        setPopoverEditor({ ...popoverEditor, isNull: e.target.checked, error: null })
+                      }
                     />
                     Set value to SQL <code className="text-amber-300">NULL</code>
                   </label>
@@ -760,10 +969,22 @@ export function ResultsGrid() {
                   </button>
                   <button
                     onClick={() => {
-                      const val = popoverEditor.isNull ? null : popoverEditor.draft;
-                      if (popoverEditor.mode === 'update' && popoverEditor.rowIndex !== undefined) {
-                        stageCellEdit(popoverEditor.rowIndex, popoverEditor.colName, popoverEditor.originalValue, val);
+                      if (popoverEditor.isNull) {
+                        stageCellEdit(popoverEditor.rowIndex, popoverEditor.colName, popoverEditor.originalValue, null);
+                        setPopoverEditor(null);
+                        return;
                       }
+                      const parsed = parseTypedCellValue(popoverEditor.draft, popoverEditor.dataTypeName);
+                      if (!parsed.ok) {
+                        setPopoverEditor({ ...popoverEditor, error: parsed.error });
+                        return;
+                      }
+                      stageCellEdit(
+                        popoverEditor.rowIndex,
+                        popoverEditor.colName,
+                        popoverEditor.originalValue,
+                        parsed.value
+                      );
                       setPopoverEditor(null);
                     }}
                     className="rounded bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-500"

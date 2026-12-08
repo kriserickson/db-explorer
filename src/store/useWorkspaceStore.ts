@@ -17,12 +17,30 @@ export interface PendingCellEdit {
   newValue: unknown;
 }
 
+export interface StagedInsertRow {
+  insertId: string;
+  values: Record<string, unknown>; // omitted key = DB default; explicit null = SQL NULL
+}
+
+export interface StagedResultChanges {
+  edits: Record<string, PendingCellEdit>;
+  inserts: StagedInsertRow[];
+  deletes: number[];
+}
+
+export const EMPTY_STAGED_CHANGES: StagedResultChanges = {
+  edits: {},
+  inserts: [],
+  deletes: [],
+};
+
 export interface ResultTarget {
   projectId: string;
   connectionId: string;
   database: string | null;
   sql: string;
   queryId: string;
+  safeToRefresh: boolean;
 }
 
 export interface EditorTab {
@@ -39,14 +57,17 @@ export interface EditorTab {
   activeQueryId: string | null;
   queryResult: ExecuteQueryResponse | null;
   resultTarget: ResultTarget | null;
+  resultStale: boolean;
   activeResultSetIndex: number;
-  pendingEdits: Record<string, PendingCellEdit>;
-  pendingInserts: { insertId: string; values: Record<string, unknown> }[];
-  pendingDeletes: number[];
+  stagedByResult: Record<string, StagedResultChanges>; // key: `${queryId}::${resultSetIndex}`
 }
 
 export function schemaCacheKey(connectionId: string, database?: string | null): string {
   return `${connectionId}::${database ?? ''}`;
+}
+
+export function stagedResultKey(queryId: string, resultSetIndex: number): string {
+  return `${queryId}::${resultSetIndex}`;
 }
 
 function generateQueryId(): string {
@@ -105,7 +126,7 @@ interface WorkspaceState {
   deleteConnection: (connectionId: string) => Promise<void>;
   deleteSshProfile: (sshProfileId: string) => Promise<void>;
 
-  // Query Execution, History & Grid Edits
+  // Query Execution, History & Grid Edits (scoped by queryId + resultSetIndex)
   runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
   rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
   cancelActiveQuery: () => Promise<void>;
@@ -114,10 +135,12 @@ interface WorkspaceState {
   stageCellEdit: (rowIndex: number, columnName: string, originalValue: unknown, newValue: unknown) => void;
   addPendingInsertRow: () => void;
   updatePendingInsertCell: (insertId: string, columnName: string, value: unknown) => void;
+  unsetPendingInsertCell: (insertId: string, columnName: string) => void;
   removePendingInsertRow: (insertId: string) => void;
   togglePendingDeleteRow: (rowIndex: number) => void;
   clearPendingEdits: () => void;
-  clearPendingEditsForTab: (projectId: string, tabId: string, expectedQueryId?: string) => void;
+  clearPendingEditsForResult: (projectId: string, tabId: string, queryId: string, resultSetIndex: number) => void;
+  markResultStale: (projectId: string, tabId: string, queryId: string) => void;
 
   // Modals & UI
   openHistoryModal: (fileId: string | null) => void;
@@ -164,6 +187,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     });
   };
 
+  const mutateActiveStaged = (updater: (cur: StagedResultChanges) => StagedResultChanges) => {
+    const { activeTabId } = get();
+    if (!activeTabId) return;
+    updateTab(activeTabId, (t) => {
+      // Never allow staging changes while a replacement query is executing or when no result is bound
+      if (t.isExecuting || !t.resultTarget) return t;
+      const key = stagedResultKey(t.resultTarget.queryId, t.activeResultSetIndex);
+      const cur = t.stagedByResult[key] ?? EMPTY_STAGED_CHANGES;
+      const next = updater(cur);
+      return {
+        ...t,
+        stagedByResult: { ...t.stagedByResult, [key]: next },
+      };
+    });
+  };
+
   const executeForTab = async (
     projectId: string,
     tabId: string,
@@ -177,10 +216,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       ...t,
       isExecuting: true,
       activeQueryId: queryId,
-      activeResultSetIndex: 0,
-      pendingEdits: {},
-      pendingInserts: [],
-      pendingDeletes: [],
+      resultStale: false,
+      stagedByResult: {},
     }));
     set({ statusMessage: 'Executing query...' });
 
@@ -193,6 +230,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         database,
         sql,
         queryId: result.queryId,
+        safeToRefresh: Boolean(result.safeToRefresh),
       };
       updateProjectTab(projectId, tabId, (t) =>
         t.activeQueryId === queryId
@@ -201,7 +239,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               isExecuting: false,
               queryResult: result,
               resultTarget: target,
+              resultStale: false,
               activeResultSetIndex: 0,
+              stagedByResult: {},
             }
           : t
       );
@@ -269,7 +309,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!project) return;
       if (state.activeProjectId === projectId && state.tabs.length > 0) return;
 
-      // Persist outgoing project's tabs so unsaved edits and scratch consoles are preserved
       const nextTabsByProject = { ...state.tabsByProject };
       const nextActiveByProject = { ...state.activeTabIdByProject };
       if (state.activeProjectId) {
@@ -354,10 +393,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeQueryId: null,
         queryResult: null,
         resultTarget: null,
+        resultStale: false,
         activeResultSetIndex: 0,
-        pendingEdits: {},
-        pendingInserts: [],
-        pendingDeletes: [],
+        stagedByResult: {},
       };
 
       set((s) => {
@@ -399,7 +437,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const activeTab = get().tabs.find((t) => t.tabId === get().activeTabId);
       const project = get().projects.find((p) => p.id === get().activeProjectId);
       const connId = opts?.connectionId ?? activeTab?.connectionId ?? project?.connections[0]?.id ?? null;
-      const db = opts?.database ?? activeTab?.database ?? null;
+      const db = opts?.database !== undefined ? opts.database : (activeTab?.database ?? null);
       const title = opts?.title ?? `Console ${scratchCounter++}`;
       const content = opts?.content ?? `-- ${title}\nSELECT 1;\n`;
 
@@ -416,10 +454,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeQueryId: null,
         queryResult: null,
         resultTarget: null,
+        resultStale: false,
         activeResultSetIndex: 0,
-        pendingEdits: {},
-        pendingInserts: [],
-        pendingDeletes: [],
+        stagedByResult: {},
       };
 
       set((s) => {
@@ -747,88 +784,94 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
     },
 
+    // Preserve staged changes per result set; selecting the active set is a no-op
     setActiveResultSetIndex: (index) => {
       const { activeTabId } = get();
       if (!activeTabId) return;
-      updateTab(activeTabId, (t) => ({
-        ...t,
-        activeResultSetIndex: index,
-        pendingEdits: {},
-        pendingInserts: [],
-        pendingDeletes: [],
-      }));
+      updateTab(activeTabId, (t) => (t.activeResultSetIndex === index ? t : { ...t, activeResultSetIndex: index }));
     },
 
     stageCellEdit: (rowIndex, columnName, originalValue, newValue) => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
       const key = `${rowIndex}::${columnName}`;
-      updateTab(activeTabId, (t) => {
-        const next = { ...t.pendingEdits };
-        if (String(originalValue ?? '') === String(newValue ?? '') && (originalValue === null) === (newValue === null)) {
-          delete next[key];
+      mutateActiveStaged((cur) => {
+        const nextEdits = { ...cur.edits };
+        const same =
+          (originalValue === null || originalValue === undefined) && (newValue === null || newValue === undefined)
+            ? true
+            : originalValue === newValue || (typeof originalValue === 'string' && originalValue === newValue);
+        if (same) {
+          delete nextEdits[key];
         } else {
-          next[key] = { rowIndex, columnName, originalValue, newValue };
+          nextEdits[key] = { rowIndex, columnName, originalValue, newValue };
         }
-        return { ...t, pendingEdits: next };
+        return { ...cur, edits: nextEdits };
       });
     },
 
     addPendingInsertRow: () => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
       const insertId = `ins_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      updateTab(activeTabId, (t) => ({
-        ...t,
-        pendingInserts: [{ insertId, values: {} }, ...t.pendingInserts],
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: [{ insertId, values: {} }, ...cur.inserts],
       }));
     },
 
     updatePendingInsertCell: (insertId, columnName, value) => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
-      updateTab(activeTabId, (t) => ({
-        ...t,
-        pendingInserts: t.pendingInserts.map((ins) =>
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: cur.inserts.map((ins) =>
           ins.insertId === insertId ? { ...ins, values: { ...ins.values, [columnName]: value } } : ins
         ),
       }));
     },
 
+    unsetPendingInsertCell: (insertId, columnName) => {
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: cur.inserts.map((ins) => {
+          if (ins.insertId !== insertId) return ins;
+          const nextVals = { ...ins.values };
+          delete nextVals[columnName];
+          return { ...ins, values: nextVals };
+        }),
+      }));
+    },
+
     removePendingInsertRow: (insertId) => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
-      updateTab(activeTabId, (t) => ({
-        ...t,
-        pendingInserts: t.pendingInserts.filter((ins) => ins.insertId !== insertId),
+      mutateActiveStaged((cur) => ({
+        ...cur,
+        inserts: cur.inserts.filter((ins) => ins.insertId !== insertId),
       }));
     },
 
     togglePendingDeleteRow: (rowIndex) => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
-      updateTab(activeTabId, (t) => {
-        const exists = t.pendingDeletes.includes(rowIndex);
+      mutateActiveStaged((cur) => {
+        const exists = cur.deletes.includes(rowIndex);
         return {
-          ...t,
-          pendingDeletes: exists
-            ? t.pendingDeletes.filter((r) => r !== rowIndex)
-            : [...t.pendingDeletes, rowIndex],
+          ...cur,
+          deletes: exists ? cur.deletes.filter((r) => r !== rowIndex) : [...cur.deletes, rowIndex],
         };
       });
     },
 
     clearPendingEdits: () => {
-      const { activeTabId } = get();
-      if (!activeTabId) return;
-      updateTab(activeTabId, (t) => ({ ...t, pendingEdits: {}, pendingInserts: [], pendingDeletes: [] }));
+      mutateActiveStaged(() => EMPTY_STAGED_CHANGES);
     },
 
-    clearPendingEditsForTab: (projectId, tabId, expectedQueryId) => {
+    clearPendingEditsForResult: (projectId, tabId, queryId, resultSetIndex) => {
+      const key = stagedResultKey(queryId, resultSetIndex);
       updateProjectTab(projectId, tabId, (t) => {
-        if (expectedQueryId && t.resultTarget?.queryId !== expectedQueryId) return t;
-        return { ...t, pendingEdits: {}, pendingInserts: [], pendingDeletes: [] };
+        if (!t.stagedByResult[key]) return t;
+        const nextStaged = { ...t.stagedByResult };
+        delete nextStaged[key];
+        return { ...t, stagedByResult: nextStaged };
       });
+    },
+
+    markResultStale: (projectId, tabId, queryId) => {
+      updateProjectTab(projectId, tabId, (t) =>
+        t.resultTarget?.queryId === queryId ? { ...t, resultStale: true } : t
+      );
     },
 
     openHistoryModal: (fileId) => set({ historyFileId: fileId }),

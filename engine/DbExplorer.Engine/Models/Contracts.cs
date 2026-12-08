@@ -161,7 +161,8 @@ public sealed record SchemaTableInfo(
     string Name,
     string ObjectType, // TABLE | VIEW
     List<SchemaColumnInfo> Columns,
-    List<SchemaForeignKeyInfo> ForeignKeys
+    List<SchemaForeignKeyInfo> ForeignKeys,
+    bool HasRowId = true
 );
 
 public sealed record DatabaseSchemaResponse(
@@ -224,13 +225,15 @@ public sealed record ExecuteQueryResponse(
     bool Truncated,
     EditabilityReport Editability,
     string? Error = null,
-    List<QueryResultSet>? ResultSets = null
+    List<QueryResultSet>? ResultSets = null,
+    bool SafeToRefresh = false
 );
 
 public sealed record QueryRunItem(
     string Id,
     string ProjectId,
     string ConnectionId,
+    string? DatabaseName,
     string? FileId,
     string SqlText,
     DateTimeOffset StartedAt,

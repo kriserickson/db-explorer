@@ -103,6 +103,7 @@ export interface SchemaTableInfo {
   objectType: 'TABLE' | 'VIEW' | string;
   columns: SchemaColumnInfo[];
   foreignKeys: SchemaForeignKeyInfo[];
+  hasRowId?: boolean;
 }
 
 export interface DatabaseSchemaResponse {
@@ -156,12 +157,14 @@ export interface ExecuteQueryResponse {
   editability: EditabilityReport;
   error?: string | null;
   resultSets?: QueryResultSet[] | null;
+  safeToRefresh?: boolean;
 }
 
 export interface QueryRunItem {
   id: string;
   projectId: string;
   connectionId: string;
+  databaseName?: string | null;
   fileId?: string | null;
   sqlText: string;
   startedAt: string;
