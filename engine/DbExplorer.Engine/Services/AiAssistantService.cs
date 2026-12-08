@@ -356,9 +356,10 @@ public sealed partial class AiAssistantService
 
         // Resolve provider & endpoint-scoped credentials (NEVER reuse a secret across different providers or origins)
         var (storedPublic, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
-        var provider = (req.ProviderSettings?.Provider ?? storedPublic.Provider ?? "openai").Trim().ToLowerInvariant();
-        var model = req.ProviderSettings?.Model ?? storedPublic.Model ?? DefaultModelFor(provider);
-        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(provider);
+        var rawProvider = (req.ProviderSettings?.Provider ?? storedPublic.Provider ?? "openai").Trim().ToLowerInvariant();
+        var provider = AppDatabase.NormalizeProvider(rawProvider);
+        var model = req.ProviderSettings?.Model ?? storedPublic.Model ?? DefaultModelFor(rawProvider);
+        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider);
         var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
 
         string? apiKey = null;
@@ -367,7 +368,7 @@ public sealed partial class AiAssistantService
             apiKey = req.ProviderSettings.ApiKey;
         }
         else if (!string.IsNullOrWhiteSpace(storedKey) &&
-                 string.Equals(boundProvider, provider, StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
                  !string.IsNullOrWhiteSpace(resolvedOrigin) &&
                  string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
         {
@@ -378,8 +379,8 @@ public sealed partial class AiAssistantService
             apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
         }
 
-        // Allow keyless requests for `ollama` AND for `custom` when a valid baseUrl is configured
-        var requiresApiKey = provider is "openai" or "anthropic" or "gemini";
+        // Allow keyless requests for `custom` (e.g. local Ollama / LM Studio) when a valid baseUrl is configured
+        var requiresApiKey = provider is "openai" or "anthropic" or "gemini" or "openrouter";
         var missingBaseUrl = string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null;
 
         if (missingBaseUrl || (requiresApiKey && string.IsNullOrWhiteSpace(apiKey)))
@@ -433,6 +434,12 @@ public sealed partial class AiAssistantService
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
                 httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            }
+            if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var endpointUri) &&
+                endpointUri.Host.EndsWith("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+            {
+                httpReq.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/kriserickson/db-explorer");
+                httpReq.Headers.TryAddWithoutValidation("X-Title", "DB Explorer");
             }
 
             var bodyObj = allowToolsThisRound
@@ -938,7 +945,7 @@ public sealed partial class AiAssistantService
             : "(run a query or refresh schema first)";
 
         var reply = $"""
-            **Offline Schema-Aware Preview** *(Configure OpenAI, Anthropic, Gemini, local Ollama, or a custom endpoint via the AI Settings gear icon)*
+            **Offline Schema-Aware Preview** *(Configure OpenAI, Anthropic, Gemini, OpenRouter, or an OpenAI-compatible endpoint like Ollama / LM Studio in Settings → AI Assistant)*
 
             - **Exposure Tier:** `{req.ExposureMode}`
             - **Loaded Context:** {(contextUsed.Count > 0 ? string.Join(" · ", contextUsed) : "None")}{errorHint}{samplingBlockedNote}
@@ -1151,12 +1158,249 @@ public sealed partial class AiAssistantService
         }
     }
 
+    public async Task<AiModelsResponse> ListModelsAsync(AiModelsRequest req, CancellationToken ct)
+    {
+        var rawProvider = string.IsNullOrWhiteSpace(req.Provider) ? "openai" : req.Provider.Trim().ToLowerInvariant();
+        var provider = rawProvider == "ollama" ? "custom" : rawProvider;
+        var baseUrl = !string.IsNullOrWhiteSpace(req.BaseUrl)
+            ? req.BaseUrl.Trim()
+            : rawProvider == "ollama"
+                ? "http://localhost:11434/v1"
+                : AppDatabase.DefaultBaseUrlForProvider(provider);
+
+        var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
+        var (_, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
+
+        string? apiKey = null;
+        if (!string.IsNullOrWhiteSpace(req.ApiKey))
+        {
+            apiKey = req.ApiKey.Trim();
+        }
+        else if (!string.IsNullOrWhiteSpace(storedKey) &&
+                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
+                 !string.IsNullOrWhiteSpace(resolvedOrigin) &&
+                 string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
+        {
+            apiKey = storedKey;
+        }
+        else
+        {
+            apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
+        }
+
+        var curated = GetCuratedModels(provider);
+
+        if (string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null)
+        {
+            return new AiModelsResponse(provider, "curated", curated, "Enter a Base URL to fetch live models from this endpoint.");
+        }
+
+        var needsKeyForListing = provider is "openai" or "anthropic" or "gemini";
+        if (needsKeyForListing && string.IsNullOrWhiteSpace(apiKey))
+        {
+            return new AiModelsResponse(provider, "curated", curated, "Showing curated models. Enter an API key and refresh to load live models.");
+        }
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
+            var liveModels = await FetchLiveModelsAsync(provider, baseUrl, apiKey, timeoutCts.Token);
+            if (liveModels.Count > 0)
+            {
+                return new AiModelsResponse(provider, "live", liveModels);
+            }
+            return new AiModelsResponse(provider, "curated", curated, "Endpoint returned no chat models; showing suggested models.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return new AiModelsResponse(provider, "curated", curated, $"Could not fetch live models ({ex.Message}); showing suggested models.");
+        }
+    }
+
+    private async Task<List<AiModelInfo>> FetchLiveModelsAsync(
+        string provider,
+        string baseUrl,
+        string? apiKey,
+        CancellationToken ct)
+    {
+        var trimmed = baseUrl.TrimEnd('/');
+        using var client = CreateHttpClient();
+
+        if (provider == "gemini")
+        {
+            var url = $"{trimmed}/models?pageSize=100&key={Uri.EscapeDataString(apiKey ?? string.Empty)}";
+            using var res = await client.GetAsync(url, ct);
+            res.EnsureSuccessStatusCode();
+            await using var stream = await res.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            var list = new List<AiModelInfo>();
+            if (doc.RootElement.TryGetProperty("models", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    var methods = item.TryGetProperty("supportedGenerationMethods", out var mProp) && mProp.ValueKind == JsonValueKind.Array
+                        ? mProp.EnumerateArray().Select(x => x.GetString()).ToList()
+                        : [];
+                    if (!methods.Contains("generateContent")) continue;
+
+                    var fullName = item.TryGetProperty("name", out var nProp) ? nProp.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(fullName)) continue;
+                    var id = fullName.StartsWith("models/", StringComparison.OrdinalIgnoreCase)
+                        ? fullName["models/".Length..]
+                        : fullName;
+                    if (!id.Contains("gemini", StringComparison.OrdinalIgnoreCase)) continue;
+                    var display = item.TryGetProperty("displayName", out var dProp) ? dProp.GetString() : null;
+                    list.Add(new AiModelInfo(id, display, "live"));
+                }
+            }
+            return list
+                .GroupBy(m => m.Id, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .OrderByDescending(m => m.Id, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        if (provider == "anthropic")
+        {
+            using var httpReq = new HttpRequestMessage(HttpMethod.Get, $"{trimmed}/models?limit=100");
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                httpReq.Headers.Add("x-api-key", apiKey);
+            }
+            httpReq.Headers.Add("anthropic-version", "2023-06-01");
+            using var res = await client.SendAsync(httpReq, ct);
+            res.EnsureSuccessStatusCode();
+            await using var stream = await res.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            var list = new List<AiModelInfo>();
+            if (doc.RootElement.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    var id = item.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    var display = item.TryGetProperty("display_name", out var dProp) ? dProp.GetString() : null;
+                    list.Add(new AiModelInfo(id, display, "live"));
+                }
+            }
+            return list;
+        }
+
+        // OpenAI, OpenRouter, and Custom OpenAI-Compatible (/models)
+        using var openAiReq = new HttpRequestMessage(HttpMethod.Get, $"{trimmed}/models");
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            openAiReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        }
+        if (provider == "openrouter")
+        {
+            openAiReq.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/kriserickson/db-explorer");
+            openAiReq.Headers.TryAddWithoutValidation("X-Title", "DB Explorer");
+        }
+
+        using var openAiRes = await client.SendAsync(openAiReq, ct);
+        openAiRes.EnsureSuccessStatusCode();
+        await using var openAiStream = await openAiRes.Content.ReadAsStreamAsync(ct);
+        using var openAiDoc = await JsonDocument.ParseAsync(openAiStream, cancellationToken: ct);
+        var models = new List<(AiModelInfo Info, long Created)>();
+
+        if (openAiDoc.RootElement.TryGetProperty("data", out var dataArr) && dataArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in dataArr.EnumerateArray())
+            {
+                var id = item.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+                if (string.IsNullOrWhiteSpace(id)) continue;
+
+                if (provider == "openai" && !IsOpenAiChatModel(id)) continue;
+
+                var display = item.TryGetProperty("name", out var nProp) && nProp.ValueKind == JsonValueKind.String
+                    ? nProp.GetString()
+                    : null;
+                var created = item.TryGetProperty("created", out var cProp) && cProp.ValueKind == JsonValueKind.Number && cProp.TryGetInt64(out var ts)
+                    ? ts
+                    : 0L;
+                models.Add((new AiModelInfo(id, display, "live"), created));
+            }
+        }
+
+        return models
+            .GroupBy(m => m.Info.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .OrderByDescending(m => m.Created)
+            .ThenBy(m => m.Info.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(m => m.Info)
+            .ToList();
+    }
+
+    private static bool IsOpenAiChatModel(string id)
+    {
+        var lower = id.ToLowerInvariant();
+        if (!(lower.StartsWith("gpt-") || lower.StartsWith("o1") || lower.StartsWith("o3") || lower.StartsWith("o4") || lower.StartsWith("chatgpt-")))
+        {
+            return false;
+        }
+        string[] excluded = ["realtime", "audio", "transcribe", "tts", "embedding", "moderation", "image", "dall-e", "whisper", "instruct", "search-preview"];
+        return !excluded.Any(ex => lower.Contains(ex, StringComparison.Ordinal));
+    }
+
+    public static List<AiModelInfo> GetCuratedModels(string provider) => provider.Trim().ToLowerInvariant() switch
+    {
+        "openai" =>
+        [
+            new("gpt-5", "GPT-5", "curated"),
+            new("gpt-5-mini", "GPT-5 Mini", "curated"),
+            new("gpt-4.1", "GPT-4.1", "curated"),
+            new("gpt-4.1-mini", "GPT-4.1 Mini", "curated"),
+            new("gpt-4.1-nano", "GPT-4.1 Nano", "curated"),
+            new("o4-mini", "o4-mini (Reasoning)", "curated"),
+            new("o3", "o3 (Reasoning)", "curated"),
+            new("o3-mini", "o3-mini (Reasoning)", "curated"),
+            new("gpt-4o", "GPT-4o", "curated"),
+            new("gpt-4o-mini", "GPT-4o Mini", "curated"),
+        ],
+        "anthropic" =>
+        [
+            new("claude-sonnet-4-5", "Claude Sonnet 4.5", "curated"),
+            new("claude-opus-4-1", "Claude Opus 4.1", "curated"),
+            new("claude-sonnet-4-20250514", "Claude Sonnet 4", "curated"),
+            new("claude-3-7-sonnet-latest", "Claude 3.7 Sonnet", "curated"),
+            new("claude-3-5-haiku-latest", "Claude 3.5 Haiku", "curated"),
+        ],
+        "gemini" =>
+        [
+            new("gemini-2.5-pro", "Gemini 2.5 Pro", "curated"),
+            new("gemini-2.5-flash", "Gemini 2.5 Flash", "curated"),
+            new("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", "curated"),
+            new("gemini-2.0-flash", "Gemini 2.0 Flash", "curated"),
+        ],
+        "openrouter" =>
+        [
+            new("anthropic/claude-sonnet-4", "Anthropic: Claude Sonnet 4", "curated"),
+            new("openai/gpt-4.1", "OpenAI: GPT-4.1", "curated"),
+            new("openai/gpt-4o-mini", "OpenAI: GPT-4o Mini", "curated"),
+            new("google/gemini-2.5-pro", "Google: Gemini 2.5 Pro", "curated"),
+            new("google/gemini-2.5-flash", "Google: Gemini 2.5 Flash", "curated"),
+            new("deepseek/deepseek-r1", "DeepSeek: R1", "curated"),
+            new("deepseek/deepseek-chat-v3-0324", "DeepSeek: V3", "curated"),
+            new("meta-llama/llama-3.3-70b-instruct", "Meta: Llama 3.3 70B Instruct", "curated"),
+        ],
+        _ =>
+        [
+            new("llama3.2", "Llama 3.2 (Ollama)", "curated"),
+            new("qwen2.5-coder:14b", "Qwen 2.5 Coder 14B", "curated"),
+            new("deepseek-r1:14b", "DeepSeek R1 14B", "curated"),
+            new("mistral", "Mistral", "curated"),
+        ]
+    };
+
     private static string DefaultModelFor(string provider) => provider switch
     {
-        "anthropic" => "claude-sonnet-4-20250514",
+        "anthropic" => "claude-sonnet-4-5",
         "gemini" => "gemini-2.5-flash",
-        "ollama" => "llama3.1",
-        _ => "gpt-4o-mini"
+        "openrouter" => "anthropic/claude-sonnet-4",
+        "ollama" => "llama3.2",
+        _ => "gpt-4.1-mini"
     };
 
     // Only apply cloud environment variable keys to their official first-party origins
@@ -1168,6 +1412,8 @@ public sealed partial class AiAssistantService
             => Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY"),
         "gemini" when string.Equals(resolvedOrigin, "https://generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase)
             => Environment.GetEnvironmentVariable("GEMINI_API_KEY"),
+        "openrouter" when string.Equals(resolvedOrigin, "https://openrouter.ai", StringComparison.OrdinalIgnoreCase)
+            => Environment.GetEnvironmentVariable("OPENROUTER_API_KEY"),
         _ => null
     };
 

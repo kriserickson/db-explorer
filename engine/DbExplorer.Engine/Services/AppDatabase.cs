@@ -344,10 +344,17 @@ public sealed class AppDatabase
             : null;
     }
 
+    public static string NormalizeProvider(string? provider)
+    {
+        var p = string.IsNullOrWhiteSpace(provider) ? "openai" : provider.Trim().ToLowerInvariant();
+        return p == "ollama" ? "custom" : p;
+    }
+
     public static string DefaultBaseUrlForProvider(string provider) => provider.Trim().ToLowerInvariant() switch
     {
         "anthropic" => "https://api.anthropic.com/v1",
         "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "openrouter" => "https://openrouter.ai/api/v1",
         "ollama" => "http://localhost:11434/v1",
         "custom" => string.Empty,
         _ => "https://api.openai.com/v1"
@@ -372,13 +379,18 @@ public sealed class AppDatabase
             return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false, defaultOrigin), null, "openai", defaultOrigin);
         }
 
-        var effectiveOrigin = stored.BoundOrigin ?? NormalizeOrigin(stored.BaseUrl ?? DefaultBaseUrlForProvider(stored.Provider));
+        var normalizedProvider = NormalizeProvider(stored.Provider);
+        var effectiveBaseUrl = string.IsNullOrWhiteSpace(stored.BaseUrl) &&
+                               stored.Provider.Equals("ollama", StringComparison.OrdinalIgnoreCase)
+            ? DefaultBaseUrlForProvider("ollama")
+            : stored.BaseUrl;
+        var effectiveOrigin = stored.BoundOrigin ?? NormalizeOrigin(effectiveBaseUrl ?? DefaultBaseUrlForProvider(stored.Provider));
         var key = GetSecret(stored.ApiKeySecretRef);
         var hasKey = !string.IsNullOrWhiteSpace(key);
         return (
-            new AiSettingsResponse(stored.Provider, stored.BaseUrl, stored.Model, hasKey, effectiveOrigin),
+            new AiSettingsResponse(normalizedProvider, effectiveBaseUrl, stored.Model, hasKey, effectiveOrigin),
             key,
-            stored.Provider,
+            normalizedProvider,
             effectiveOrigin
         );
     }
@@ -398,15 +410,19 @@ public sealed class AppDatabase
             }
         }
 
-        var nextProvider = string.IsNullOrWhiteSpace(req.Provider) ? "openai" : req.Provider.Trim().ToLowerInvariant();
-        var nextBaseUrl = string.IsNullOrWhiteSpace(req.BaseUrl) ? null : req.BaseUrl.Trim();
-        var nextOrigin = NormalizeOrigin(nextBaseUrl ?? DefaultBaseUrlForProvider(nextProvider));
+        var rawNextProvider = string.IsNullOrWhiteSpace(req.Provider) ? "openai" : req.Provider.Trim().ToLowerInvariant();
+        var nextProvider = NormalizeProvider(rawNextProvider);
+        var nextBaseUrl = string.IsNullOrWhiteSpace(req.BaseUrl)
+            ? (rawNextProvider == "ollama" ? DefaultBaseUrlForProvider("ollama") : null)
+            : req.BaseUrl.Trim();
+        var nextOrigin = NormalizeOrigin(nextBaseUrl ?? DefaultBaseUrlForProvider(rawNextProvider));
+        var existingProvider = existing is null ? null : NormalizeProvider(existing.Provider);
         var existingOrigin = existing is null
             ? null
             : existing.BoundOrigin ?? NormalizeOrigin(existing.BaseUrl ?? DefaultBaseUrlForProvider(existing.Provider));
 
         var destinationChanged = existing is not null && (
-            !string.Equals(existing.Provider, nextProvider, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(existingProvider, nextProvider, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(existingOrigin, nextOrigin, StringComparison.OrdinalIgnoreCase)
         );
 

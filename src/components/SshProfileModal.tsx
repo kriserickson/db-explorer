@@ -5,6 +5,7 @@ import type { SshAuthType, SshProfile } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { confirmDialog } from '../store/useDialogStore';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
+import { FlatSelect } from './FlatSelect';
 
 export function SshProfileModal() {
   const {
@@ -241,14 +242,15 @@ export function SshProfileModal() {
               </div>
               <div>
                 <label className="mb-1 block text-zinc-400">Auth Method</label>
-                <select
-                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-violet-500"
+                <FlatSelect
                   value={authType}
-                  onChange={(e) => setAuthType(e.target.value as SshAuthType)}
-                >
-                  <option value="PrivateKey">Private Key</option>
-                  <option value="Password">Password</option>
-                </select>
+                  onChange={(v) => setAuthType(v as SshAuthType)}
+                  buttonClassName="focus:border-violet-500"
+                  options={[
+                    { value: 'PrivateKey', label: 'Private Key' },
+                    { value: 'Password', label: 'Password' },
+                  ]}
+                />
               </div>
             </div>
 

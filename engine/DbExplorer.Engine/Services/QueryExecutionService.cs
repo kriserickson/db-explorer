@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using DbExplorer.Engine.Models;
 using DbExplorer.Engine.Providers;
+using Microsoft.Data.Sqlite;
 
 namespace DbExplorer.Engine.Services;
 
@@ -82,8 +83,18 @@ public sealed partial class QueryExecutionService
         CancellationToken ct,
         string? databaseOverride = null)
     {
-        var provider = _providers.Resolve(config.Kind);
         var password = _appDb.GetSecret(config.SecretRef);
+        return await OpenConnectionWithPasswordAsync(project, config, password, ct, databaseOverride);
+    }
+
+    private async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenConnectionWithPasswordAsync(
+        ProjectManifest project,
+        ConnectionConfig config,
+        string? password,
+        CancellationToken ct,
+        string? databaseOverride = null)
+    {
+        var provider = _providers.Resolve(config.Kind);
         TunnelLease? lease = null;
         string? hostOverride = null;
         int? portOverride = null;
@@ -141,10 +152,65 @@ public sealed partial class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
             ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
 
+        var password = _appDb.GetSecret(config.SecretRef);
+        return await TestConnectionCoreAsync(project, config, password, ct);
+    }
+
+    public async Task<ConnectionTestResponse> TestAdHocConnectionAsync(string projectId, UpsertConnectionRequest req, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var config = req.Connection;
+
+        string? password = req.Password;
+        if (string.IsNullOrEmpty(password))
+        {
+            var secretRef = !string.IsNullOrWhiteSpace(config.Id)
+                ? project.Connections.FirstOrDefault(c => c.Id == config.Id)?.SecretRef ?? config.SecretRef
+                : config.SecretRef;
+            password = _appDb.GetSecret(secretRef);
+        }
+
+        return await TestConnectionCoreAsync(project, config, password, ct);
+    }
+
+    private async Task<ConnectionTestResponse> TestConnectionCoreAsync(
+        ProjectManifest project,
+        ConnectionConfig config,
+        string? password,
+        CancellationToken ct)
+    {
         var sw = Stopwatch.StartNew();
         try
         {
-            var (conn, _, tunnel) = await OpenConnectionAsync(project, config, ct);
+            if (config.Kind == DatabaseKind.Sqlite)
+            {
+                var path = (config.FilePath ?? config.Database)?.Trim();
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    sw.Stop();
+                    return new ConnectionTestResponse(false, "SQLite file path is required.", sw.ElapsedMilliseconds);
+                }
+
+                var isMemory = path.Equals(":memory:", StringComparison.OrdinalIgnoreCase);
+                if (!isMemory && !File.Exists(path))
+                {
+                    sw.Stop();
+                    return new ConnectionTestResponse(false, $"SQLite database file not found: '{path}'.", sw.ElapsedMilliseconds);
+                }
+
+                // Never use ReadWriteCreate during Test so typos/missing paths never leave empty files on disk
+                var builder = new SqliteConnectionStringBuilder
+                {
+                    DataSource = path,
+                    Mode = isMemory ? SqliteOpenMode.Memory : SqliteOpenMode.ReadWrite
+                };
+                await using var sqliteConn = new SqliteConnection(builder.ToString());
+                await sqliteConn.OpenAsync(ct);
+                sw.Stop();
+                return new ConnectionTestResponse(true, "Connected successfully.", sw.ElapsedMilliseconds, sqliteConn.ServerVersion);
+            }
+
+            var (conn, _, tunnel) = await OpenConnectionWithPasswordAsync(project, config, password, ct);
             using (tunnel)
             await using (conn)
             {

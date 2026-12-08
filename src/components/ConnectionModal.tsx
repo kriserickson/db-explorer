@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Database, FolderOpen, KeyRound, Lock, X } from 'lucide-react';
+import { CheckCircle2, Database, FolderOpen, KeyRound, Lock, PlugZap, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { ConnectionConfig, DatabaseKind, SqlServerAuthMode } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
+import { FlatSelect } from './FlatSelect';
 
 export function ConnectionModal() {
   const {
@@ -33,7 +34,8 @@ export function ConnectionModal() {
   const [sshProfileId, setSshProfileId] = useState<string>('');
   const [encrypt, setEncrypt] = useState(true);
   const [trustServerCertificate, setTrustServerCertificate] = useState(true);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -112,45 +114,54 @@ export function ConnectionModal() {
     if (picked) setFilePath(picked);
   };
 
-  const handleSave = async (runTest: boolean) => {
+  const buildConfig = (): ConnectionConfig => ({
+    id: editingConnection?.id ?? '',
+    name: name.trim() || `${kind} Connection`,
+    kind,
+    host: kind === 'Sqlite' ? null : host.trim() || null,
+    port: port ? Number(port) : null,
+    database: kind === 'Sqlite' || kind === 'Firebird' ? null : database.trim() || null,
+    filePath: kind === 'Sqlite' || kind === 'Firebird' ? filePath.trim() || null : null,
+    username: kind === 'Sqlite' ? null : username.trim() || null,
+    secretRef: editingConnection?.secretRef ?? null,
+    sqlServerAuthMode,
+    encrypt,
+    trustServerCertificate,
+    sshProfileId: kind === 'Sqlite' ? null : sshProfileId || null,
+  });
+
+  const handleTest = async () => {
+    setTesting(true);
+    setFeedback(null);
+    try {
+      const test = await api.testConnectionConfig(activeProject.id, buildConfig(), password || undefined);
+      if (test.success) {
+        setFeedback({
+          kind: 'success',
+          text: `Connection succeeded (${test.latencyMs} ms${test.serverVersion ? ` · ${test.serverVersion}` : ''})`,
+        });
+      } else {
+        setFeedback({ kind: 'error', text: `Connection test failed: ${test.message}` });
+      }
+    } catch (err) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSave = async () => {
     setSaving(true);
     setFeedback(null);
     try {
-      const config: ConnectionConfig = {
-        id: editingConnection?.id ?? '',
-        name: name.trim() || `${kind} Connection`,
-        kind,
-        host: kind === 'Sqlite' ? null : host.trim() || null,
-        port: port ? Number(port) : null,
-        database: kind === 'Sqlite' || kind === 'Firebird' ? null : database.trim() || null,
-        filePath: kind === 'Sqlite' || kind === 'Firebird' ? filePath.trim() || null : null,
-        username: kind === 'Sqlite' ? null : username.trim() || null,
-        secretRef: editingConnection?.secretRef ?? null,
-        sqlServerAuthMode,
-        encrypt,
-        trustServerCertificate,
-        sshProfileId: kind === 'Sqlite' ? null : sshProfileId || null,
-      };
-
-      const saved = await api.upsertConnection(activeProject.id, config, password || undefined);
+      const saved = await api.upsertConnection(activeProject.id, buildConfig(), password || undefined);
       await reloadProjects();
-
-      if (runTest) {
-        const test = await api.testConnection(activeProject.id, saved.id);
-        if (test.success) {
-          setStatusMessage(`Connected to ${saved.name} (${test.latencyMs} ms${test.serverVersion ? ` · ${test.serverVersion}` : ''})`);
-          void loadDatabases(saved.id);
-          void refreshSchema(saved.id, true, saved.database ?? null);
-          closeConnectionModal();
-        } else {
-          setFeedback(`Saved, but connection test failed: ${test.message}`);
-        }
-      } else {
-        setStatusMessage(`Saved connection "${saved.name}"`);
-        closeConnectionModal();
-      }
+      setStatusMessage(`Saved connection "${saved.name}"`);
+      void loadDatabases(saved.id);
+      void refreshSchema(saved.id, true, saved.database ?? null);
+      closeConnectionModal();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
       setSaving(false);
     }
@@ -184,17 +195,17 @@ export function ConnectionModal() {
             </div>
             <div>
               <label className="mb-1 block text-zinc-400">Database Engine</label>
-              <select
-                className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+              <FlatSelect
                 value={kind}
-                onChange={(e) => handleKindChange(e.target.value as DatabaseKind)}
-              >
-                <option value="SqlServer">SQL Server / LocalDB / Azure SQL</option>
-                <option value="Postgres">PostgreSQL</option>
-                <option value="MySql">MySQL / MariaDB</option>
-                <option value="Firebird">Firebird (2.x–5.x)</option>
-                <option value="Sqlite">SQLite</option>
-              </select>
+                onChange={(v) => handleKindChange(v as DatabaseKind)}
+                options={[
+                  { value: 'SqlServer', label: 'SQL Server / LocalDB / Azure SQL' },
+                  { value: 'Postgres', label: 'PostgreSQL' },
+                  { value: 'MySql', label: 'MySQL / MariaDB' },
+                  { value: 'Firebird', label: 'Firebird (2.x–5.x)' },
+                  { value: 'Sqlite', label: 'SQLite' },
+                ]}
+              />
             </div>
           </div>
 
@@ -265,16 +276,16 @@ export function ConnectionModal() {
               {kind === 'SqlServer' && (
                 <div>
                   <label className="mb-1 block text-zinc-400">SQL Server Authentication</label>
-                  <select
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+                  <FlatSelect
                     value={sqlServerAuthMode}
-                    onChange={(e) => setSqlServerAuthMode(e.target.value as SqlServerAuthMode)}
-                  >
-                    <option value="WindowsIntegrated">Windows Integrated Auth / LocalDB</option>
-                    <option value="SqlLogin">SQL Server Login</option>
-                    <option value="AzureActiveDirectoryInteractive">Azure Entra ID (Interactive MFA)</option>
-                    <option value="AzureActiveDirectoryDefault">Azure Entra ID (Default Credential)</option>
-                  </select>
+                    onChange={(v) => setSqlServerAuthMode(v as SqlServerAuthMode)}
+                    options={[
+                      { value: 'WindowsIntegrated', label: 'Windows Integrated Auth / LocalDB' },
+                      { value: 'SqlLogin', label: 'SQL Server Login' },
+                      { value: 'AzureActiveDirectoryInteractive', label: 'Azure Entra ID (Interactive MFA)' },
+                      { value: 'AzureActiveDirectoryDefault', label: 'Azure Entra ID (Default Credential)' },
+                    ]}
+                  />
                 </div>
               )}
 
@@ -339,47 +350,60 @@ export function ConnectionModal() {
                     Manage Profiles…
                   </button>
                 </div>
-                <select
-                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-zinc-100 outline-none focus:border-violet-500"
+                <FlatSelect
                   value={sshProfileId}
-                  onChange={(e) => setSshProfileId(e.target.value)}
-                >
-                  <option value="">Direct connection (no SSH tunnel)</option>
-                  {activeProject.sshProfiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.username}@{p.host}:{p.port})
-                    </option>
-                  ))}
-                </select>
+                  onChange={setSshProfileId}
+                  buttonClassName="bg-zinc-950 focus:border-violet-500"
+                  options={[
+                    { value: '', label: 'Direct connection (no SSH tunnel)' },
+                    ...activeProject.sshProfiles.map((p) => ({
+                      value: p.id,
+                      label: `${p.name} (${p.username}@${p.host}:${p.port})`,
+                    })),
+                  ]}
+                />
               </div>
             </>
           )}
 
           {feedback && (
-            <div className="rounded border border-red-800/60 bg-red-950/30 p-2 text-red-300">{feedback}</div>
+            <div
+              className={`flex items-start gap-2 rounded border p-2 ${
+                feedback.kind === 'success'
+                  ? 'border-emerald-800/70 bg-emerald-950/35 text-emerald-300'
+                  : 'border-red-800/60 bg-red-950/30 text-red-300'
+              }`}
+            >
+              {feedback.kind === 'success' && <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+              <span>{feedback.text}</span>
+            </div>
           )}
         </div>
 
         <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
           <button
+            type="button"
             onClick={closeConnectionModal}
             className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
           >
             Cancel
           </button>
           <button
-            onClick={() => void handleSave(false)}
-            disabled={saving}
-            className="rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+            type="button"
+            onClick={() => void handleTest()}
+            disabled={testing || saving}
+            className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
           >
-            Save Only
+            <PlugZap className="h-3.5 w-3.5 text-sky-400" />
+            {testing ? 'Testing…' : 'Test'}
           </button>
           <button
-            onClick={() => void handleSave(true)}
-            disabled={saving}
+            type="button"
+            onClick={() => void handleSave()}
+            disabled={saving || testing}
             className="rounded bg-emerald-600 px-3.5 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
           >
-            {saving ? 'Testing…' : 'Save & Test'}
+            {saving ? 'Saving…' : 'Save'}
           </button>
         </div>
       </div>

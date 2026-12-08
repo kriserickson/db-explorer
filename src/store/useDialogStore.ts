@@ -24,6 +24,18 @@ export interface PromptDialogOptions {
   cancelLabel?: string;
 }
 
+export interface ChoiceDialogOption<T extends string = string> {
+  value: T;
+  label: string;
+  variant?: 'primary' | 'secondary' | 'default' | 'destructive';
+}
+
+export interface ChoiceDialogOptions<T extends string = string> {
+  title: string;
+  message: string;
+  choices: ChoiceDialogOption<T>[];
+}
+
 type ActiveDialog =
   | {
       kind: 'confirm';
@@ -34,12 +46,18 @@ type ActiveDialog =
       kind: 'prompt';
       options: PromptDialogOptions;
       resolve: (values: Record<string, string> | null) => void;
+    }
+  | {
+      kind: 'choice';
+      options: ChoiceDialogOptions<string>;
+      resolve: (value: string | null) => void;
     };
 
 interface DialogStoreState {
   active: ActiveDialog | null;
   openConfirm: (options: ConfirmDialogOptions) => Promise<boolean>;
   openPrompt: (options: PromptDialogOptions) => Promise<Record<string, string> | null>;
+  openChoice: <T extends string>(options: ChoiceDialogOptions<T>) => Promise<T | null>;
   close: () => void;
 }
 
@@ -66,8 +84,26 @@ export const useDialogStore = create<DialogStoreState>((set, get) => ({
       set({ active: { kind: 'prompt', options, resolve } });
     }),
 
+  openChoice: <T extends string>(options: ChoiceDialogOptions<T>) =>
+    new Promise<T | null>((resolve) => {
+      const prev = get().active;
+      if (prev) {
+        if (prev.kind === 'confirm') prev.resolve(false);
+        else prev.resolve(null);
+      }
+      set({
+        active: {
+          kind: 'choice',
+          options: options as ChoiceDialogOptions<string>,
+          resolve: (v) => resolve(v as T | null),
+        },
+      });
+    }),
+
   close: () => set({ active: null }),
 }));
 
 export const confirmDialog = (options: ConfirmDialogOptions) => useDialogStore.getState().openConfirm(options);
 export const promptDialog = (options: PromptDialogOptions) => useDialogStore.getState().openPrompt(options);
+export const choiceDialog = <T extends string>(options: ChoiceDialogOptions<T>) =>
+  useDialogStore.getState().openChoice<T>(options);

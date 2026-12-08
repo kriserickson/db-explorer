@@ -208,18 +208,40 @@ export interface AiChatMessage {
 }
 
 export interface AiProviderSettings {
-  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama' | 'custom';
+  provider: 'openai' | 'anthropic' | 'gemini' | 'openrouter' | 'custom';
   baseUrl?: string;
   model?: string;
   apiKey?: string;
 }
 
 export interface AiSettingsResponse {
-  provider: 'openai' | 'anthropic' | 'gemini' | 'ollama' | 'custom' | string;
+  provider: 'openai' | 'anthropic' | 'gemini' | 'openrouter' | 'custom' | string;
   baseUrl?: string | null;
   model?: string | null;
   hasApiKey: boolean;
   boundOrigin?: string | null;
+}
+
+export interface AiModelInfo {
+  id: string;
+  name?: string | null;
+  source: 'live' | 'curated' | string;
+}
+
+export interface AiModelsResponse {
+  provider: string;
+  source: 'live' | 'curated' | string;
+  models: AiModelInfo[];
+  warning?: string | null;
+}
+
+export interface ExternalSqlFileInspectResponse {
+  absolutePath: string;
+  fileName: string;
+  content: string;
+  isInProject: boolean;
+  existingFileId?: string | null;
+  relativePath?: string | null;
 }
 
 export interface UpdateAiSettingsRequest {

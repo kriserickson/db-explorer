@@ -4,6 +4,7 @@ import { BookmarkPlus, ExternalLink, History, RotateCcw, Trash2, X } from 'lucid
 import { api } from '../api/client';
 import type { FileHistoryItem } from '../api/types';
 import { confirmDialog, promptDialog } from '../store/useDialogStore';
+import { FlatSelect } from './FlatSelect';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 export function FileHistoryModal() {
@@ -273,18 +274,20 @@ export function FileHistoryModal() {
               </span>
               <div className="flex items-center gap-2">
                 <span>Right (Compare against):</span>
-                <select
-                  className="rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-200 outline-none focus:border-sky-500"
+                <FlatSelect
+                  size="xs"
+                  className="w-56"
+                  buttonClassName="bg-zinc-950"
                   value={String(rightTarget)}
-                  onChange={(e) => void handleSelectRight(e.target.value)}
-                >
-                  <option value="current">Current Editor Version</option>
-                  {items.map((item) => (
-                    <option key={item.id} value={String(item.id)}>
-                      #{item.id} ({item.trigger}){item.label ? ` — ${item.label}` : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(v) => void handleSelectRight(v)}
+                  options={[
+                    { value: 'current', label: 'Current Editor Version' },
+                    ...items.map((item) => ({
+                      value: String(item.id),
+                      label: `#${item.id} (${item.trigger})${item.label ? ` — ${item.label}` : ''}`,
+                    })),
+                  ]}
+                />
                 {!rightReady && <span className="text-zinc-500">(loading…)</span>}
               </div>
             </div>

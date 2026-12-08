@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Database, FileCode2, FolderPlus, KeyRound, Plus, Search, Table2, Terminal } from 'lucide-react';
+import { Database, FileCode2, FolderOpen, FolderPlus, KeyRound, Plus, Search, Settings, Table2, Terminal } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import { promptDialog } from '../store/useDialogStore';
 import { buildPreviewTableSql } from '../utils/sqlFormatting';
 
 interface PaletteItem {
@@ -9,7 +8,7 @@ interface PaletteItem {
   group: string;
   label: string;
   subtitle?: string;
-  icon: 'file' | 'conn' | 'table' | 'action' | 'ssh' | 'project' | 'console';
+  icon: 'file' | 'conn' | 'table' | 'action' | 'ssh' | 'project' | 'console' | 'open' | 'settings';
   run: () => void;
 }
 
@@ -22,10 +21,12 @@ export function CommandPalette() {
     schemas,
     openFile,
     openScratchTab,
-    createFile,
+    promptNewSqlFile,
+    openSqlFileFromDisk,
     setActiveTabConnection,
     runActiveQuery,
     openConnectionModal,
+    openSettingsModal,
     setShowProjectModal,
     setShowSshModal,
   } = useWorkspaceStore();
@@ -102,27 +103,33 @@ export function CommandPalette() {
         id: 'act:new-file',
         group: 'Actions',
         label: 'New Named SQL File…',
-        subtitle: 'Create a tracked .sql file in the current project',
+        subtitle: 'Create a tracked .sql file in the current project (Ctrl+N)',
         icon: 'action',
-        run: () => {
-          void (async () => {
-            const res = await promptDialog({
-              title: 'New Named SQL File',
-              fields: [
-                { key: 'name', label: 'Friendly Display Name', defaultValue: 'New Query', required: true },
-                { key: 'folder', label: 'Folder (optional)', placeholder: 'e.g. reporting' },
-                { key: 'tags', label: 'Tags (optional, comma-separated)', placeholder: 'e.g. prod, billing' },
-              ],
-              confirmLabel: 'Create File',
-            });
-            if (!res?.name.trim()) return;
-            const tags = (res.tags ?? '')
-              .split(',')
-              .map((t) => t.trim())
-              .filter(Boolean);
-            await createFile(res.name.trim(), res.folder?.trim() || null, tags);
-          })();
-        },
+        run: () => void promptNewSqlFile(),
+      },
+      {
+        id: 'act:open-file',
+        group: 'Actions',
+        label: 'Open SQL File from Disk…',
+        subtitle: 'Open any .sql file (prompts to import if outside current project) (Ctrl+O)',
+        icon: 'open',
+        run: () => void openSqlFileFromDisk(),
+      },
+      {
+        id: 'act:settings',
+        group: 'Actions',
+        label: 'Settings…',
+        subtitle: 'General workspace, editor, and AI provider settings (Ctrl+,)',
+        icon: 'settings',
+        run: () => openSettingsModal('general'),
+      },
+      {
+        id: 'act:ai-settings',
+        group: 'Actions',
+        label: 'AI Assistant Settings…',
+        subtitle: 'Configure OpenAI, Anthropic, Gemini, OpenRouter, or OpenAI-compatible models',
+        icon: 'settings',
+        run: () => openSettingsModal('ai'),
       },
       {
         id: 'act:new-conn',
@@ -161,10 +168,12 @@ export function CommandPalette() {
     query,
     openFile,
     openScratchTab,
-    createFile,
+    promptNewSqlFile,
+    openSqlFileFromDisk,
     setActiveTabConnection,
     runActiveQuery,
     openConnectionModal,
+    openSettingsModal,
     setShowProjectModal,
     setShowSshModal,
   ]);
@@ -196,6 +205,10 @@ export function CommandPalette() {
         return <FolderPlus className="h-3.5 w-3.5 text-sky-300" />;
       case 'console':
         return <Terminal className="h-3.5 w-3.5 text-amber-300" />;
+      case 'open':
+        return <FolderOpen className="h-3.5 w-3.5 text-emerald-300" />;
+      case 'settings':
+        return <Settings className="h-3.5 w-3.5 text-zinc-300" />;
       default:
         return <Plus className="h-3.5 w-3.5 text-zinc-300" />;
     }
