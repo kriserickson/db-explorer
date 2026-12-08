@@ -27,17 +27,14 @@ Open `http://localhost:5173`. A sample SQLite project (`Sample Store`) is seeded
 
 ## Running & Building as a Native Tauri Desktop App
 
-1. Install Rust via [rustup.rs](https://rustup.rs/) (and WebView2 on Windows, already present on Windows 11).
-2. Publish the C# sidecar binary for your machine:
-   ```bash
-   pnpm build:sidecar
-   ```
-3. Launch or package Tauri:
-   ```bash
-   pnpm tauri:dev
-   # or
-   pnpm tauri:build
-   ```
+Install Node.js, pnpm, the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), and Rust via [rustup.rs](https://rustup.rs/). On macOS, install the Xcode Command Line Tools (`xcode-select --install`). On Windows, install the Visual Studio C++ Build Tools and WebView2 (already present on Windows 11).
+
+```bash
+pnpm install
+pnpm tauri:dev
+```
+
+Both `pnpm tauri:dev` and `pnpm tauri:build` publish the C# engine before running Tauri. If you use `pnpm tauri dev` directly, run `pnpm build:sidecar` first.
 
 ## CI / Release
 
