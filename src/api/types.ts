@@ -103,6 +103,7 @@ export interface SchemaTableInfo {
   objectType: 'TABLE' | 'VIEW' | string;
   columns: SchemaColumnInfo[];
   foreignKeys: SchemaForeignKeyInfo[];
+  hasRowId?: boolean;
 }
 
 export interface DatabaseSchemaResponse {
@@ -136,6 +137,16 @@ export interface EditabilityReport {
   editableColumns: string[];
 }
 
+export interface QueryResultSet {
+  index: number;
+  label: string;
+  columns: ResultColumnInfo[];
+  rows: (unknown | null)[][];
+  rowsAffected: number;
+  truncated: boolean;
+  editability: EditabilityReport;
+}
+
 export interface ExecuteQueryResponse {
   queryId: string;
   columns: ResultColumnInfo[];
@@ -144,6 +155,21 @@ export interface ExecuteQueryResponse {
   durationMs: number;
   truncated: boolean;
   editability: EditabilityReport;
+  error?: string | null;
+  resultSets?: QueryResultSet[] | null;
+  safeToRefresh?: boolean;
+}
+
+export interface QueryRunItem {
+  id: string;
+  projectId: string;
+  connectionId: string;
+  databaseName?: string | null;
+  fileId?: string | null;
+  sqlText: string;
+  startedAt: string;
+  durationMs: number;
+  rowCount: number;
   error?: string | null;
 }
 

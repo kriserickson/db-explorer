@@ -1,17 +1,60 @@
-import { useMemo, useState } from 'react';
-import { Check, Code2, Lock, Pencil, Undo2 } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Clock,
+  Code2,
+  Copy,
+  Download,
+  Lock,
+  Maximize2,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  Undo2,
+  X,
+} from 'lucide-react';
 import { api } from '../api/client';
-import type { GeneratedStatement, GridChangesetRequest } from '../api/types';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import type { DatabaseKind, GeneratedStatement, GridChangesetRequest, QueryResultSet } from '../api/types';
+import {
+  EMPTY_STAGED_CHANGES,
+  stagedResultKey,
+  useWorkspaceStore,
+} from '../store/useWorkspaceStore';
+import { isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
+import { downloadTextFile, formatAsCsv, formatAsJson, formatAsSqlInserts } from '../utils/gridExport';
+import { QueryHistoryPanel } from './QueryHistoryPanel';
+
+interface PopoverEditorState {
+  rowIndex: number;
+  colName: string;
+  dataTypeName: string;
+  allowNull: boolean;
+  originalValue?: unknown;
+  draft: string;
+  isNull: boolean;
+  error?: string | null;
+}
 
 export function ResultsGrid() {
   const {
     projects,
     tabs,
     activeTabId,
+    queryRuns,
+    setActiveResultSetIndex,
     stageCellEdit,
+    addPendingInsertRow,
+    updatePendingInsertCell,
+    unsetPendingInsertCell,
+    removePendingInsertRow,
+    togglePendingDeleteRow,
     clearPendingEdits,
-    clearPendingEditsForTab,
+    clearPendingEditsForResult,
+    markResultStale,
     rerunTabQuery,
     setStatusMessage,
   } = useWorkspaceStore();
@@ -19,57 +62,213 @@ export function ResultsGrid() {
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
   const queryResult = activeTab?.queryResult ?? null;
   const resultTarget = activeTab?.resultTarget ?? null;
-  const pendingEdits = activeTab?.pendingEdits ?? {};
+  const activeResultSetIndex = activeTab?.activeResultSetIndex ?? 0;
+  const isExecuting = Boolean(activeTab?.isExecuting);
 
-  const [editingCell, setEditingCell] = useState<{ row: number; col: string; draft: string } | null>(null);
+  const [bottomView, setBottomView] = useState<'results' | 'history'>('results');
+  const [editingCell, setEditingCell] = useState<{ row: number; col: string; dataTypeName: string; draft: string } | null>(null);
+  const [insertDrafts, setInsertDrafts] = useState<Record<string, string>>({});
+  const [insertErrors, setInsertErrors] = useState<Record<string, string>>({});
+  const [cellValidationError, setCellValidationError] = useState<string | null>(null);
+  const [popoverEditor, setPopoverEditor] = useState<PopoverEditorState | null>(null);
   const [previewStatements, setPreviewStatements] = useState<GeneratedStatement[] | null>(null);
   const [applying, setApplying] = useState(false);
+  const [gridFilter, setGridFilter] = useState('');
+  const [sortState, setSortState] = useState<{ colOrdinal: number; dir: 'asc' | 'desc' } | null>(null);
+  const [showExportMenu, setShowExportMenu] = useState(false);
 
-  const editCount = Object.keys(pendingEdits).length;
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const resultSets: QueryResultSet[] = useMemo(() => {
+    if (!queryResult) return [];
+    if (queryResult.resultSets && queryResult.resultSets.length > 0) return queryResult.resultSets;
+    return [
+      {
+        index: 0,
+        label: 'Result 1',
+        columns: queryResult.columns,
+        rows: queryResult.rows,
+        rowsAffected: queryResult.rowsAffected,
+        truncated: queryResult.truncated,
+        editability: queryResult.editability,
+      },
+    ];
+  }, [queryResult]);
+
+  const currentSet = resultSets[activeResultSetIndex] ?? resultSets[0] ?? null;
+
+  // Bind staged edits strictly to (resultTarget.queryId, currentSet.index)
+  const activeStaged = useMemo(() => {
+    if (!activeTab || !resultTarget || !currentSet) return EMPTY_STAGED_CHANGES;
+    return activeTab.stagedByResult[stagedResultKey(resultTarget.queryId, currentSet.index)] ?? EMPTY_STAGED_CHANGES;
+  }, [activeTab, resultTarget, currentSet]);
+
+  const pendingEdits = activeStaged.edits;
+  const pendingInserts = activeStaged.inserts;
+  const pendingDeletes = activeStaged.deletes;
+
   const editableColSet = useMemo(
-    () => new Set(queryResult?.editability.editableColumns ?? []),
-    [queryResult]
+    () => new Set(currentSet?.editability.editableColumns ?? []),
+    [currentSet]
   );
 
-  // Bind changesets strictly to the exact connection & database that produced the displayed rows
+  const boundConnection = useMemo(() => {
+    if (!resultTarget) return null;
+    return (
+      projects
+        .find((p) => p.id === resultTarget.projectId)
+        ?.connections.find((c) => c.id === resultTarget.connectionId) ?? null
+    );
+  }, [projects, resultTarget]);
+
+  const boundKind: DatabaseKind = boundConnection?.kind ?? 'Sqlite';
+
+  const displayedRows = useMemo(() => {
+    if (!currentSet) return [];
+    const q = gridFilter.trim().toLowerCase();
+    let indexed = currentSet.rows.map((row, originalIndex) => ({ row, originalIndex }));
+
+    if (q) {
+      indexed = indexed.filter(({ row }) =>
+        row.some((cell) => cell !== null && cell !== undefined && String(cell).toLowerCase().includes(q))
+      );
+    }
+
+    if (sortState) {
+      const { colOrdinal, dir } = sortState;
+      const mult = dir === 'asc' ? 1 : -1;
+      indexed = [...indexed].sort((a, b) => {
+        const av = a.row[colOrdinal];
+        const bv = b.row[colOrdinal];
+        if (av === bv) return 0;
+        if (av === null || av === undefined) return 1;
+        if (bv === null || bv === undefined) return -1;
+        if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * mult;
+        return String(av).localeCompare(String(bv), undefined, { numeric: true }) * mult;
+      });
+    }
+
+    return indexed;
+  }, [currentSet, gridFilter, sortState]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: displayedRows.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 28,
+    overscan: 20,
+  });
+
+  const totalPendingCount =
+    Object.keys(pendingEdits).length + pendingInserts.length + pendingDeletes.length;
+
+  const hasInsertErrors = Object.keys(insertErrors).length > 0;
+
   const buildChangeset = (): GridChangesetRequest | null => {
-    if (!queryResult || !resultTarget || !queryResult.editability.editable) {
+    if (!currentSet || !resultTarget || !currentSet.editability.editable || isExecuting) {
       return null;
     }
 
-    const colIndexByName = new Map(queryResult.columns.map((c) => [c.name, c.ordinal]));
+    const colIndexByName = new Map(currentSet.columns.map((c) => [c.name, c.ordinal]));
+    const deleteSet = new Set(pendingDeletes);
     const updatesByRow = new Map<number, Record<string, unknown>>();
 
     for (const edit of Object.values(pendingEdits)) {
+      if (deleteSet.has(edit.rowIndex)) continue;
       const bucket = updatesByRow.get(edit.rowIndex) ?? {};
       bucket[edit.columnName] = edit.newValue;
       updatesByRow.set(edit.rowIndex, bucket);
     }
 
-    const updates = Array.from(updatesByRow.entries()).map(([rowIdx, changedValues]) => {
-      const row = queryResult.rows[rowIdx];
+    const extractKeys = (rowIdx: number) => {
+      const row = currentSet.rows[rowIdx];
       const keyValues: Record<string, unknown> = {};
-      for (const keyCol of queryResult.editability.keyColumns) {
+      for (const keyCol of currentSet.editability.keyColumns) {
         const idx = colIndexByName.get(keyCol);
         if (idx !== undefined) keyValues[keyCol] = row[idx];
       }
-      return { keyValues, changedValues };
-    });
+      return keyValues;
+    };
+
+    const updates = Array.from(updatesByRow.entries()).map(([rowIdx, changedValues]) => ({
+      keyValues: extractKeys(rowIdx),
+      changedValues,
+    }));
+
+    const inserts = pendingInserts
+      .map((ins) => ins.values)
+      .filter((vals) => Object.keys(vals).length > 0);
+
+    const deletes = pendingDeletes.map(extractKeys);
 
     return {
       projectId: resultTarget.projectId,
       connectionId: resultTarget.connectionId,
-      targetSchema: queryResult.editability.targetSchema,
-      targetTable: queryResult.editability.targetTable!,
-      keyColumns: queryResult.editability.keyColumns,
+      targetSchema: currentSet.editability.targetSchema,
+      targetTable: currentSet.editability.targetTable!,
+      keyColumns: currentSet.editability.keyColumns,
       updates,
-      inserts: [],
-      deletes: [],
+      inserts,
+      deletes,
       database: resultTarget.database,
     };
   };
 
+  const commitInlineEdit = (
+    rowIndex: number,
+    colName: string,
+    dataTypeName: string,
+    originalValue: unknown,
+    draft: string
+  ) => {
+    const parsed = parseTypedCellValue(draft, dataTypeName);
+    if (!parsed.ok) {
+      setCellValidationError(`${colName}: ${parsed.error}`);
+      return;
+    }
+    setCellValidationError(null);
+    stageCellEdit(rowIndex, colName, originalValue, parsed.value);
+    setEditingCell(null);
+  };
+
+  const handleInsertInputChange = (
+    insertId: string,
+    colName: string,
+    dataTypeName: string,
+    raw: string
+  ) => {
+    const draftKey = `${insertId}::${colName}`;
+    setInsertDrafts((d) => ({ ...d, [draftKey]: raw }));
+
+    // Empty input on non-string column reverts to omitted (DB default); on string column binds ""
+    if (raw === '' && !isStringLikeType(dataTypeName)) {
+      setInsertErrors((e) => {
+        const next = { ...e };
+        delete next[draftKey];
+        return next;
+      });
+      unsetPendingInsertCell(insertId, colName);
+      return;
+    }
+
+    const parsed = parseTypedCellValue(raw, dataTypeName);
+    if (!parsed.ok) {
+      setInsertErrors((e) => ({ ...e, [draftKey]: parsed.error }));
+      return;
+    }
+
+    setInsertErrors((e) => {
+      const next = { ...e };
+      delete next[draftKey];
+      return next;
+    });
+    updatePendingInsertCell(insertId, colName, parsed.value);
+  };
+
   const handlePreview = async () => {
+    if (hasInsertErrors) {
+      setStatusMessage('Fix invalid typed values in staged new rows before previewing.');
+      return;
+    }
     const cs = buildChangeset();
     if (!cs) return;
     const res = await api.previewGridChanges(cs);
@@ -77,12 +276,16 @@ export function ResultsGrid() {
   };
 
   const handleApply = async () => {
+    if (hasInsertErrors) {
+      setStatusMessage('Fix invalid typed values in staged new rows before applying.');
+      return;
+    }
     const cs = buildChangeset();
-    if (!cs || !activeTab || !resultTarget) return;
+    if (!cs || !activeTab || !resultTarget || !currentSet) return;
 
-    // Capture originating tab & target before awaiting so switching tabs mid-apply never affects another tab
     const originTabId = activeTab.tabId;
     const originTarget = { ...resultTarget };
+    const originResultSetIndex = currentSet.index;
 
     setApplying(true);
     try {
@@ -91,207 +294,709 @@ export function ResultsGrid() {
         setStatusMessage(`Grid apply failed: ${res.error}`);
       } else {
         setPreviewStatements(null);
-        clearPendingEditsForTab(originTarget.projectId, originTabId, originTarget.queryId);
+        setInsertDrafts({});
+        setInsertErrors({});
+        clearPendingEditsForResult(originTarget.projectId, originTabId, originTarget.queryId, originResultSetIndex);
         setStatusMessage(`Committed ${res.affectedRows} row change(s) in transaction.`);
-        await rerunTabQuery(originTarget.projectId, originTabId, originTarget);
+
+        // Only auto-refresh if the original query was a single read-only SELECT statement
+        if (originTarget.safeToRefresh) {
+          await rerunTabQuery(originTarget.projectId, originTabId, originTarget);
+        } else {
+          markResultStale(originTarget.projectId, originTabId, originTarget.queryId);
+          setStatusMessage(
+            `Committed ${res.affectedRows} row change(s). Script not auto-re-executed because it contains multiple or non-SELECT statements.`
+          );
+        }
       }
     } finally {
       setApplying(false);
     }
   };
 
-  if (!queryResult) {
-    return (
-      <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
-        Press <kbd className="mx-1 rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-300">Ctrl+Enter</kbd> or click Run to execute SQL.
-      </div>
-    );
-  }
+  const handleExport = async (mode: 'copy-csv' | 'copy-json' | 'copy-sql' | 'dl-csv' | 'dl-json') => {
+    if (!currentSet) return;
+    setShowExportMenu(false);
+    const rows = displayedRows.map((d) => d.row);
+    const tableName = currentSet.editability.targetTable ?? 'query_results';
+    const targetSchema = currentSet.editability.targetSchema;
 
-  if (queryResult.error) {
-    return (
-      <div className="flex-1 overflow-auto p-4 font-mono text-xs text-red-400">
-        <div className="mb-1 font-semibold text-red-300">Query Error</div>
-        <pre className="whitespace-pre-wrap rounded border border-red-900/60 bg-red-950/30 p-3">{queryResult.error}</pre>
-      </div>
-    );
-  }
+    if (mode === 'copy-csv') {
+      await navigator.clipboard.writeText(formatAsCsv(currentSet.columns, rows));
+      setStatusMessage(`Copied ${rows.length} rows as CSV`);
+    } else if (mode === 'copy-json') {
+      await navigator.clipboard.writeText(formatAsJson(currentSet.columns, rows));
+      setStatusMessage(`Copied ${rows.length} rows as JSON`);
+    } else if (mode === 'copy-sql') {
+      await navigator.clipboard.writeText(
+        formatAsSqlInserts(boundKind, targetSchema, tableName, currentSet.columns, rows)
+      );
+      setStatusMessage(`Copied ${rows.length} ${boundKind} SQL INSERT statements`);
+    } else if (mode === 'dl-csv') {
+      downloadTextFile(`${tableName}.csv`, formatAsCsv(currentSet.columns, rows), 'text/csv;charset=utf-8');
+      setStatusMessage(`Downloaded ${tableName}.csv`);
+    } else if (mode === 'dl-json') {
+      downloadTextFile(`${tableName}.json`, formatAsJson(currentSet.columns, rows), 'application/json');
+      setStatusMessage(`Downloaded ${tableName}.json`);
+    }
+  };
 
-  const { editability } = queryResult;
+  const toggleSort = (colOrdinal: number) => {
+    setSortState((prev) => {
+      if (!prev || prev.colOrdinal !== colOrdinal) return { colOrdinal, dir: 'asc' };
+      if (prev.dir === 'asc') return { colOrdinal, dir: 'desc' };
+      return null;
+    });
+  };
+
   const targetDiffersFromDropdown =
     resultTarget &&
     activeTab &&
     (resultTarget.connectionId !== activeTab.connectionId || resultTarget.database !== activeTab.database);
 
-  const boundConnName = resultTarget
-    ? projects
-        .find((p) => p.id === resultTarget.projectId)
-        ?.connections.find((c) => c.id === resultTarget.connectionId)?.name
-    : undefined;
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span className="text-zinc-300">
-            {queryResult.rows.length} rows {queryResult.truncated ? '(truncated)' : ''} · {queryResult.durationMs} ms
-          </span>
-          {editability.editable ? (
-            <span className="flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
-              <Pencil className="h-3 w-3" />
-              Editable ({editability.targetTable} · PK: {editability.keyColumns.join(', ')}) — double-click any cell
-            </span>
+      {/* Sub-tabs: Result Sets + Query History */}
+      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-950 px-2 text-xs select-none">
+        <div className="flex items-center gap-0.5 overflow-x-auto">
+          {resultSets.length > 0 ? (
+            resultSets.map((rs) => {
+              const isSelected = bottomView === 'results' && activeResultSetIndex === rs.index;
+              const rsStaged = resultTarget
+                ? activeTab?.stagedByResult[stagedResultKey(resultTarget.queryId, rs.index)]
+                : undefined;
+              const rsPending =
+                (rsStaged ? Object.keys(rsStaged.edits).length + rsStaged.inserts.length + rsStaged.deletes.length : 0);
+
+              return (
+                <button
+                  key={rs.index}
+                  onClick={() => {
+                    setBottomView('results');
+                    if (activeResultSetIndex !== rs.index) {
+                      setActiveResultSetIndex(rs.index);
+                      setSortState(null);
+                      setPreviewStatements(null);
+                      setEditingCell(null);
+                    }
+                  }}
+                  className={`flex items-center gap-1 border-b-2 px-3 py-1.5 text-[11px] font-medium transition ${
+                    isSelected
+                      ? 'border-sky-500 text-sky-300'
+                      : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <span>
+                    {rs.label} <span className="text-zinc-500">({rs.rows.length})</span>
+                  </span>
+                  {rsPending > 0 && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" title={`${rsPending} staged edit(s)`} />}
+                </button>
+              );
+            })
           ) : (
-            <span className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
-              <Lock className="h-3 w-3" />
-              {editability.reason ?? 'Read-only result set'}
-            </span>
+            <button
+              onClick={() => setBottomView('results')}
+              className={`border-b-2 px-3 py-1.5 text-[11px] font-medium ${
+                bottomView === 'results' ? 'border-sky-500 text-sky-300' : 'border-transparent text-zinc-400'
+              }`}
+            >
+              Results
+            </button>
           )}
-          {targetDiffersFromDropdown && resultTarget && (
-            <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
-              Bound to: {boundConnName ?? resultTarget.connectionId}
-              {resultTarget.database ? ` / ${resultTarget.database}` : ''}
-            </span>
-          )}
+
+          <button
+            onClick={() => setBottomView('history')}
+            className={`flex items-center gap-1 border-b-2 px-3 py-1.5 text-[11px] font-medium transition ${
+              bottomView === 'history'
+                ? 'border-sky-500 text-sky-300'
+                : 'border-transparent text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Clock className="h-3 w-3" />
+            Query History <span className="text-zinc-500">({queryRuns.length})</span>
+          </button>
         </div>
 
-        {editCount > 0 && (
-          <div className="flex items-center gap-2">
-            <span className="text-amber-300">{editCount} pending edit(s)</span>
+        {bottomView === 'results' && currentSet && !queryResult?.error && (
+          <div className="relative flex items-center gap-2 py-1">
+            <div className="flex w-44 items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5">
+              <Search className="h-3 w-3 text-zinc-500" />
+              <input
+                className="w-full bg-transparent text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600"
+                placeholder="Filter rows…"
+                value={gridFilter}
+                onChange={(e) => setGridFilter(e.target.value)}
+              />
+            </div>
+
             <button
-              onClick={() => void handlePreview()}
-              className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-zinc-200 hover:bg-zinc-700"
+              onClick={() => setShowExportMenu((v) => !v)}
+              className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
             >
-              <Code2 className="h-3 w-3" /> Preview SQL
+              <Download className="h-3 w-3" />
+              Export
             </button>
-            <button
-              onClick={() => void handleApply()}
-              disabled={applying}
-              className="flex items-center gap-1 rounded bg-amber-600 px-2.5 py-0.5 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
-            >
-              <Check className="h-3 w-3" /> {applying ? 'Applying…' : 'Apply'}
-            </button>
-            <button
-              onClick={() => {
-                clearPendingEdits();
-                setPreviewStatements(null);
-              }}
-              className="flex items-center gap-1 rounded border border-zinc-700 px-2 py-0.5 text-zinc-400 hover:text-zinc-200"
-            >
-              <Undo2 className="h-3 w-3" /> Discard
-            </button>
+
+            {showExportMenu && (
+              <div
+                className="absolute top-full right-0 z-30 mt-1 w-48 rounded-md border border-zinc-700 bg-zinc-900 py-1 text-xs shadow-xl"
+                onMouseLeave={() => setShowExportMenu(false)}
+              >
+                <button
+                  onClick={() => void handleExport('copy-csv')}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-800"
+                >
+                  <Copy className="h-3 w-3" /> Copy as CSV
+                </button>
+                <button
+                  onClick={() => void handleExport('copy-json')}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-800"
+                >
+                  <Copy className="h-3 w-3" /> Copy as JSON
+                </button>
+                <button
+                  onClick={() => void handleExport('copy-sql')}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-800"
+                >
+                  <Code2 className="h-3 w-3" /> Copy {boundKind} INSERTs
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  onClick={() => void handleExport('dl-csv')}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-800"
+                >
+                  <Download className="h-3 w-3" /> Download .csv
+                </button>
+                <button
+                  onClick={() => void handleExport('dl-json')}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zinc-200 hover:bg-zinc-800"
+                >
+                  <Download className="h-3 w-3" /> Download .json
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {previewStatements && (
-        <div className="border-b border-amber-800/50 bg-amber-950/20 px-3 py-2 font-mono text-[11px] text-amber-200">
-          <div className="mb-1 flex items-center justify-between text-amber-300">
-            <span>Generated Transaction Preview</span>
-            <button onClick={() => setPreviewStatements(null)} className="text-zinc-400 hover:text-zinc-100">
-              Close
-            </button>
-          </div>
-          {previewStatements.map((s, idx) => (
-            <div key={idx} className="mb-1">
-              <div>{s.sql}</div>
-              <div className="text-zinc-400">-- params: {JSON.stringify(s.parameters)}</div>
-            </div>
-          ))}
+      {bottomView === 'history' ? (
+        <QueryHistoryPanel />
+      ) : !queryResult ? (
+        <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
+          Press <kbd className="mx-1 rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-300">Ctrl+Enter</kbd> or click Run to execute SQL.
         </div>
-      )}
+      ) : queryResult.error ? (
+        <div className="flex-1 overflow-auto p-4 font-mono text-xs text-red-400">
+          <div className="mb-1 font-semibold text-red-300">Query Error</div>
+          <pre className="whitespace-pre-wrap rounded border border-red-900/60 bg-red-950/30 p-3">{queryResult.error}</pre>
+        </div>
+      ) : !currentSet ? null : (
+        <>
+          {/* Editability & Staged Changeset Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-zinc-300">
+                {displayedRows.length}
+                {gridFilter ? ` / ${currentSet.rows.length}` : ''} rows {currentSet.truncated ? '(truncated)' : ''} ·{' '}
+                {queryResult.durationMs} ms
+              </span>
 
-      <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full border-collapse text-left font-mono text-xs">
-          <thead className="sticky top-0 z-10 bg-zinc-900 text-zinc-300">
-            <tr>
-              <th className="w-10 border-b border-r border-zinc-800 px-2 py-1.5 text-right text-[10px] text-zinc-500">
-                #
-              </th>
-              {queryResult.columns.map((col) => {
-                const canEdit = editability.editable && editableColSet.has(col.name);
-                return (
-                  <th key={col.ordinal} className="border-b border-r border-zinc-800 px-2.5 py-1.5 font-medium">
-                    <div className="flex items-center gap-1">
-                      <span>{col.name}</span>
-                      {!canEdit && <Lock className="h-2.5 w-2.5 text-zinc-600" />}
-                    </div>
-                    <div className="text-[10px] font-normal text-zinc-500">{col.dataTypeName}</div>
+              {isExecuting ? (
+                <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
+                  Executing replacement query… editing paused
+                </span>
+              ) : currentSet.editability.editable ? (
+                <>
+                  <span className="flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+                    <Pencil className="h-3 w-3" />
+                    Editable ({currentSet.editability.targetTable} · Key: {currentSet.editability.keyColumns.join(', ')})
+                  </span>
+                  <button
+                    onClick={addPendingInsertRow}
+                    disabled={isExecuting}
+                    className="flex items-center gap-1 rounded border border-emerald-700/60 bg-emerald-950/40 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-900/50 disabled:opacity-40"
+                    title="Stage a new INSERT row"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add Row
+                  </button>
+                </>
+              ) : (
+                <span className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
+                  <Lock className="h-3 w-3" />
+                  {currentSet.editability.reason ?? 'Read-only result set'}
+                </span>
+              )}
+
+              {targetDiffersFromDropdown && resultTarget && (
+                <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
+                  Bound to: {boundConnection?.name ?? resultTarget.connectionId}
+                  {resultTarget.database ? ` / ${resultTarget.database}` : ''}
+                </span>
+              )}
+            </div>
+
+            {totalPendingCount > 0 && !isExecuting && (
+              <div className="flex items-center gap-2">
+                <span className="text-amber-300">{totalPendingCount} pending change(s)</span>
+                <button
+                  onClick={() => void handlePreview()}
+                  disabled={hasInsertErrors}
+                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                >
+                  <Code2 className="h-3 w-3" /> Preview SQL
+                </button>
+                <button
+                  onClick={() => void handleApply()}
+                  disabled={applying || hasInsertErrors}
+                  className="flex items-center gap-1 rounded bg-amber-600 px-2.5 py-0.5 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                >
+                  <Check className="h-3 w-3" /> {applying ? 'Applying…' : 'Apply'}
+                </button>
+                <button
+                  onClick={() => {
+                    clearPendingEdits();
+                    setPreviewStatements(null);
+                    setInsertDrafts({});
+                    setInsertErrors({});
+                    setCellValidationError(null);
+                  }}
+                  className="flex items-center gap-1 rounded border border-zinc-700 px-2 py-0.5 text-zinc-400 hover:text-zinc-200"
+                >
+                  <Undo2 className="h-3 w-3" /> Discard
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Stale Notice (when Apply committed on a multi-statement/non-SELECT script) */}
+          {activeTab?.resultStale && (
+            <div className="border-b border-amber-800/50 bg-amber-950/25 px-3 py-1.5 text-[11px] text-amber-200">
+              Changes were committed to the database, but this grid was not auto-refreshed because the script contains
+              multiple or non-SELECT statements. Re-run the relevant SELECT query manually to view updated rows.
+            </div>
+          )}
+
+          {/* Type Validation Banner */}
+          {(cellValidationError || hasInsertErrors) && (
+            <div className="flex items-center justify-between border-b border-red-900/60 bg-red-950/30 px-3 py-1.5 text-[11px] text-red-300">
+              <span>{cellValidationError ?? Object.values(insertErrors)[0]}</span>
+              {cellValidationError && (
+                <button onClick={() => setCellValidationError(null)} className="text-zinc-400 hover:text-zinc-100">
+                  Dismiss
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* SQL Preview Drawer */}
+          {previewStatements && (
+            <div className="max-h-40 overflow-auto border-b border-amber-800/50 bg-amber-950/20 px-3 py-2 font-mono text-[11px] text-amber-200">
+              <div className="mb-1 flex items-center justify-between text-amber-300">
+                <span>Generated Transaction Preview ({previewStatements.length} statement(s))</span>
+                <button onClick={() => setPreviewStatements(null)} className="text-zinc-400 hover:text-zinc-100">
+                  Close
+                </button>
+              </div>
+              {previewStatements.map((s, idx) => (
+                <div key={idx} className="mb-1">
+                  <div>{s.sql}</div>
+                  <div className="text-zinc-400">-- params: {JSON.stringify(s.parameters)}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Virtualized Grid */}
+          <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto">
+            <table className="w-full border-collapse text-left font-mono text-xs">
+              <thead className="sticky top-0 z-10 bg-zinc-900 text-zinc-300">
+                <tr>
+                  <th className="w-16 border-b border-r border-zinc-800 px-2 py-1.5 text-right text-[10px] text-zinc-500">
+                    #
                   </th>
-                );
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {queryResult.rows.map((row, rowIdx) => (
-              <tr key={rowIdx} className="border-b border-zinc-900 hover:bg-zinc-900/60">
-                <td className="border-r border-zinc-800/80 px-2 py-1 text-right text-[10px] text-zinc-600">
-                  {rowIdx + 1}
-                </td>
-                {queryResult.columns.map((col) => {
-                  const key = `${rowIdx}::${col.name}`;
-                  const staged = pendingEdits[key];
-                  const rawVal = staged ? staged.newValue : row[col.ordinal];
-                  const isEditing = editingCell?.row === rowIdx && editingCell?.col === col.name;
-                  const canEdit = editability.editable && editableColSet.has(col.name);
+                  {currentSet.columns.map((col) => {
+                    const canEdit = currentSet.editability.editable && editableColSet.has(col.name) && !isExecuting;
+                    const sorted = sortState?.colOrdinal === col.ordinal ? sortState.dir : null;
+                    return (
+                      <th
+                        key={col.ordinal}
+                        onClick={() => toggleSort(col.ordinal)}
+                        className="cursor-pointer border-b border-r border-zinc-800 px-2.5 py-1.5 font-medium hover:bg-zinc-800/70"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="flex items-center gap-1">
+                            <span>{col.name}</span>
+                            {!canEdit && <Lock className="h-2.5 w-2.5 text-zinc-600" />}
+                          </span>
+                          {sorted === 'asc' && <ArrowUp className="h-3 w-3 text-sky-400" />}
+                          {sorted === 'desc' && <ArrowDown className="h-3 w-3 text-sky-400" />}
+                        </div>
+                        <div className="text-[10px] font-normal text-zinc-500">{col.dataTypeName}</div>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+
+              <tbody>
+                {/* Staged INSERT Rows (distinguishing omitted / DB default, explicit NULL, and typed value) */}
+                {pendingInserts.map((ins) => (
+                  <tr key={ins.insertId} className="border-b border-emerald-900/50 bg-emerald-950/30">
+                    <td className="border-r border-zinc-800/80 px-2 py-1 text-right text-[10px] text-emerald-400">
+                      <div className="flex items-center justify-end gap-1">
+                        <span>NEW</span>
+                        <button
+                          onClick={() => {
+                            removePendingInsertRow(ins.insertId);
+                            setInsertErrors((prev) => {
+                              const next = { ...prev };
+                              for (const k of Object.keys(next)) {
+                                if (k.startsWith(`${ins.insertId}::`)) delete next[k];
+                              }
+                              return next;
+                            });
+                          }}
+                          className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                          title="Remove staged insert row"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </td>
+                    {currentSet.columns.map((col) => {
+                      const canEdit = editableColSet.has(col.name) && !isExecuting;
+                      const draftKey = `${ins.insertId}::${col.name}`;
+                      const hasExplicitVal = Object.prototype.hasOwnProperty.call(ins.values, col.name);
+                      const isExplicitNull = hasExplicitVal && ins.values[col.name] === null;
+                      const draftText =
+                        draftKey in insertDrafts
+                          ? insertDrafts[draftKey]
+                          : hasExplicitVal && !isExplicitNull
+                            ? String(ins.values[col.name])
+                            : '';
+                      const fieldErr = insertErrors[draftKey];
+
+                      return (
+                        <td key={col.ordinal} className="border-r border-zinc-800/60 px-1.5 py-0.5">
+                          {canEdit ? (
+                            <div className="flex items-center gap-1">
+                              <input
+                                className={`min-w-0 flex-1 rounded bg-zinc-950/80 px-1.5 py-0.5 text-xs outline-none ${
+                                  fieldErr
+                                    ? 'text-red-300 ring-1 ring-red-500'
+                                    : isExplicitNull
+                                      ? 'italic text-amber-300'
+                                      : 'text-emerald-200 focus:ring-1 focus:ring-emerald-500'
+                                }`}
+                                placeholder={isExplicitNull ? 'NULL' : `default (${col.dataTypeName})`}
+                                value={isExplicitNull ? '' : draftText}
+                                title={fieldErr ?? undefined}
+                                onChange={(e) =>
+                                  handleInsertInputChange(ins.insertId, col.name, col.dataTypeName, e.target.value)
+                                }
+                              />
+                              {col.allowDbNull && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setInsertErrors((prev) => {
+                                      const next = { ...prev };
+                                      delete next[draftKey];
+                                      return next;
+                                    });
+                                    setInsertDrafts((prev) => {
+                                      const next = { ...prev };
+                                      delete next[draftKey];
+                                      return next;
+                                    });
+                                    if (isExplicitNull) {
+                                      unsetPendingInsertCell(ins.insertId, col.name);
+                                    } else {
+                                      updatePendingInsertCell(ins.insertId, col.name, null);
+                                    }
+                                  }}
+                                  className={`shrink-0 rounded px-1 py-0.5 text-[9px] ${
+                                    isExplicitNull
+                                      ? 'bg-amber-600/40 text-amber-200'
+                                      : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'
+                                  }`}
+                                  title={isExplicitNull ? 'Click to omit (use DB default)' : 'Click to bind SQL NULL'}
+                                >
+                                  NULL
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="px-1 text-[10px] italic text-zinc-500">auto</span>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+
+                {/* Top Virtual Spacer */}
+                {rowVirtualizer.getVirtualItems().length > 0 && rowVirtualizer.getVirtualItems()[0].start > 0 && (
+                  <tr>
+                    <td
+                      colSpan={currentSet.columns.length + 1}
+                      style={{ height: `${rowVirtualizer.getVirtualItems()[0].start}px` }}
+                    />
+                  </tr>
+                )}
+
+                {/* Virtualized Data Rows */}
+                {rowVirtualizer.getVirtualItems().map((vRow) => {
+                  const { row, originalIndex } = displayedRows[vRow.index];
+                  const isDeleted = pendingDeletes.includes(originalIndex);
 
                   return (
-                    <td
-                      key={col.ordinal}
-                      onDoubleClick={() => {
-                        if (!canEdit) return;
-                        setEditingCell({
-                          row: rowIdx,
-                          col: col.name,
-                          draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
-                        });
-                      }}
-                      className={`max-w-xs truncate border-r border-zinc-800/60 px-2.5 py-1 ${
-                        staged ? 'bg-amber-500/20 text-amber-200' : ''
-                      } ${canEdit ? 'cursor-text' : 'text-zinc-400'}`}
+                    <tr
+                      key={originalIndex}
+                      style={{ height: `${vRow.size}px` }}
+                      className={`group border-b border-zinc-900 ${
+                        isDeleted ? 'bg-red-950/35 text-red-300 line-through opacity-75' : 'hover:bg-zinc-900/60'
+                      }`}
                     >
-                      {isEditing ? (
-                        <input
-                          autoFocus
-                          className="w-full rounded bg-zinc-950 px-1 py-0.5 text-xs text-zinc-100 ring-1 ring-sky-500 outline-none"
-                          value={editingCell.draft}
-                          onChange={(e) => setEditingCell({ ...editingCell, draft: e.target.value })}
-                          onBlur={() => {
-                            stageCellEdit(
-                              rowIdx,
-                              col.name,
-                              row[col.ordinal],
-                              editingCell.draft === '' && col.allowDbNull ? null : editingCell.draft
-                            );
-                            setEditingCell(null);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              stageCellEdit(
-                                rowIdx,
-                                col.name,
-                                row[col.ordinal],
-                                editingCell.draft === '' && col.allowDbNull ? null : editingCell.draft
-                              );
-                              setEditingCell(null);
-                            } else if (e.key === 'Escape') {
-                              setEditingCell(null);
-                            }
-                          }}
-                        />
-                      ) : rawVal === null || rawVal === undefined ? (
-                        <span className="italic text-zinc-600">NULL</span>
-                      ) : (
-                        String(rawVal)
-                      )}
-                    </td>
+                      <td className="border-r border-zinc-800/80 px-2 py-1 text-right text-[10px] text-zinc-500">
+                        <div className="flex items-center justify-end gap-1">
+                          {currentSet.editability.editable && !isExecuting && (
+                            <button
+                              onClick={() => togglePendingDeleteRow(originalIndex)}
+                              className={`rounded p-0.5 ${
+                                isDeleted
+                                  ? 'text-red-400'
+                                  : 'text-zinc-600 opacity-0 hover:text-red-400 group-hover:opacity-100'
+                              }`}
+                              title={isDeleted ? 'Undo row delete' : 'Mark row for DELETE'}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                          <span>{vRow.index + 1}</span>
+                        </div>
+                      </td>
+
+                      {currentSet.columns.map((col) => {
+                        const key = `${originalIndex}::${col.name}`;
+                        const staged = pendingEdits[key];
+                        const rawVal = staged ? staged.newValue : row[col.ordinal];
+                        const isEditing = editingCell?.row === originalIndex && editingCell?.col === col.name;
+                        const canEdit =
+                          currentSet.editability.editable &&
+                          editableColSet.has(col.name) &&
+                          !isDeleted &&
+                          !isExecuting;
+
+                        return (
+                          <td
+                            key={col.ordinal}
+                            onDoubleClick={() => {
+                              if (!canEdit) return;
+                              setCellValidationError(null);
+                              setEditingCell({
+                                row: originalIndex,
+                                col: col.name,
+                                dataTypeName: col.dataTypeName,
+                                draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
+                              });
+                            }}
+                            className={`group/cell relative max-w-xs truncate border-r border-zinc-800/60 px-2.5 py-1 ${
+                              staged && !isDeleted ? 'bg-amber-500/20 text-amber-200' : ''
+                            } ${canEdit ? 'cursor-text' : 'text-zinc-400'}`}
+                          >
+                            {isEditing ? (
+                              <div className="flex items-center gap-1">
+                                <input
+                                  autoFocus
+                                  className="min-w-0 flex-1 rounded bg-zinc-950 px-1 py-0.5 text-xs text-zinc-100 ring-1 ring-sky-500 outline-none"
+                                  value={editingCell.draft}
+                                  onChange={(e) => setEditingCell({ ...editingCell, draft: e.target.value })}
+                                  onBlur={() =>
+                                    commitInlineEdit(
+                                      originalIndex,
+                                      col.name,
+                                      col.dataTypeName,
+                                      row[col.ordinal],
+                                      editingCell.draft
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      commitInlineEdit(
+                                        originalIndex,
+                                        col.name,
+                                        col.dataTypeName,
+                                        row[col.ordinal],
+                                        editingCell.draft
+                                      );
+                                    } else if (e.key === 'Escape') {
+                                      setCellValidationError(null);
+                                      setEditingCell(null);
+                                    }
+                                  }}
+                                />
+                                {col.allowDbNull && (
+                                  <button
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      setCellValidationError(null);
+                                      stageCellEdit(originalIndex, col.name, row[col.ordinal], null);
+                                      setEditingCell(null);
+                                    }}
+                                    className="rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
+                                    title="Set cell to NULL"
+                                  >
+                                    NULL
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="truncate">
+                                  {rawVal === null || rawVal === undefined ? (
+                                    <span className="italic text-zinc-600">NULL</span>
+                                  ) : (
+                                    String(rawVal)
+                                  )}
+                                </span>
+                                {canEdit && (
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPopoverEditor({
+                                        rowIndex: originalIndex,
+                                        colName: col.name,
+                                        dataTypeName: col.dataTypeName,
+                                        allowNull: col.allowDbNull,
+                                        originalValue: row[col.ordinal],
+                                        draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
+                                        isNull: rawVal === null || rawVal === undefined,
+                                        error: null,
+                                      });
+                                    }}
+                                    className="shrink-0 rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-800 hover:text-sky-300 group-hover/cell:opacity-100"
+                                    title="Open multiline / JSON cell editor"
+                                  >
+                                    <Maximize2 className="h-2.5 w-2.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
                   );
                 })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+
+                {/* Bottom Virtual Spacer */}
+                {rowVirtualizer.getVirtualItems().length > 0 && (
+                  <tr>
+                    <td
+                      colSpan={currentSet.columns.length + 1}
+                      style={{
+                        height: `${Math.max(
+                          0,
+                          rowVirtualizer.getTotalSize() -
+                            rowVirtualizer.getVirtualItems()[rowVirtualizer.getVirtualItems().length - 1].end
+                        )}px`,
+                      }}
+                    />
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {/* Multiline / JSON / Explicit NULL Cell Popover Editor */}
+      {popoverEditor && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onClick={() => setPopoverEditor(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
+              <span className="font-mono font-medium text-zinc-100">
+                Edit Cell: {popoverEditor.colName} <span className="text-zinc-500">({popoverEditor.dataTypeName})</span>
+              </span>
+              <button onClick={() => setPopoverEditor(null)} className="text-zinc-400 hover:text-zinc-100">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 p-4">
+              <textarea
+                autoFocus
+                rows={8}
+                disabled={popoverEditor.isNull}
+                className="w-full rounded border border-zinc-700 bg-zinc-900 p-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500 disabled:opacity-40"
+                value={popoverEditor.draft}
+                onChange={(e) => setPopoverEditor({ ...popoverEditor, draft: e.target.value, error: null })}
+              />
+              {popoverEditor.error && (
+                <div className="rounded border border-red-900/60 bg-red-950/30 p-2 text-red-300">
+                  {popoverEditor.error}
+                </div>
+              )}
+              <div className="flex items-center justify-between">
+                {popoverEditor.allowNull ? (
+                  <label className="flex cursor-pointer items-center gap-2 text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={popoverEditor.isNull}
+                      onChange={(e) =>
+                        setPopoverEditor({ ...popoverEditor, isNull: e.target.checked, error: null })
+                      }
+                    />
+                    Set value to SQL <code className="text-amber-300">NULL</code>
+                  </label>
+                ) : (
+                  <span className="text-zinc-500">Column is NOT NULL</span>
+                )}
+
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => setPopoverEditor(null)}
+                    className="rounded border border-zinc-700 px-3 py-1 text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (popoverEditor.isNull) {
+                        stageCellEdit(popoverEditor.rowIndex, popoverEditor.colName, popoverEditor.originalValue, null);
+                        setPopoverEditor(null);
+                        return;
+                      }
+                      const parsed = parseTypedCellValue(popoverEditor.draft, popoverEditor.dataTypeName);
+                      if (!parsed.ok) {
+                        setPopoverEditor({ ...popoverEditor, error: parsed.error });
+                        return;
+                      }
+                      stageCellEdit(
+                        popoverEditor.rowIndex,
+                        popoverEditor.colName,
+                        popoverEditor.originalValue,
+                        parsed.value
+                      );
+                      setPopoverEditor(null);
+                    }}
+                    className="rounded bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-500"
+                  >
+                    Stage Value
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
