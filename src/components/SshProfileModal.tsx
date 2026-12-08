@@ -3,6 +3,7 @@ import { FileKey2, KeyRound, Play, Plus, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { SshAuthType, SshProfile } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { confirmDialog } from '../store/useDialogStore';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
 
 export function SshProfileModal() {
@@ -162,10 +163,22 @@ export function SshProfileModal() {
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (window.confirm(`Delete SSH profile "${p.name}"?`)) {
-                            void deleteSshProfile(p.id);
-                            if (editingId === p.id) resetForm();
-                          }
+                          void (async () => {
+                            const ok = await confirmDialog({
+                              title: 'Delete SSH Profile',
+                              message: `Delete SSH profile "${p.name}"?`,
+                              confirmLabel: 'Delete',
+                              destructive: true,
+                            });
+                            if (!ok) return;
+                            setFeedback(null);
+                            try {
+                              await deleteSshProfile(p.id);
+                              if (editingId === p.id) resetForm();
+                            } catch (err) {
+                              setFeedback(`✗ ${err instanceof Error ? err.message : String(err)}`);
+                            }
+                          })();
                         }}
                         className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-red-400"
                         title="Delete profile"

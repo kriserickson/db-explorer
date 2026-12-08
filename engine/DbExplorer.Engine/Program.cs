@@ -151,8 +151,15 @@ api.MapPost("/projects/{projectId}/ssh-profiles", (string projectId, UpsertSshPr
     => Results.Ok(svc.UpsertSshProfile(projectId, req)));
 api.MapDelete("/projects/{projectId}/ssh-profiles/{sshProfileId}", (string projectId, string sshProfileId, ProjectService svc) =>
 {
-    svc.DeleteSshProfile(projectId, sshProfileId);
-    return Results.NoContent();
+    try
+    {
+        svc.DeleteSshProfile(projectId, sshProfileId);
+        return Results.NoContent();
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
+    }
 });
 api.MapPost("/projects/{projectId}/ssh-profiles/{sshProfileId}/test", (string projectId, string sshProfileId, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.TestSshProfileAsync(projectId, sshProfileId, ct));

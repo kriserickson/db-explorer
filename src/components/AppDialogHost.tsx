@@ -1,0 +1,115 @@
+import { useEffect, useState } from 'react';
+import { X } from 'lucide-react';
+import { useDialogStore } from '../store/useDialogStore';
+
+export function AppDialogHost() {
+  const { active, close } = useDialogStore();
+  const [values, setValues] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (active?.kind === 'prompt') {
+      const init: Record<string, string> = {};
+      for (const f of active.options.fields) {
+        init[f.key] = f.defaultValue ?? '';
+      }
+      setValues(init);
+    }
+  }, [active]);
+
+  if (!active) return null;
+
+  const handleCancel = () => {
+    const current = active;
+    close();
+    if (current.kind === 'confirm') current.resolve(false);
+    else current.resolve(null);
+  };
+
+  const handleConfirm = () => {
+    const current = active;
+    if (current.kind === 'prompt') {
+      for (const f of current.options.fields) {
+        if (f.required && !(values[f.key] ?? '').trim()) return;
+      }
+      close();
+      current.resolve({ ...values });
+    } else {
+      close();
+      current.resolve(true);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+      onClick={handleCancel}
+    >
+      <div
+        className="w-full max-w-md rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') handleCancel();
+          else if (e.key === 'Enter' && active.kind === 'confirm') handleConfirm();
+        }}
+      >
+        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+          <span className="text-sm font-medium text-zinc-100">{active.options.title}</span>
+          <button onClick={handleCancel} className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleConfirm();
+          }}
+        >
+          <div className="space-y-3 p-4">
+            {active.options.message && (
+              <p className="whitespace-pre-wrap leading-relaxed text-zinc-300">{active.options.message}</p>
+            )}
+
+            {active.kind === 'prompt' &&
+              active.options.fields.map((field, idx) => (
+                <div key={field.key}>
+                  <label className="mb-1 block text-zinc-400">
+                    {field.label}
+                    {field.required && <span className="ml-0.5 text-red-400">*</span>}
+                  </label>
+                  <input
+                    autoFocus={idx === 0}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+                    placeholder={field.placeholder}
+                    value={values[field.key] ?? ''}
+                    onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                  />
+                </div>
+              ))}
+          </div>
+
+          <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+            <button
+              type="button"
+              onClick={handleCancel}
+              className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+            >
+              {active.options.cancelLabel ?? 'Cancel'}
+            </button>
+            <button
+              type="submit"
+              autoFocus={active.kind === 'confirm'}
+              className={`rounded px-3.5 py-1.5 font-medium text-white ${
+                active.kind === 'confirm' && active.options.destructive
+                  ? 'bg-red-600 hover:bg-red-500'
+                  : 'bg-sky-600 hover:bg-sky-500'
+              }`}
+            >
+              {active.options.confirmLabel ?? (active.kind === 'confirm' ? 'Confirm' : 'Save')}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

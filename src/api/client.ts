@@ -52,7 +52,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${engine.baseUrl}${path}`, { ...init, headers });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    let message = text || `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      if (parsed.error) message = parsed.error;
+      else if (parsed.message) message = parsed.message;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -192,11 +200,12 @@ export const api = {
     connectionId: string,
     sql: string,
     fileId?: string | null,
-    database?: string | null
+    database?: string | null,
+    queryId?: string
   ) =>
     request<ExecuteQueryResponse>('/api/queries/execute', {
       method: 'POST',
-      body: JSON.stringify({ projectId, connectionId, sql, fileId, database }),
+      body: JSON.stringify({ projectId, connectionId, sql, fileId, database, queryId }),
     }),
 
   cancelQuery: (queryId: string) =>

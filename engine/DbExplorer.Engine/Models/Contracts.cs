@@ -201,7 +201,8 @@ public sealed record ExecuteQueryRequest(
     string Sql,
     string? FileId = null,
     int MaxRows = 1000,
-    string? Database = null
+    string? Database = null,
+    string? QueryId = null
 );
 
 public sealed record ExecuteQueryResponse(

@@ -6,17 +6,19 @@ import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 export function ResultsGrid() {
   const {
-    activeProjectId,
+    projects,
     tabs,
     activeTabId,
     stageCellEdit,
     clearPendingEdits,
-    runActiveQuery,
+    clearPendingEditsForTab,
+    rerunTabQuery,
     setStatusMessage,
   } = useWorkspaceStore();
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
   const queryResult = activeTab?.queryResult ?? null;
+  const resultTarget = activeTab?.resultTarget ?? null;
   const pendingEdits = activeTab?.pendingEdits ?? {};
 
   const [editingCell, setEditingCell] = useState<{ row: number; col: string; draft: string } | null>(null);
@@ -29,8 +31,9 @@ export function ResultsGrid() {
     [queryResult]
   );
 
+  // Bind changesets strictly to the exact connection & database that produced the displayed rows
   const buildChangeset = (): GridChangesetRequest | null => {
-    if (!queryResult || !activeProjectId || !activeTab?.connectionId || !queryResult.editability.editable) {
+    if (!queryResult || !resultTarget || !queryResult.editability.editable) {
       return null;
     }
 
@@ -54,15 +57,15 @@ export function ResultsGrid() {
     });
 
     return {
-      projectId: activeProjectId,
-      connectionId: activeTab.connectionId,
+      projectId: resultTarget.projectId,
+      connectionId: resultTarget.connectionId,
       targetSchema: queryResult.editability.targetSchema,
       targetTable: queryResult.editability.targetTable!,
       keyColumns: queryResult.editability.keyColumns,
       updates,
       inserts: [],
       deletes: [],
-      database: activeTab.database,
+      database: resultTarget.database,
     };
   };
 
@@ -75,7 +78,12 @@ export function ResultsGrid() {
 
   const handleApply = async () => {
     const cs = buildChangeset();
-    if (!cs) return;
+    if (!cs || !activeTab || !resultTarget) return;
+
+    // Capture originating tab & target before awaiting so switching tabs mid-apply never affects another tab
+    const originTabId = activeTab.tabId;
+    const originTarget = { ...resultTarget };
+
     setApplying(true);
     try {
       const res = await api.applyGridChanges(cs);
@@ -83,9 +91,9 @@ export function ResultsGrid() {
         setStatusMessage(`Grid apply failed: ${res.error}`);
       } else {
         setPreviewStatements(null);
-        clearPendingEdits();
+        clearPendingEditsForTab(originTarget.projectId, originTabId, originTarget.queryId);
         setStatusMessage(`Committed ${res.affectedRows} row change(s) in transaction.`);
-        await runActiveQuery();
+        await rerunTabQuery(originTarget.projectId, originTabId, originTarget);
       }
     } finally {
       setApplying(false);
@@ -110,11 +118,21 @@ export function ResultsGrid() {
   }
 
   const { editability } = queryResult;
+  const targetDiffersFromDropdown =
+    resultTarget &&
+    activeTab &&
+    (resultTarget.connectionId !== activeTab.connectionId || resultTarget.database !== activeTab.database);
+
+  const boundConnName = resultTarget
+    ? projects
+        .find((p) => p.id === resultTarget.projectId)
+        ?.connections.find((c) => c.id === resultTarget.connectionId)?.name
+    : undefined;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="text-zinc-300">
             {queryResult.rows.length} rows {queryResult.truncated ? '(truncated)' : ''} · {queryResult.durationMs} ms
           </span>
@@ -127,6 +145,12 @@ export function ResultsGrid() {
             <span className="flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
               <Lock className="h-3 w-3" />
               {editability.reason ?? 'Read-only result set'}
+            </span>
+          )}
+          {targetDiffersFromDropdown && resultTarget && (
+            <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
+              Bound to: {boundConnName ?? resultTarget.connectionId}
+              {resultTarget.database ? ` / ${resultTarget.database}` : ''}
             </span>
           )}
         </div>

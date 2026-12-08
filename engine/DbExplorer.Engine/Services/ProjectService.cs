@@ -315,17 +315,19 @@ public sealed partial class ProjectService
         if (idx < 0) return;
 
         var profile = project.SshProfiles[idx];
-        project.SshProfiles.RemoveAt(idx);
-        _appDb.DeleteSecret(profile.SecretRef);
+        var dependentConnections = project.Connections
+            .Where(c => c.SshProfileId == sshProfileId)
+            .Select(c => c.Name)
+            .ToList();
 
-        for (var i = 0; i < project.Connections.Count; i++)
+        if (dependentConnections.Count > 0)
         {
-            if (project.Connections[i].SshProfileId == sshProfileId)
-            {
-                project.Connections[i] = project.Connections[i] with { SshProfileId = null };
-            }
+            throw new InvalidOperationException(
+                $"Cannot delete SSH profile '{profile.Name}' while it is used by connection(s): {string.Join(", ", dependentConnections)}. Reassign or delete those connections first.");
         }
 
+        project.SshProfiles.RemoveAt(idx);
+        _appDb.DeleteSecret(profile.SecretRef);
         SaveManifest(project);
     }
 

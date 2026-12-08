@@ -316,26 +316,12 @@ public sealed class AppDatabase
         cmd.ExecuteNonQuery();
     }
 
-    public DatabaseSchemaResponse? GetCachedSchema(string connectionId, string? databaseOverride = null)
+    public DatabaseSchemaResponse? GetCachedSchema(string connectionId, string? effectiveDatabase = null)
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
-        if (!string.IsNullOrWhiteSpace(databaseOverride))
-        {
-            cmd.CommandText = "SELECT payload_json FROM schema_cache WHERE connection_id = $cid;";
-            cmd.Parameters.AddWithValue("$cid", BuildSchemaCacheKey(connectionId, databaseOverride));
-        }
-        else
-        {
-            cmd.CommandText = """
-                SELECT payload_json FROM schema_cache
-                WHERE connection_id = $exact OR connection_id LIKE $prefix
-                ORDER BY refreshed_at DESC
-                LIMIT 1;
-                """;
-            cmd.Parameters.AddWithValue("$exact", connectionId);
-            cmd.Parameters.AddWithValue("$prefix", $"{connectionId}::%");
-        }
+        cmd.CommandText = "SELECT payload_json FROM schema_cache WHERE connection_id = $cid;";
+        cmd.Parameters.AddWithValue("$cid", BuildSchemaCacheKey(connectionId, effectiveDatabase));
 
         var json = cmd.ExecuteScalar() as string;
         return json is null ? null : JsonSerializer.Deserialize<DatabaseSchemaResponse>(json);

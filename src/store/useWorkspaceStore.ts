@@ -7,12 +7,21 @@ import type {
   ExecuteQueryResponse,
   ProjectManifest,
 } from '../api/types';
+import { confirmDialog, promptDialog } from './useDialogStore';
 
 export interface PendingCellEdit {
   rowIndex: number;
   columnName: string;
   originalValue: unknown;
   newValue: unknown;
+}
+
+export interface ResultTarget {
+  projectId: string;
+  connectionId: string;
+  database: string | null;
+  sql: string;
+  queryId: string;
 }
 
 export interface EditorTab {
@@ -28,11 +37,19 @@ export interface EditorTab {
   isExecuting: boolean;
   activeQueryId: string | null;
   queryResult: ExecuteQueryResponse | null;
+  resultTarget: ResultTarget | null;
   pendingEdits: Record<string, PendingCellEdit>;
 }
 
 export function schemaCacheKey(connectionId: string, database?: string | null): string {
   return `${connectionId}::${database ?? ''}`;
+}
+
+function generateQueryId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `q_${crypto.randomUUID().replace(/-/g, '')}`;
+  }
+  return `q_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 let scratchCounter = 1;
@@ -42,6 +59,8 @@ interface WorkspaceState {
   activeProjectId: string | null;
   tabs: EditorTab[];
   activeTabId: string | null;
+  tabsByProject: Record<string, EditorTab[]>;
+  activeTabIdByProject: Record<string, string | null>;
   databasesByConn: Record<string, string[]>;
   schemas: Record<string, DatabaseSchemaResponse>;
   historyFileId: string | null;
@@ -57,11 +76,12 @@ interface WorkspaceState {
   bootstrap: () => Promise<void>;
   reloadProjects: () => Promise<ProjectManifest[]>;
   selectProject: (projectId: string) => Promise<void>;
+  removeProjectState: (projectId: string) => void;
 
   // Tabs & SQL Files
   openFile: (projectId: string, fileId: string) => Promise<void>;
   openScratchTab: (opts?: { title?: string; content?: string; connectionId?: string | null; database?: string | null }) => void;
-  closeTab: (tabId: string) => void;
+  closeTab: (tabId: string) => Promise<void>;
   setActiveTab: (tabId: string) => void;
   createFile: (displayName: string, folder?: string | null, tags?: string[]) => Promise<void>;
   updateFileMeta: (
@@ -82,9 +102,11 @@ interface WorkspaceState {
 
   // Query Execution & Grid Edits
   runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
+  rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
   cancelActiveQuery: () => Promise<void>;
   stageCellEdit: (rowIndex: number, columnName: string, originalValue: unknown, newValue: unknown) => void;
   clearPendingEdits: () => void;
+  clearPendingEditsForTab: (projectId: string, tabId: string, expectedQueryId?: string) => void;
 
   // Modals & UI
   openHistoryModal: (fileId: string | null) => void;
@@ -100,9 +122,86 @@ interface WorkspaceState {
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   const updateTab = (tabId: string, updater: (t: EditorTab) => EditorTab) => {
-    set((s) => ({
-      tabs: s.tabs.map((t) => (t.tabId === tabId ? updater(t) : t)),
+    set((s) => {
+      const nextTabs = s.tabs.map((t) => (t.tabId === tabId ? updater(t) : t));
+      return {
+        tabs: nextTabs,
+        tabsByProject: s.activeProjectId
+          ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
+          : s.tabsByProject,
+      };
+    });
+  };
+
+  const updateProjectTab = (projectId: string, tabId: string, updater: (t: EditorTab) => EditorTab) => {
+    set((s) => {
+      if (s.activeProjectId === projectId) {
+        const nextTabs = s.tabs.map((t) => (t.tabId === tabId ? updater(t) : t));
+        return {
+          tabs: nextTabs,
+          tabsByProject: { ...s.tabsByProject, [projectId]: nextTabs },
+        };
+      }
+      const stored = s.tabsByProject[projectId];
+      if (!stored) return s;
+      return {
+        tabsByProject: {
+          ...s.tabsByProject,
+          [projectId]: stored.map((t) => (t.tabId === tabId ? updater(t) : t)),
+        },
+      };
+    });
+  };
+
+  const executeForTab = async (
+    projectId: string,
+    tabId: string,
+    fileId: string | null,
+    connectionId: string,
+    database: string | null,
+    sql: string
+  ) => {
+    const queryId = generateQueryId();
+    updateProjectTab(projectId, tabId, (t) => ({
+      ...t,
+      isExecuting: true,
+      activeQueryId: queryId,
+      pendingEdits: {},
     }));
+    set({ statusMessage: 'Executing query...' });
+
+    try {
+      const result = await api.executeQuery(projectId, connectionId, sql, fileId, database, queryId);
+      const target: ResultTarget = {
+        projectId,
+        connectionId,
+        database,
+        sql,
+        queryId: result.queryId,
+      };
+      updateProjectTab(projectId, tabId, (t) =>
+        t.activeQueryId === queryId
+          ? {
+              ...t,
+              isExecuting: false,
+              queryResult: result,
+              resultTarget: target,
+            }
+          : t
+      );
+      set({
+        statusMessage: result.error
+          ? `Query error (${result.durationMs} ms)`
+          : `${result.rows.length} rows in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
+      });
+    } catch (err) {
+      updateProjectTab(projectId, tabId, (t) =>
+        t.activeQueryId === queryId ? { ...t, isExecuting: false } : t
+      );
+      set({
+        statusMessage: `Execution failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   };
 
   return {
@@ -110,6 +209,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     activeProjectId: null,
     tabs: [],
     activeTabId: null,
+    tabsByProject: {},
+    activeTabIdByProject: {},
     databasesByConn: {},
     schemas: {},
     historyFileId: null,
@@ -143,38 +244,71 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     selectProject: async (projectId) => {
-      const project = get().projects.find((p) => p.id === projectId);
+      const state = get();
+      const project = state.projects.find((p) => p.id === projectId);
       if (!project) return;
+      if (state.activeProjectId === projectId && state.tabs.length > 0) return;
 
-      const defaultConn = project.connections[0] ?? null;
-      set({
-        activeProjectId: projectId,
-        tabs: [],
-        activeTabId: null,
-        databasesByConn: {},
-        schemas: {},
-      });
-
-      if (defaultConn) {
-        void get().loadDatabases(defaultConn.id);
-        void get().refreshSchema(defaultConn.id, false, defaultConn.database ?? null);
+      // Persist outgoing project's tabs so unsaved edits and scratch consoles are preserved
+      const nextTabsByProject = { ...state.tabsByProject };
+      const nextActiveByProject = { ...state.activeTabIdByProject };
+      if (state.activeProjectId) {
+        nextTabsByProject[state.activeProjectId] = state.tabs;
+        nextActiveByProject[state.activeProjectId] = state.activeTabId;
       }
 
-      if (project.files.length > 0) {
-        await get().openFile(projectId, project.files[0].id);
-      } else {
-        get().openScratchTab({
-          title: 'Console 1',
-          connectionId: defaultConn?.id ?? null,
-          database: defaultConn?.database ?? null,
-        });
+      const restoredTabs = nextTabsByProject[projectId];
+      const restoredActive = nextActiveByProject[projectId] ?? restoredTabs?.[0]?.tabId ?? null;
+
+      set({
+        activeProjectId: projectId,
+        tabs: restoredTabs ?? [],
+        activeTabId: restoredActive,
+        tabsByProject: nextTabsByProject,
+        activeTabIdByProject: nextActiveByProject,
+      });
+
+      const defaultConn = project.connections[0] ?? null;
+      if (defaultConn) {
+        if (!get().databasesByConn[defaultConn.id]) {
+          void get().loadDatabases(defaultConn.id);
+        }
+        if (!get().schemas[schemaCacheKey(defaultConn.id, defaultConn.database ?? null)]) {
+          void get().refreshSchema(defaultConn.id, false, defaultConn.database ?? null);
+        }
+      }
+
+      // Only open initial file/console if this project has never had tabs initialized yet
+      if (restoredTabs === undefined) {
+        if (project.files.length > 0) {
+          await get().openFile(projectId, project.files[0].id);
+        } else {
+          get().openScratchTab({
+            title: 'Console 1',
+            connectionId: defaultConn?.id ?? null,
+            database: defaultConn?.database ?? null,
+          });
+        }
       }
     },
 
+    removeProjectState: (projectId) => {
+      set((s) => {
+        const nextTabsByProject = { ...s.tabsByProject };
+        const nextActiveByProject = { ...s.activeTabIdByProject };
+        delete nextTabsByProject[projectId];
+        delete nextActiveByProject[projectId];
+        return {
+          tabsByProject: nextTabsByProject,
+          activeTabIdByProject: nextActiveByProject,
+        };
+      });
+    },
+
     openFile: async (projectId, fileId) => {
-      const existing = get().tabs.find((t) => t.fileId === fileId);
-      if (existing) {
-        set({ activeTabId: existing.tabId, statusMessage: `Switched to ${existing.title}` });
+      const existingNow = get().tabs.find((t) => t.fileId === fileId);
+      if (existingNow && get().activeProjectId === projectId) {
+        set({ activeTabId: existingNow.tabId, statusMessage: `Switched to ${existingNow.title}` });
         return;
       }
 
@@ -197,14 +331,40 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         isExecuting: false,
         activeQueryId: null,
         queryResult: null,
+        resultTarget: null,
         pendingEdits: {},
       };
 
-      set((s) => ({
-        tabs: [...s.tabs, tab],
-        activeTabId: tab.tabId,
-        statusMessage: `Opened ${res.file.displayName}`,
-      }));
+      // Deduplicate against latest state after async fetch completes
+      set((s) => {
+        if (s.activeProjectId !== projectId) {
+          const projTabs = s.tabsByProject[projectId] ?? [];
+          if (projTabs.some((t) => t.fileId === fileId)) return s;
+          const updated = [...projTabs, tab];
+          return {
+            tabsByProject: { ...s.tabsByProject, [projectId]: updated },
+            activeTabIdByProject: { ...s.activeTabIdByProject, [projectId]: tab.tabId },
+          };
+        }
+
+        const alreadyOpen = s.tabs.find((t) => t.fileId === fileId);
+        if (alreadyOpen) {
+          return {
+            activeTabId: alreadyOpen.tabId,
+            activeTabIdByProject: { ...s.activeTabIdByProject, [projectId]: alreadyOpen.tabId },
+            statusMessage: `Switched to ${alreadyOpen.title}`,
+          };
+        }
+
+        const nextTabs = [...s.tabs, tab];
+        return {
+          tabs: nextTabs,
+          activeTabId: tab.tabId,
+          tabsByProject: { ...s.tabsByProject, [projectId]: nextTabs },
+          activeTabIdByProject: { ...s.activeTabIdByProject, [projectId]: tab.tabId },
+          statusMessage: `Opened ${res.file.displayName}`,
+        };
+      });
 
       if (connId && !get().schemas[schemaCacheKey(connId, db)]) {
         void get().refreshSchema(connId, false, db);
@@ -231,34 +391,67 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         isExecuting: false,
         activeQueryId: null,
         queryResult: null,
+        resultTarget: null,
         pendingEdits: {},
       };
 
-      set((s) => ({
-        tabs: [...s.tabs, tab],
-        activeTabId: tab.tabId,
-        statusMessage: `Opened ${title}`,
-      }));
+      set((s) => {
+        const nextTabs = [...s.tabs, tab];
+        return {
+          tabs: nextTabs,
+          activeTabId: tab.tabId,
+          tabsByProject: s.activeProjectId
+            ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
+            : s.tabsByProject,
+          activeTabIdByProject: s.activeProjectId
+            ? { ...s.activeTabIdByProject, [s.activeProjectId]: tab.tabId }
+            : s.activeTabIdByProject,
+          statusMessage: `Opened ${title}`,
+        };
+      });
     },
 
-    closeTab: (tabId) => {
-      const { tabs, activeTabId } = get();
-      const target = tabs.find((t) => t.tabId === tabId);
+    closeTab: async (tabId) => {
+      const target = get().tabs.find((t) => t.tabId === tabId);
       if (!target) return;
-      if (target.isDirty && !window.confirm(`Close "${target.title}" with unsaved changes?`)) {
-        return;
+      if (target.isDirty) {
+        const ok = await confirmDialog({
+          title: 'Close Unsaved Tab?',
+          message: `"${target.title}" has unsaved changes. Closing it will discard those changes.`,
+          confirmLabel: 'Discard & Close',
+          destructive: true,
+        });
+        if (!ok) return;
       }
 
-      const idx = tabs.findIndex((t) => t.tabId === tabId);
-      const nextTabs = tabs.filter((t) => t.tabId !== tabId);
-      let nextActive = activeTabId;
-      if (activeTabId === tabId) {
-        nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)]?.tabId ?? null;
-      }
-      set({ tabs: nextTabs, activeTabId: nextActive });
+      set((s) => {
+        const idx = s.tabs.findIndex((t) => t.tabId === tabId);
+        if (idx < 0) return s;
+        const nextTabs = s.tabs.filter((t) => t.tabId !== tabId);
+        const nextActive =
+          s.activeTabId === tabId
+            ? (nextTabs[Math.min(idx, nextTabs.length - 1)]?.tabId ?? null)
+            : s.activeTabId;
+        return {
+          tabs: nextTabs,
+          activeTabId: nextActive,
+          tabsByProject: s.activeProjectId
+            ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
+            : s.tabsByProject,
+          activeTabIdByProject: s.activeProjectId
+            ? { ...s.activeTabIdByProject, [s.activeProjectId]: nextActive }
+            : s.activeTabIdByProject,
+        };
+      });
     },
 
-    setActiveTab: (tabId) => set({ activeTabId: tabId }),
+    setActiveTab: (tabId) =>
+      set((s) => ({
+        activeTabId: tabId,
+        activeTabIdByProject: s.activeProjectId
+          ? { ...s.activeTabIdByProject, [s.activeProjectId]: tabId }
+          : s.activeTabIdByProject,
+      })),
 
     createFile: async (displayName, folder, tags) => {
       const { activeProjectId, tabs, activeTabId } = get();
@@ -281,22 +474,44 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!activeProjectId) return;
       const updated = await api.updateSqlFileMeta(activeProjectId, fileId, meta);
       await get().reloadProjects();
-      set((s) => ({
-        tabs: s.tabs.map((t) => (t.fileId === fileId ? { ...t, title: updated.displayName } : t)),
-        statusMessage: `Updated "${updated.displayName}"`,
-      }));
+      set((s) => {
+        const nextTabs = s.tabs.map((t) => (t.fileId === fileId ? { ...t, title: updated.displayName } : t));
+        return {
+          tabs: nextTabs,
+          tabsByProject: { ...s.tabsByProject, [activeProjectId]: nextTabs },
+          statusMessage: `Updated "${updated.displayName}"`,
+        };
+      });
     },
 
     deleteFile: async (fileId, deleteFromDisk = false) => {
-      const { activeProjectId, tabs, activeTabId } = get();
+      const { activeProjectId } = get();
       if (!activeProjectId) return;
       await api.deleteSqlFile(activeProjectId, fileId, deleteFromDisk);
       await get().reloadProjects();
-      const nextTabs = tabs.filter((t) => t.fileId !== fileId);
-      const nextActive = nextTabs.some((t) => t.tabId === activeTabId)
-        ? activeTabId
-        : nextTabs[0]?.tabId ?? null;
-      set({ tabs: nextTabs, activeTabId: nextActive, statusMessage: 'Deleted SQL file' });
+
+      // Update against the latest tab state so concurrent typing in other tabs is preserved
+      set((s) => {
+        const nextProjTabs = (s.tabsByProject[activeProjectId] ?? []).filter((t) => t.fileId !== fileId);
+        const nextTabsByProject = { ...s.tabsByProject, [activeProjectId]: nextProjTabs };
+
+        if (s.activeProjectId !== activeProjectId) {
+          return { tabsByProject: nextTabsByProject, statusMessage: 'Deleted SQL file' };
+        }
+
+        const nextTabs = s.tabs.filter((t) => t.fileId !== fileId);
+        const nextActive = nextTabs.some((t) => t.tabId === s.activeTabId)
+          ? s.activeTabId
+          : (nextTabs[0]?.tabId ?? null);
+
+        return {
+          tabs: nextTabs,
+          activeTabId: nextActive,
+          tabsByProject: { ...nextTabsByProject, [activeProjectId]: nextTabs },
+          activeTabIdByProject: { ...s.activeTabIdByProject, [activeProjectId]: nextActive },
+          statusMessage: 'Deleted SQL file',
+        };
+      });
     },
 
     setActiveTabContent: (sql) => {
@@ -338,41 +553,60 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!activeProjectId || !tab) return;
 
-      // Saving a scratch console promotes it to a named SQL file in the project
+      // Saving a scratch console promotes it to a named SQL file in the project via in-app dialog
       if (!tab.fileId) {
-        const name = window.prompt('Save scratch console as named SQL file:', tab.title);
-        if (!name || !name.trim()) return;
+        const result = await promptDialog({
+          title: 'Save Scratch Console to Project',
+          fields: [
+            { key: 'name', label: 'Friendly Display Name', defaultValue: tab.title, required: true },
+            { key: 'folder', label: 'Folder (optional)', placeholder: 'e.g. reporting, migrations' },
+            { key: 'tags', label: 'Tags (optional, comma-separated)', placeholder: 'e.g. billing, prod' },
+          ],
+          confirmLabel: 'Save File',
+        });
+        if (!result) return;
+
+        const name = result.name.trim();
+        if (!name) return;
+        const tags = (result.tags ?? '')
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+
         const created = await api.createSqlFile(activeProjectId, {
-          displayName: name.trim(),
+          displayName: name,
           defaultConnectionId: tab.connectionId,
           defaultDatabase: tab.database,
           initialContent: tab.content,
+          folder: result.folder?.trim() || null,
+          tags,
         });
         await get().reloadProjects();
-        updateTab(tab.tabId, (t) => ({
+        updateProjectTab(activeProjectId, tab.tabId, (t) => ({
           ...t,
           fileId: created.file.id,
           title: created.file.displayName,
           relativePath: created.file.relativePath,
           savedContent: created.content,
-          isDirty: false,
+          isDirty: t.content !== created.content,
         }));
         set({ statusMessage: `Saved console as "${created.file.displayName}"` });
         return;
       }
 
-      const res = await api.saveSqlFile(activeProjectId, tab.fileId, tab.content, {
+      const contentToSave = tab.content;
+      const res = await api.saveSqlFile(activeProjectId, tab.fileId, contentToSave, {
         defaultConnectionId: tab.connectionId,
         defaultDatabase: tab.database,
         trigger,
         label,
       });
       await get().reloadProjects();
-      updateTab(tab.tabId, (t) => ({
+      updateProjectTab(activeProjectId, tab.tabId, (t) => ({
         ...t,
         title: res.file.displayName,
         savedContent: res.content,
-        isDirty: false,
+        isDirty: t.content !== res.content,
       }));
       set({ statusMessage: `Saved "${res.file.displayName}" (snapshot recorded)` });
     },
@@ -412,12 +646,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!activeProjectId) return;
       await api.deleteConnection(activeProjectId, connectionId);
       await get().reloadProjects();
-      set((s) => ({
-        tabs: s.tabs.map((t) =>
+      set((s) => {
+        const nextTabs = s.tabs.map((t) =>
           t.connectionId === connectionId ? { ...t, connectionId: null, database: null } : t
-        ),
-        statusMessage: 'Connection deleted',
-      }));
+        );
+        return {
+          tabs: nextTabs,
+          tabsByProject: { ...s.tabsByProject, [activeProjectId]: nextTabs },
+          statusMessage: 'Connection deleted',
+        };
+      });
     },
 
     deleteSshProfile: async (sshProfileId) => {
@@ -453,37 +691,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const sql = (sqlOverride ?? tab.content).trim();
       if (!sql) return;
 
-      const tabId = tab.tabId;
-      updateTab(tabId, (t) => ({ ...t, isExecuting: true, pendingEdits: {} }));
-      set({ statusMessage: 'Executing query...' });
+      await executeForTab(activeProjectId, tab.tabId, tab.fileId, connectionId, database, sql);
+    },
 
-      try {
-        const result = await api.executeQuery(activeProjectId, connectionId, sql, tab.fileId, database);
-        updateTab(tabId, (t) => ({
-          ...t,
-          isExecuting: false,
-          activeQueryId: result.queryId,
-          queryResult: result,
-        }));
-        set({
-          statusMessage: result.error
-            ? `Query error (${result.durationMs} ms)`
-            : `${result.rows.length} rows in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
-        });
-      } catch (err) {
-        updateTab(tabId, (t) => ({ ...t, isExecuting: false }));
-        set({
-          statusMessage: `Execution failed: ${err instanceof Error ? err.message : String(err)}`,
-        });
-      }
+    rerunTabQuery: async (projectId, tabId, target) => {
+      const state = get();
+      const tabList = state.activeProjectId === projectId ? state.tabs : (state.tabsByProject[projectId] ?? []);
+      const tab = tabList.find((t) => t.tabId === tabId);
+      if (!tab) return;
+      await executeForTab(projectId, tabId, tab.fileId, target.connectionId, target.database, target.sql);
     },
 
     cancelActiveQuery: async () => {
       const tab = get().tabs.find((t) => t.tabId === get().activeTabId);
-      if (!tab?.activeQueryId) return;
+      if (!tab?.activeQueryId || !tab.isExecuting) return;
+      set({ statusMessage: 'Cancelling query…' });
       await api.cancelQuery(tab.activeQueryId);
-      updateTab(tab.tabId, (t) => ({ ...t, isExecuting: false }));
-      set({ statusMessage: 'Cancel requested' });
+      // Keep isExecuting=true until executeForTab resolves so the UI reflects real completion
     },
 
     stageCellEdit: (rowIndex, columnName, originalValue, newValue) => {
@@ -505,6 +729,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { activeTabId } = get();
       if (!activeTabId) return;
       updateTab(activeTabId, (t) => ({ ...t, pendingEdits: {} }));
+    },
+
+    clearPendingEditsForTab: (projectId, tabId, expectedQueryId) => {
+      updateProjectTab(projectId, tabId, (t) => {
+        if (expectedQueryId && t.resultTarget?.queryId !== expectedQueryId) return t;
+        return { ...t, pendingEdits: {} };
+      });
     },
 
     openHistoryModal: (fileId) => set({ historyFileId: fileId }),

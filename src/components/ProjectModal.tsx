@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { FolderOpen, FolderPlus, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { confirmDialog } from '../store/useDialogStore';
 import { isTauriRuntime, pickDirectory } from '../utils/nativeDialogs';
 
 export function ProjectModal() {
@@ -12,6 +13,7 @@ export function ProjectModal() {
     setShowProjectModal,
     reloadProjects,
     selectProject,
+    removeProjectState,
     setStatusMessage,
   } = useWorkspaceStore();
 
@@ -57,10 +59,15 @@ export function ProjectModal() {
   };
 
   const handleRemove = async (projectId: string, projectName: string) => {
-    if (!window.confirm(`Remove "${projectName}" from DB Explorer? (Your .sql files on disk will NOT be deleted.)`)) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: 'Unregister Project',
+      message: `Remove "${projectName}" from DB Explorer? Your .sql files on disk will NOT be deleted.`,
+      confirmLabel: 'Remove',
+      destructive: true,
+    });
+    if (!ok) return;
     await api.deleteProject(projectId);
+    removeProjectState(projectId);
     const remaining = await reloadProjects();
     if (activeProjectId === projectId && remaining.length > 0) {
       await selectProject(remaining[0].id);

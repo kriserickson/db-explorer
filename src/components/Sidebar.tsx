@@ -18,6 +18,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { schemaCacheKey, useWorkspaceStore } from '../store/useWorkspaceStore';
+import { confirmDialog, promptDialog } from '../store/useDialogStore';
+import { buildPreviewTableSql } from '../utils/sqlFormatting';
 
 interface SidebarProps {
   width: number;
@@ -76,40 +78,64 @@ export function Sidebar({ width }: SidebarProps) {
   }, [activeProject, fileFilter]);
 
   const handleNewFile = async () => {
-    const name = window.prompt('Friendly name for new SQL file:', 'New Query');
-    if (!name?.trim()) return;
-    const folder = window.prompt('Optional folder (e.g. reporting, migrations) — leave blank for root:', '');
-    const tagsRaw = window.prompt('Optional comma-separated tags (e.g. billing, prod):', '');
-    const tags = tagsRaw
-      ? tagsRaw
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean)
-      : [];
-    await createFile(name.trim(), folder?.trim() || null, tags);
+    const res = await promptDialog({
+      title: 'New Named SQL File',
+      fields: [
+        { key: 'name', label: 'Friendly Display Name', defaultValue: 'New Query', required: true },
+        { key: 'folder', label: 'Folder (optional)', placeholder: 'e.g. reporting, migrations' },
+        { key: 'tags', label: 'Tags (optional, comma-separated)', placeholder: 'e.g. billing, prod' },
+      ],
+      confirmLabel: 'Create File',
+    });
+    if (!res?.name.trim()) return;
+    const tags = (res.tags ?? '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    await createFile(res.name.trim(), res.folder?.trim() || null, tags);
   };
 
   const handleEditFileMeta = async (fileId: string) => {
     const file = activeProject?.files.find((f) => f.id === fileId);
     if (!file) return;
-    const displayName = window.prompt('Friendly display name:', file.displayName);
-    if (displayName === null) return;
-    const folder = window.prompt('Folder (leave blank for root):', file.folder ?? '');
-    if (folder === null) return;
-    const tagsRaw = window.prompt('Comma-separated tags:', file.tags.join(', '));
-    if (tagsRaw === null) return;
-    const tags = tagsRaw
+    const res = await promptDialog({
+      title: 'Edit SQL File Details',
+      fields: [
+        { key: 'name', label: 'Friendly Display Name', defaultValue: file.displayName, required: true },
+        { key: 'folder', label: 'Folder (leave blank for root)', defaultValue: file.folder ?? '' },
+        { key: 'tags', label: 'Tags (comma-separated)', defaultValue: file.tags.join(', ') },
+      ],
+      confirmLabel: 'Save Changes',
+    });
+    if (!res) return;
+    const tags = (res.tags ?? '')
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean);
-    await updateFileMeta(file.id, { displayName: displayName.trim() || file.displayName, folder: folder.trim(), tags });
+    await updateFileMeta(file.id, {
+      displayName: res.name.trim() || file.displayName,
+      folder: (res.folder ?? '').trim(),
+      tags,
+    });
   };
 
   const handleDeleteFile = async (fileId: string) => {
     const file = activeProject?.files.find((f) => f.id === fileId);
     if (!file) return;
-    if (!window.confirm(`Remove "${file.displayName}" from this project?`)) return;
-    const deleteDisk = window.confirm(`Also delete "${file.relativePath}" from disk?`);
+    const remove = await confirmDialog({
+      title: 'Delete SQL File',
+      message: `Remove "${file.displayName}" from this project?`,
+      confirmLabel: 'Remove',
+      destructive: true,
+    });
+    if (!remove) return;
+    const deleteDisk = await confirmDialog({
+      title: 'Delete File From Disk?',
+      message: `Also permanently delete "${file.relativePath}" from disk?`,
+      confirmLabel: 'Delete From Disk',
+      cancelLabel: 'Keep File on Disk',
+      destructive: true,
+    });
     await deleteFile(fileId, deleteDisk);
   };
 
@@ -305,9 +331,15 @@ export function Sidebar({ width }: SidebarProps) {
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (window.confirm(`Delete connection "${conn.name}"?`)) {
-                          void deleteConnection(conn.id);
-                        }
+                        void (async () => {
+                          const ok = await confirmDialog({
+                            title: 'Delete Connection',
+                            message: `Delete connection "${conn.name}"?`,
+                            confirmLabel: 'Delete',
+                            destructive: true,
+                          });
+                          if (ok) await deleteConnection(conn.id);
+                        })();
                       }}
                       className="rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-700 hover:text-red-400 group-hover:opacity-100"
                       title="Delete connection"
@@ -371,12 +403,7 @@ export function Sidebar({ width }: SidebarProps) {
                                   <div
                                     className="flex cursor-pointer items-center justify-between rounded px-1.5 py-1 text-zinc-300 hover:bg-zinc-800/60"
                                     onDoubleClick={() => {
-                                      const sql =
-                                        conn.kind === 'SqlServer'
-                                          ? `SELECT TOP 100 * FROM [${obj.schema}].[${obj.name}];`
-                                          : conn.kind === 'Firebird'
-                                            ? `SELECT FIRST 100 * FROM "${obj.name}";`
-                                            : `SELECT * FROM ${obj.name} LIMIT 100;`;
+                                      const sql = buildPreviewTableSql(conn.kind, obj.schema, obj.name);
                                       openScratchTab({
                                         title: obj.name,
                                         content: sql,

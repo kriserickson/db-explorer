@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Database, FileCode2, FolderPlus, KeyRound, Plus, Search, Table2, Terminal } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { promptDialog } from '../store/useDialogStore';
+import { buildPreviewTableSql } from '../utils/sqlFormatting';
 
 interface PaletteItem {
   id: string;
@@ -74,12 +76,7 @@ export function CommandPalette() {
           subtitle: `${schema.databaseName} · ${obj.schema} (${obj.objectType}, ${obj.columns.length} cols)`,
           icon: 'table',
           run: () => {
-            const sql =
-              schema.kind === 'SqlServer'
-                ? `SELECT TOP 100 * FROM [${obj.schema}].[${obj.name}];`
-                : schema.kind === 'Firebird'
-                  ? `SELECT FIRST 100 * FROM "${obj.name}";`
-                  : `SELECT * FROM ${obj.name} LIMIT 100;`;
+            const sql = buildPreviewTableSql(schema.kind, obj.schema, obj.name);
             openScratchTab({
               title: obj.name,
               content: sql,
@@ -108,8 +105,23 @@ export function CommandPalette() {
         subtitle: 'Create a tracked .sql file in the current project',
         icon: 'action',
         run: () => {
-          const name = window.prompt('Friendly name for new SQL file:', 'New Query');
-          if (name?.trim()) void createFile(name.trim());
+          void (async () => {
+            const res = await promptDialog({
+              title: 'New Named SQL File',
+              fields: [
+                { key: 'name', label: 'Friendly Display Name', defaultValue: 'New Query', required: true },
+                { key: 'folder', label: 'Folder (optional)', placeholder: 'e.g. reporting' },
+                { key: 'tags', label: 'Tags (optional, comma-separated)', placeholder: 'e.g. prod, billing' },
+              ],
+              confirmLabel: 'Create File',
+            });
+            if (!res?.name.trim()) return;
+            const tags = (res.tags ?? '')
+              .split(',')
+              .map((t) => t.trim())
+              .filter(Boolean);
+            await createFile(res.name.trim(), res.folder?.trim() || null, tags);
+          })();
         },
       },
       {

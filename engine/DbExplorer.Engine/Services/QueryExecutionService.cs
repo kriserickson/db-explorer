@@ -112,24 +112,46 @@ public sealed class QueryExecutionService
         }
     }
 
-    public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct, string? databaseOverride = null)
+    public static string? ResolveEffectiveDatabase(ConnectionConfig config, string? databaseOverride)
     {
-        if (!forceRefresh)
+        if (!string.IsNullOrWhiteSpace(databaseOverride))
         {
-            var cached = _appDb.GetCachedSchema(connectionId, databaseOverride);
-            if (cached is not null) return cached;
+            return config.Kind is DatabaseKind.Sqlite or DatabaseKind.Firebird
+                ? Path.GetFileName(databaseOverride)
+                : databaseOverride.Trim();
         }
 
+        return config.Kind switch
+        {
+            DatabaseKind.SqlServer => string.IsNullOrWhiteSpace(config.Database) ? "master" : config.Database.Trim(),
+            DatabaseKind.Postgres => string.IsNullOrWhiteSpace(config.Database) ? "postgres" : config.Database.Trim(),
+            DatabaseKind.MySql => string.IsNullOrWhiteSpace(config.Database) ? null : config.Database.Trim(),
+            DatabaseKind.Sqlite => Path.GetFileName(config.FilePath ?? config.Database ?? "sqlite"),
+            DatabaseKind.Firebird => Path.GetFileName(config.FilePath ?? config.Database ?? "firebird"),
+            _ => config.Database
+        };
+    }
+
+    public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct, string? databaseOverride = null)
+    {
         var project = _projects.GetProject(projectId);
         var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
             ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
+
+        var effectiveDb = ResolveEffectiveDatabase(config, databaseOverride);
+
+        if (!forceRefresh)
+        {
+            var cached = _appDb.GetCachedSchema(connectionId, effectiveDb);
+            if (cached is not null) return cached;
+        }
 
         var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct, databaseOverride);
         using (tunnel)
         await using (conn)
         {
             var schema = await provider.IntrospectSchemaAsync(conn, config, ct);
-            _appDb.SaveSchemaCache(schema, databaseOverride ?? schema.DatabaseName);
+            _appDb.SaveSchemaCache(schema, effectiveDb ?? schema.DatabaseName);
             return schema;
         }
     }
@@ -146,14 +168,15 @@ public sealed class QueryExecutionService
             _appDb.RecordFileSnapshot(req.ProjectId, req.FileId, req.Sql, "execute");
         }
 
-        var queryId = $"q_{Guid.NewGuid():N}";
+        var queryId = string.IsNullOrWhiteSpace(req.QueryId) ? $"q_{Guid.NewGuid():N}" : req.QueryId;
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(httpCt);
         _activeQueries[queryId] = linkedCts;
         var sw = Stopwatch.StartNew();
 
         try
         {
-            var cachedSchema = _appDb.GetCachedSchema(config.Id, req.Database);
+            var effectiveDb = ResolveEffectiveDatabase(config, req.Database);
+            var cachedSchema = _appDb.GetCachedSchema(config.Id, effectiveDb);
             var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, linkedCts.Token, req.Database);
             using (tunnel)
             await using (conn)
@@ -163,7 +186,7 @@ public sealed class QueryExecutionService
                     try
                     {
                         cachedSchema = await provider.IntrospectSchemaAsync(conn, config, linkedCts.Token);
-                        _appDb.SaveSchemaCache(cachedSchema, req.Database ?? cachedSchema.DatabaseName);
+                        _appDb.SaveSchemaCache(cachedSchema, effectiveDb ?? cachedSchema.DatabaseName);
                     }
                     catch { /* Schema cache warm-up is best-effort */ }
                 }
