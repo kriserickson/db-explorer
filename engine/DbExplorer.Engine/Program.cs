@@ -145,8 +145,8 @@ api.MapPost("/projects/{projectId}/files/{fileId}/checkpoints", (string projectI
 });
 api.MapDelete("/projects/{projectId}/files/{fileId}/history/prune", (string projectId, string fileId, int? keep, AppDatabase db)
     => Results.Ok(db.PruneFileHistory(projectId, fileId, keep ?? 50)));
-api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (string projectId, string fileId, long historyId, ProjectService svc)
-    => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId)));
+api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (string projectId, string fileId, long historyId, RevertSqlFileRequest? req, ProjectService svc)
+    => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId, req?.CurrentBufferContent)));
 
 // Connections, SSH Profiles, Multi-DB Listing & Schema
 api.MapPost("/projects/{projectId}/connections", (string projectId, UpsertConnectionRequest req, ProjectService svc)

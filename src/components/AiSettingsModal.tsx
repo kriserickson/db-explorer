@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { KeyRound, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react';
+import { AlertTriangle, KeyRound, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
@@ -36,13 +36,24 @@ const PRESETS: Record<string, { label: string; baseUrl: string; model: string; n
   },
 };
 
+function normalizeOrigin(url: string): string | null {
+  try {
+    return new URL(url.trim()).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 export function AiSettingsModal() {
-  const { showAiSettingsModal, setShowAiSettingsModal, setStatusMessage } = useWorkspaceStore();
+  const { showAiSettingsModal, setShowAiSettingsModal, setAiEndpointScopeKey, setStatusMessage } =
+    useWorkspaceStore();
 
   const [provider, setProvider] = useState('openai');
   const [baseUrl, setBaseUrl] = useState(PRESETS.openai.baseUrl);
   const [model, setModel] = useState(PRESETS.openai.model);
   const [hasApiKey, setHasApiKey] = useState(false);
+  const [boundProvider, setBoundProvider] = useState('openai');
+  const [boundOrigin, setBoundOrigin] = useState<string | null>(normalizeOrigin(PRESETS.openai.baseUrl));
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -55,10 +66,13 @@ export function AiSettingsModal() {
       try {
         const res = await api.getAiSettings();
         const p = res.provider || 'openai';
+        const effectiveUrl = res.baseUrl ?? PRESETS[p]?.baseUrl ?? '';
         setProvider(p);
-        setBaseUrl(res.baseUrl ?? PRESETS[p]?.baseUrl ?? '');
+        setBaseUrl(effectiveUrl);
         setModel(res.model ?? PRESETS[p]?.model ?? '');
         setHasApiKey(res.hasApiKey);
+        setBoundProvider(p);
+        setBoundOrigin(res.boundOrigin ?? normalizeOrigin(effectiveUrl));
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -76,6 +90,10 @@ export function AiSettingsModal() {
     }
   };
 
+  const currentOrigin = normalizeOrigin(baseUrl);
+  const destinationChanged =
+    hasApiKey && (provider !== boundProvider || (boundOrigin !== null && currentOrigin !== boundOrigin));
+
   const handleSave = async (clearApiKey = false) => {
     setSaving(true);
     setError(null);
@@ -88,7 +106,10 @@ export function AiSettingsModal() {
         clearApiKey,
       });
       setHasApiKey(saved.hasApiKey);
+      setBoundProvider(saved.provider);
+      setBoundOrigin(saved.boundOrigin ?? normalizeOrigin(saved.baseUrl ?? ''));
       setApiKeyInput('');
+      setAiEndpointScopeKey(`${saved.provider}::${saved.boundOrigin ?? saved.baseUrl ?? ''}`);
       setStatusMessage(
         clearApiKey
           ? 'Cleared saved AI API key from encrypted vault'
@@ -170,25 +191,37 @@ export function AiSettingsModal() {
                 <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
                 API Key {preset.needsKey ? '' : '(optional)'}
               </span>
-              {hasApiKey ? (
+              {hasApiKey && !destinationChanged ? (
                 <span className="flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
                   <ShieldCheck className="h-3 w-3" />
-                  Encrypted in Vault
+                  Encrypted for {boundOrigin ?? boundProvider}
                 </span>
               ) : (
-                <span className="text-[10px] text-zinc-500">Not stored</span>
+                <span className="text-[10px] text-zinc-500">Not stored for this endpoint</span>
               )}
             </div>
+
+            {destinationChanged && !apiKeyInput.trim() && (
+              <div className="mb-2 flex items-start gap-1.5 rounded border border-amber-800/60 bg-amber-950/30 p-2 text-[11px] text-amber-200">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>
+                  Destination changed from <code>{boundProvider}</code> (<code>{boundOrigin}</code>). Saving without a
+                  new key clears the previous credential so it is never sent to a different endpoint.
+                </span>
+              </div>
+            )}
 
             <input
               type="password"
               className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
-              placeholder={hasApiKey ? 'Leave blank to keep existing key…' : 'Paste API key…'}
+              placeholder={
+                hasApiKey && !destinationChanged ? 'Leave blank to keep existing key…' : 'Paste API key (optional for Ollama/Custom)…'
+              }
               value={apiKeyInput}
               onChange={(e) => setApiKeyInput(e.target.value)}
             />
 
-            {hasApiKey && (
+            {hasApiKey && !destinationChanged && (
               <button
                 type="button"
                 disabled={saving}

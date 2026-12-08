@@ -328,9 +328,32 @@ public sealed class AppDatabase
         return new PruneHistoryResponse(deleted, remaining);
     }
 
-    private sealed record StoredAiSettingsRecord(string Provider, string? BaseUrl, string? Model, string? ApiKeySecretRef);
+    private sealed record StoredAiSettingsRecord(
+        string Provider,
+        string? BaseUrl,
+        string? Model,
+        string? ApiKeySecretRef,
+        string? BoundOrigin = null
+    );
 
-    public (AiSettingsResponse Public, string? DecryptedApiKey) GetAiSettingsWithKey()
+    public static string? NormalizeOrigin(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        return Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
+            ? uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant()
+            : null;
+    }
+
+    public static string DefaultBaseUrlForProvider(string provider) => provider.Trim().ToLowerInvariant() switch
+    {
+        "anthropic" => "https://api.anthropic.com/v1",
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "ollama" => "http://localhost:11434/v1",
+        "custom" => string.Empty,
+        _ => "https://api.openai.com/v1"
+    };
+
+    public (AiSettingsResponse Public, string? DecryptedApiKey, string? BoundProvider, string? BoundOrigin) GetAiSettingsWithKey()
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
@@ -338,24 +361,32 @@ public sealed class AppDatabase
         var json = cmd.ExecuteScalar() as string;
         if (string.IsNullOrWhiteSpace(json))
         {
-            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false), null);
+            var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false, defaultOrigin), null, "openai", defaultOrigin);
         }
 
         var stored = JsonSerializer.Deserialize<StoredAiSettingsRecord>(json);
         if (stored is null)
         {
-            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false), null);
+            var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false, defaultOrigin), null, "openai", defaultOrigin);
         }
 
+        var effectiveOrigin = stored.BoundOrigin ?? NormalizeOrigin(stored.BaseUrl ?? DefaultBaseUrlForProvider(stored.Provider));
         var key = GetSecret(stored.ApiKeySecretRef);
         var hasKey = !string.IsNullOrWhiteSpace(key);
-        return (new AiSettingsResponse(stored.Provider, stored.BaseUrl, stored.Model, hasKey), key);
+        return (
+            new AiSettingsResponse(stored.Provider, stored.BaseUrl, stored.Model, hasKey, effectiveOrigin),
+            key,
+            stored.Provider,
+            effectiveOrigin
+        );
     }
 
     public AiSettingsResponse SaveAiSettings(UpdateAiSettingsRequest req)
     {
         using var conn = Open();
-        string? existingSecretRef = null;
+        StoredAiSettingsRecord? existing = null;
 
         using (var readCmd = conn.CreateCommand())
         {
@@ -363,26 +394,54 @@ public sealed class AppDatabase
             var existingJson = readCmd.ExecuteScalar() as string;
             if (!string.IsNullOrWhiteSpace(existingJson))
             {
-                existingSecretRef = JsonSerializer.Deserialize<StoredAiSettingsRecord>(existingJson)?.ApiKeySecretRef;
+                existing = JsonSerializer.Deserialize<StoredAiSettingsRecord>(existingJson);
             }
         }
 
-        var nextSecretRef = existingSecretRef;
+        var nextProvider = string.IsNullOrWhiteSpace(req.Provider) ? "openai" : req.Provider.Trim().ToLowerInvariant();
+        var nextBaseUrl = string.IsNullOrWhiteSpace(req.BaseUrl) ? null : req.BaseUrl.Trim();
+        var nextOrigin = NormalizeOrigin(nextBaseUrl ?? DefaultBaseUrlForProvider(nextProvider));
+        var existingOrigin = existing is null
+            ? null
+            : existing.BoundOrigin ?? NormalizeOrigin(existing.BaseUrl ?? DefaultBaseUrlForProvider(existing.Provider));
+
+        var destinationChanged = existing is not null && (
+            !string.Equals(existing.Provider, nextProvider, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(existingOrigin, nextOrigin, StringComparison.OrdinalIgnoreCase)
+        );
+
+        string? nextSecretRef = existing?.ApiKeySecretRef;
         if (req.ClearApiKey)
         {
-            DeleteSecret(existingSecretRef);
+            DeleteSecret(existing?.ApiKeySecretRef);
             nextSecretRef = null;
         }
         else if (!string.IsNullOrWhiteSpace(req.ApiKey))
         {
-            nextSecretRef = SaveSecret(existingSecretRef, req.ApiKey.Trim());
+            // Store the newly provided key bound to the new provider + origin
+            if (destinationChanged)
+            {
+                DeleteSecret(existing?.ApiKeySecretRef);
+                nextSecretRef = SaveSecret(null, req.ApiKey.Trim());
+            }
+            else
+            {
+                nextSecretRef = SaveSecret(existing?.ApiKeySecretRef, req.ApiKey.Trim());
+            }
+        }
+        else if (destinationChanged)
+        {
+            // Never carry an existing secret across a provider or endpoint origin change
+            DeleteSecret(existing?.ApiKeySecretRef);
+            nextSecretRef = null;
         }
 
         var record = new StoredAiSettingsRecord(
-            string.IsNullOrWhiteSpace(req.Provider) ? "openai" : req.Provider.Trim().ToLowerInvariant(),
-            string.IsNullOrWhiteSpace(req.BaseUrl) ? null : req.BaseUrl.Trim(),
+            nextProvider,
+            nextBaseUrl,
             string.IsNullOrWhiteSpace(req.Model) ? null : req.Model.Trim(),
-            nextSecretRef
+            nextSecretRef,
+            nextOrigin
         );
 
         using var writeCmd = conn.CreateCommand();
@@ -398,7 +457,7 @@ public sealed class AppDatabase
         writeCmd.ExecuteNonQuery();
 
         var hasKey = !string.IsNullOrWhiteSpace(nextSecretRef) && !string.IsNullOrWhiteSpace(GetSecret(nextSecretRef));
-        return new AiSettingsResponse(record.Provider, record.BaseUrl, record.Model, hasKey);
+        return new AiSettingsResponse(record.Provider, record.BaseUrl, record.Model, hasKey, record.BoundOrigin);
     }
 
     public FileHistoryDetail? GetFileHistoryDetail(long historyId)

@@ -221,7 +221,7 @@ public sealed partial class ProjectService
         }
     }
 
-    public SqlFileContentResponse RevertSqlFile(string projectId, string fileId, long historyId)
+    public SqlFileContentResponse RevertSqlFile(string projectId, string fileId, long historyId, string? currentBufferContent = null)
     {
         var detail = _appDb.GetFileHistoryDetail(historyId)
             ?? throw new KeyNotFoundException($"History snapshot '{historyId}' not found.");
@@ -229,6 +229,15 @@ public sealed partial class ProjectService
         {
             throw new InvalidOperationException("History snapshot does not belong to the requested file.");
         }
+
+        // Capture the live editor buffer (or current disk content) BEFORE reverting so undo always restores pre-revert work
+        var preRevertContent = currentBufferContent;
+        if (preRevertContent is null)
+        {
+            var currentFile = GetSqlFile(projectId, fileId);
+            preRevertContent = currentFile.Content;
+        }
+        _appDb.RecordFileSnapshot(projectId, fileId, preRevertContent, "pre_revert", $"Before revert to #{historyId}");
 
         return UpdateSqlFile(projectId, fileId, new UpdateSqlFileRequest(
             detail.Content,

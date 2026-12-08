@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { DiffEditor } from '@monaco-editor/react';
 import { BookmarkPlus, ExternalLink, History, RotateCcw, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
@@ -18,17 +18,26 @@ export function FileHistoryModal() {
 
   const [items, setItems] = useState<FileHistoryItem[]>([]);
   const [leftId, setLeftId] = useState<number | null>(null);
+  const [loadedLeft, setLoadedLeft] = useState<{ id: number; content: string } | null>(null);
   const [rightTarget, setRightTarget] = useState<'current' | number>('current');
-  const [leftContent, setLeftContent] = useState<string>('');
-  const [rightContent, setRightContent] = useState<string>('');
+  const [loadedRight, setLoadedRight] = useState<{ target: 'current' | number; content: string } | null>(null);
   const [currentContent, setCurrentContent] = useState<string>('');
-  const [loading, setLoading] = useState(false);
+  const [loadingList, setLoadingList] = useState(false);
+
+  // Monotonic sequence counters prevent out-of-order fetch responses from showing stale revisions
+  const loadListSeq = useRef(0);
+  const leftReqSeq = useRef(0);
+  const rightReqSeq = useRef(0);
 
   const openTabForFile = tabs.find((t) => t.fileId === historyFileId) ?? null;
 
   const loadHistory = async () => {
     if (!activeProjectId || !historyFileId) return;
-    setLoading(true);
+    const seq = ++loadListSeq.current;
+    setLoadingList(true);
+    setLoadedLeft(null);
+    setLoadedRight(null);
+
     try {
       const [history, fileRes] = await Promise.all([
         api.listFileHistory(activeProjectId, historyFileId),
@@ -36,22 +45,29 @@ export function FileHistoryModal() {
           ? Promise.resolve({ content: openTabForFile.content })
           : api.getSqlFile(activeProjectId, historyFileId),
       ]);
+      if (seq !== loadListSeq.current) return;
+
       setItems(history);
       setCurrentContent(fileRes.content);
       setRightTarget('current');
-      setRightContent(fileRes.content);
+      setLoadedRight({ target: 'current', content: fileRes.content });
 
       if (history.length > 0) {
         const initial = history.length > 1 ? history[1].id : history[0].id;
         setLeftId(initial);
+        const lSeq = ++leftReqSeq.current;
         const detail = await api.getHistoryDetail(initial);
-        setLeftContent(detail.content);
+        if (seq === loadListSeq.current && lSeq === leftReqSeq.current) {
+          setLoadedLeft({ id: initial, content: detail.content });
+        }
       } else {
         setLeftId(null);
-        setLeftContent('');
+        setLoadedLeft(null);
       }
     } finally {
-      setLoading(false);
+      if (seq === loadListSeq.current) {
+        setLoadingList(false);
+      }
     }
   };
 
@@ -62,34 +78,47 @@ export function FileHistoryModal() {
 
   if (!historyFileId || !activeProjectId) return null;
 
+  const leftReady = leftId !== null && loadedLeft !== null && loadedLeft.id === leftId;
+  const rightReady = loadedRight !== null && loadedRight.target === rightTarget;
+
   const handleSelectLeft = async (id: number) => {
     setLeftId(id);
+    const seq = ++leftReqSeq.current;
     const detail = await api.getHistoryDetail(id);
-    setLeftContent(detail.content);
+    if (seq === leftReqSeq.current) {
+      setLoadedLeft({ id, content: detail.content });
+    }
   };
 
   const handleSelectRight = async (val: string) => {
     if (val === 'current') {
+      rightReqSeq.current++;
       setRightTarget('current');
-      setRightContent(currentContent);
+      setLoadedRight({ target: 'current', content: currentContent });
       return;
     }
     const id = Number(val);
     setRightTarget(id);
+    const seq = ++rightReqSeq.current;
     const detail = await api.getHistoryDetail(id);
-    setRightContent(detail.content);
+    if (seq === rightReqSeq.current) {
+      setLoadedRight({ target: id, content: detail.content });
+    }
   };
 
   const handleRevert = async () => {
-    if (!leftId) return;
+    if (!leftReady || !leftId) return;
     const ok = await confirmDialog({
       title: 'Revert File to Snapshot?',
-      message: `Replace the current file with snapshot #${leftId}? (A revert snapshot will also be recorded so you can undo.)`,
+      message: `Replace the current file with snapshot #${leftId}? Your current editor buffer will be saved as a pre-revert snapshot first so you can undo.`,
       confirmLabel: 'Revert File',
     });
     if (!ok) return;
 
-    const reverted = await api.revertSqlFile(activeProjectId, historyFileId, leftId);
+    // Pass the live editor buffer so dirty unsaved edits are captured in the pre_revert undo snapshot
+    const liveBuffer =
+      useWorkspaceStore.getState().tabs.find((t) => t.fileId === historyFileId)?.content ?? currentContent;
+    const reverted = await api.revertSqlFile(activeProjectId, historyFileId, leftId, liveBuffer);
     useWorkspaceStore.setState((s) => {
       const nextTabs = s.tabs.map((t) =>
         t.fileId === historyFileId
@@ -103,19 +132,19 @@ export function FileHistoryModal() {
           : s.tabsByProject,
       };
     });
-    setStatusMessage(`Reverted SQL file to snapshot #${leftId}`);
+    setStatusMessage(`Reverted SQL file to snapshot #${leftId} (pre-revert backup saved)`);
     openHistoryModal(null);
   };
 
   const handleRestoreAsNewTab = () => {
-    if (!leftId) return;
+    if (!leftReady || !loadedLeft) return;
     openScratchTab({
-      title: `${openTabForFile?.title ?? 'History'} (#${leftId})`,
-      content: leftContent,
+      title: `${openTabForFile?.title ?? 'History'} (#${loadedLeft.id})`,
+      content: loadedLeft.content,
       connectionId: openTabForFile?.connectionId ?? null,
       database: openTabForFile?.database ?? null,
     });
-    setStatusMessage(`Opened snapshot #${leftId} in a new scratch tab`);
+    setStatusMessage(`Opened snapshot #${loadedLeft.id} in a new scratch tab`);
     openHistoryModal(null);
   };
 
@@ -166,7 +195,7 @@ export function FileHistoryModal() {
             </button>
             <button
               onClick={handleRestoreAsNewTab}
-              disabled={!leftId}
+              disabled={!leftReady}
               className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
               title="Open the selected snapshot in a new scratch tab without touching this file"
             >
@@ -175,7 +204,7 @@ export function FileHistoryModal() {
             </button>
             <button
               onClick={() => void handleRevert()}
-              disabled={!leftId}
+              disabled={!leftReady}
               className="flex items-center gap-1.5 rounded bg-sky-600 px-3 py-1 font-medium text-white hover:bg-sky-500 disabled:opacity-40"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -200,8 +229,8 @@ export function FileHistoryModal() {
         <div className="flex min-h-0 flex-1">
           {/* Snapshot List */}
           <div className="w-76 shrink-0 overflow-y-auto border-r border-zinc-800 bg-zinc-900/50 p-2 text-xs">
-            {loading && <div className="p-2 text-zinc-500">Loading snapshots…</div>}
-            {!loading && items.length === 0 && <div className="p-2 text-zinc-500">No history recorded yet.</div>}
+            {loadingList && <div className="p-2 text-zinc-500">Loading snapshots…</div>}
+            {!loadingList && items.length === 0 && <div className="p-2 text-zinc-500">No history recorded yet.</div>}
             {items.map((item) => {
               const isCheckpoint = item.trigger === 'checkpoint';
               return (
@@ -238,7 +267,10 @@ export function FileHistoryModal() {
           {/* Side-by-side Diff with Compare-Any-Two Selector */}
           <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/40 px-4 py-1.5 text-[11px] text-zinc-400">
-              <span>Left: Snapshot {leftId ? `#${leftId}` : '—'}</span>
+              <span>
+                Left: Snapshot {leftId ? `#${leftId}` : '—'}
+                {leftId !== null && !leftReady ? ' (loading…)' : ''}
+              </span>
               <div className="flex items-center gap-2">
                 <span>Right (Compare against):</span>
                 <select
@@ -253,22 +285,29 @@ export function FileHistoryModal() {
                     </option>
                   ))}
                 </select>
+                {!rightReady && <span className="text-zinc-500">(loading…)</span>}
               </div>
             </div>
             <div className="min-h-0 flex-1">
-              <DiffEditor
-                height="100%"
-                language="sql"
-                theme="vs-dark"
-                original={leftContent}
-                modified={rightContent}
-                options={{
-                  readOnly: true,
-                  renderSideBySide: true,
-                  minimap: { enabled: false },
-                  fontSize: 13,
-                }}
-              />
+              {leftReady && rightReady ? (
+                <DiffEditor
+                  height="100%"
+                  language="sql"
+                  theme="vs-dark"
+                  original={loadedLeft.content}
+                  modified={loadedRight.content}
+                  options={{
+                    readOnly: true,
+                    renderSideBySide: true,
+                    minimap: { enabled: false },
+                    fontSize: 13,
+                  }}
+                />
+              ) : (
+                <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+                  Loading revision diff…
+                </div>
+              )}
             </div>
           </div>
         </div>

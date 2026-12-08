@@ -219,6 +219,7 @@ export interface AiSettingsResponse {
   baseUrl?: string | null;
   model?: string | null;
   hasApiKey: boolean;
+  boundOrigin?: string | null;
 }
 
 export interface UpdateAiSettingsRequest {
@@ -241,6 +242,7 @@ export interface AiSamplingApprovalRequest {
   reason: string;
   connectionId: string;
   database?: string | null;
+  targetSummary: string;
 }
 
 export interface AiApprovalResultResponse {
@@ -259,6 +261,7 @@ export interface AiChatResponse {
   usedLocalFallback: boolean;
   toolTraces?: AiToolTrace[] | null;
   pendingApproval?: AiSamplingApprovalRequest | null;
+  pendingApprovals?: AiSamplingApprovalRequest[] | null;
 }
 
 export interface PruneHistoryResponse {

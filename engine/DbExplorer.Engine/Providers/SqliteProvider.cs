@@ -8,6 +8,7 @@ public sealed class SqliteProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.Sqlite;
     public int DefaultPort => 0;
+    public bool SupportsDatabaseEnforcedReadOnly => true;
 
     public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {
@@ -18,6 +19,33 @@ public sealed class SqliteProvider : IDatabaseProvider
             Mode = SqliteOpenMode.ReadWriteCreate
         };
         return new SqliteConnection(builder.ToString());
+    }
+
+    public DbConnection CreateReadOnlyConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
+    {
+        var path = config.FilePath ?? databaseOverride ?? config.Database ?? ":memory:";
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = path == ":memory:" ? SqliteOpenMode.Memory : SqliteOpenMode.ReadOnly
+        };
+        return new SqliteConnection(builder.ToString());
+    }
+
+    public async Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA query_only = ON;";
+            await pragma.ExecuteNonQueryAsync(ct);
+        }
+        // Microsoft.Data.Sqlite defaults BeginTransactionAsync() to BEGIN IMMEDIATE, which acquires a write lock
+        // and fails on SqliteOpenMode.ReadOnly / query_only connections. Use deferred: true (BEGIN DEFERRED).
+        if (connection is SqliteConnection sqliteConn)
+        {
+            return sqliteConn.BeginTransaction(deferred: true);
+        }
+        return await connection.BeginTransactionAsync(ct);
     }
 
     public async Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)

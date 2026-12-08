@@ -8,6 +8,25 @@ public sealed class PostgresProvider : IDatabaseProvider
 {
     public DatabaseKind Kind => DatabaseKind.Postgres;
     public int DefaultPort => 5432;
+    public bool SupportsDatabaseEnforcedReadOnly => true;
+
+    public async Task<DbTransaction> BeginReadOnlyTransactionAsync(DbConnection connection, CancellationToken ct)
+    {
+        var tx = await connection.BeginTransactionAsync(ct);
+        try
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "SET TRANSACTION READ ONLY;";
+            await cmd.ExecuteNonQueryAsync(ct);
+            return tx;
+        }
+        catch
+        {
+            await tx.DisposeAsync();
+            throw;
+        }
+    }
 
     public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {

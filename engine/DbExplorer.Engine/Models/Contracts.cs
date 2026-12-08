@@ -292,7 +292,8 @@ public sealed record AiSettingsResponse(
     string Provider,
     string? BaseUrl,
     string? Model,
-    bool HasApiKey
+    bool HasApiKey,
+    string? BoundOrigin = null
 );
 
 public sealed record UpdateAiSettingsRequest(
@@ -314,7 +315,8 @@ public sealed record AiSamplingApprovalRequest(
     string Sql,
     string Reason,
     string ConnectionId,
-    string? Database
+    string? Database,
+    string TargetSummary
 );
 
 public sealed record AiApprovalDecisionRequest(bool Approved);
@@ -334,10 +336,12 @@ public sealed record AiChatResponse(
     AiExposureMode ExposureMode,
     bool UsedLocalFallback,
     List<AiToolTrace>? ToolTraces = null,
-    AiSamplingApprovalRequest? PendingApproval = null
+    AiSamplingApprovalRequest? PendingApproval = null,
+    List<AiSamplingApprovalRequest>? PendingApprovals = null
 );
 
 public sealed record CreateCheckpointRequest(string Content, string Label);
+public sealed record RevertSqlFileRequest(string? CurrentBufferContent = null);
 public sealed record PruneHistoryResponse(int DeletedCount, int RemainingCount);
 
 public sealed record ConnectionTestResponse(bool Success, string Message, long LatencyMs, string? ServerVersion = null);

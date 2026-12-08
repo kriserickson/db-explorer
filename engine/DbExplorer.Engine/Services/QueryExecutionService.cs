@@ -31,6 +31,51 @@ public sealed partial class QueryExecutionService
         _gridEdit = gridEdit;
     }
 
+    public bool SupportsDatabaseEnforcedReadOnly(DatabaseKind kind)
+        => _providers.Resolve(kind).SupportsDatabaseEnforcedReadOnly;
+
+    public async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenReadOnlyConnectionAsync(
+        ProjectManifest project,
+        ConnectionConfig config,
+        CancellationToken ct,
+        string? databaseOverride = null)
+    {
+        var provider = _providers.Resolve(config.Kind);
+        if (!provider.SupportsDatabaseEnforcedReadOnly)
+        {
+            throw new NotSupportedException(
+                $"Database-enforced read-only sampling is not supported for {config.Kind} connections.");
+        }
+
+        var password = _appDb.GetSecret(config.SecretRef);
+        TunnelLease? lease = null;
+        string? hostOverride = null;
+        int? portOverride = null;
+
+        if (!string.IsNullOrWhiteSpace(config.SshProfileId) && config.Kind != DatabaseKind.Sqlite)
+        {
+            var sshProfile = project.SshProfiles.FirstOrDefault(s => s.Id == config.SshProfileId)
+                ?? throw new KeyNotFoundException($"SSH profile '{config.SshProfileId}' not found.");
+            var remoteHost = config.Host ?? "127.0.0.1";
+            var remotePort = config.Port ?? provider.DefaultPort;
+            lease = await _tunnels.AcquireAsync(sshProfile, remoteHost, remotePort, ct);
+            hostOverride = lease.LocalHost;
+            portOverride = lease.LocalPort;
+        }
+
+        try
+        {
+            var conn = provider.CreateReadOnlyConnection(config, password, hostOverride, portOverride, databaseOverride);
+            await conn.OpenAsync(ct);
+            return (conn, provider, lease);
+        }
+        catch
+        {
+            lease?.Dispose();
+            throw;
+        }
+    }
+
     public async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenConnectionAsync(
         ProjectManifest project,
         ConnectionConfig config,

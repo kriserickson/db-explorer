@@ -23,24 +23,46 @@ import type {
 } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
-interface ChatTurn extends AiChatMessage {
+export interface ChatTurn extends AiChatMessage {
   id: string;
+  tier: AiExposureMode; // Minimum exposure tier required to resend this turn outbound
   suggestedSql?: string | null;
   contextUsed?: string[];
   toolTraces?: AiToolTrace[];
-  pendingApproval?: AiSamplingApprovalRequest | null;
-  approvalResult?: AiApprovalResultResponse | null;
+  pendingApprovals?: AiSamplingApprovalRequest[];
+  approvalResults?: Record<string, AiApprovalResultResponse>;
   streaming?: boolean;
 }
+
+const TIER_RANK: Record<AiExposureMode, number> = {
+  SchemaOnly: 0,
+  SchemaAndDiagnostics: 1,
+  ReadOnlySampling: 2,
+};
+
+export function filterOutboundTurns(
+  turns: ChatTurn[],
+  activeExposure: AiExposureMode
+): AiChatMessage[] {
+  const maxRank = TIER_RANK[activeExposure];
+  return turns
+    .filter((t) => t.id !== 'welcome' && TIER_RANK[t.tier] <= maxRank)
+    .map((t) => ({ role: t.role, content: t.content }));
+}
+
+const WELCOME_TURN: ChatTurn = {
+  id: 'welcome',
+  role: 'assistant',
+  tier: 'SchemaOnly',
+  content:
+    'Ask me to write, optimize, or debug SQL for your active connection. Chat history is isolated per project and AI endpoint, and higher-tier diagnostic or sample turns are automatically excluded if you lower the Exposure Tier.',
+};
 
 interface AiChatPanelProps {
   width: number;
 }
 
-function renderMarkdownBlocks(
-  text: string,
-  onCopySql: (sql: string) => void
-) {
+function renderMarkdownBlocks(text: string, onCopySql: (sql: string) => void) {
   const parts: { kind: 'text' | 'code'; lang?: string; content: string }[] = [];
   const fenceRe = /```(\w*)\n([\s\S]*?)```/g;
   let lastIdx = 0;
@@ -76,7 +98,6 @@ function renderMarkdownBlocks(
       );
     }
 
-    // Lightweight inline formatting (**bold**, `code`)
     return (
       <div key={idx} className="whitespace-pre-wrap leading-relaxed">
         {part.content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((seg, sIdx) => {
@@ -108,6 +129,7 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
     activeTabId,
     showAiPanel,
     aiExposureMode,
+    aiEndpointScopeKey,
     pendingAiFixPrompt,
     setAiExposureMode,
     setShowAiSettingsModal,
@@ -120,59 +142,95 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
 
-  const [messages, setMessages] = useState<ChatTurn[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      content:
-        'Ask me to write, optimize, or debug SQL for your active connection. Use the Exposure Tier selector above to control what database information is shared, and click the gear icon to configure OpenAI, Anthropic, Gemini, or local Ollama.',
-    },
-  ]);
+  // Partition conversations by (projectId, AI endpoint scope) so switching projects or providers never leaks history
+  const threadScopeKey = `${activeProjectId ?? 'none'}::${aiEndpointScopeKey}`;
+  const [threadsByScope, setThreadsByScope] = useState<Record<string, ChatTurn[]>>({});
+  const messages = threadsByScope[threadScopeKey] ?? [WELCOME_TURN];
+
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
 
+  const updateScopedMessages = (scopeKey: string, updater: (prev: ChatTurn[]) => ChatTurn[]) => {
+    setThreadsByScope((all) => {
+      const current = all[scopeKey] ?? [WELCOME_TURN];
+      return { ...all, [scopeKey]: updater(current) };
+    });
+  };
+
+  // Abort any in-flight stream if the user switches project or AI endpoint
+  useEffect(() => {
+    abortRef.current?.abort();
+  }, [threadScopeKey]);
+
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, busy]);
 
-  const sendPrompt = async (promptText: string) => {
+  const sendPrompt = async (
+    promptText: string,
+    opts?: {
+      turnTier?: AiExposureMode;
+      contextOverride?: {
+        projectId: string;
+        connectionId: string | null;
+        database: string | null;
+        activeSql: string;
+        lastError: string | null;
+      };
+    }
+  ) => {
     const prompt = promptText.trim();
-    if (!prompt || !activeProjectId || busy) return;
+    const targetProjectId = opts?.contextOverride?.projectId ?? activeProjectId;
+    if (!prompt || !targetProjectId || busy) return;
 
-    const userTurn: ChatTurn = { id: `u_${Date.now()}`, role: 'user', content: prompt };
+    const currentExposure = useWorkspaceStore.getState().aiExposureMode;
+    const turnTier: AiExposureMode = opts?.turnTier ?? 'SchemaOnly';
+    const scopeKey = `${targetProjectId}::${useWorkspaceStore.getState().aiEndpointScopeKey}`;
+
+    const userTurn: ChatTurn = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      tier: turnTier,
+      content: prompt,
+    };
     const assistantId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const assistantStub: ChatTurn = {
       id: assistantId,
       role: 'assistant',
+      tier: turnTier,
       content: '',
       contextUsed: [],
       toolTraces: [],
+      pendingApprovals: [],
+      approvalResults: {},
       streaming: true,
     };
 
-    const historyForApi = [...messages, userTurn].map((m) => ({ role: m.role, content: m.content }));
-    setMessages((prev) => [...prev, userTurn, assistantStub]);
+    const existingTurns = threadsByScope[scopeKey] ?? [WELCOME_TURN];
+    const historyForApi = filterOutboundTurns([...existingTurns, userTurn], currentExposure);
+
+    updateScopedMessages(scopeKey, (prev) => [...prev, userTurn, assistantStub]);
     setBusy(true);
 
     const controller = new AbortController();
     abortRef.current = controller;
 
     const updateAssistant = (updater: (t: ChatTurn) => ChatTurn) => {
-      setMessages((prev) => prev.map((m) => (m.id === assistantId ? updater(m) : m)));
+      updateScopedMessages(scopeKey, (prev) => prev.map((m) => (m.id === assistantId ? updater(m) : m)));
     };
 
     try {
       await api.streamAiChat(
         {
-          projectId: activeProjectId,
-          connectionId: activeTab?.connectionId ?? null,
-          database: activeTab?.database ?? null,
-          activeSql: activeTab?.content ?? '',
-          lastError: activeTab?.queryResult?.error ?? null,
-          exposureMode: useWorkspaceStore.getState().aiExposureMode,
+          projectId: targetProjectId,
+          connectionId: opts?.contextOverride ? opts.contextOverride.connectionId : (activeTab?.connectionId ?? null),
+          database: opts?.contextOverride ? opts.contextOverride.database : (activeTab?.database ?? null),
+          activeSql: opts?.contextOverride ? opts.contextOverride.activeSql : (activeTab?.content ?? ''),
+          lastError: opts?.contextOverride ? opts.contextOverride.lastError : (activeTab?.queryResult?.error ?? null),
+          exposureMode: currentExposure,
           messages: historyForApi,
         },
         {
@@ -181,16 +239,28 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
             updateAssistant((t) => ({ ...t, toolTraces: [...(t.toolTraces ?? []), trace] })),
           onDelta: (delta) => updateAssistant((t) => ({ ...t, content: t.content + delta })),
           onApprovalRequired: (appr) =>
-            updateAssistant((t) => ({ ...t, pendingApproval: appr })),
+            updateAssistant((t) => {
+              const cur = t.pendingApprovals ?? [];
+              if (cur.some((a) => a.approvalId === appr.approvalId)) return t;
+              return { ...t, pendingApprovals: [...cur, appr] };
+            }),
           onDone: (res) =>
-            updateAssistant((t) => ({
-              ...t,
-              content: res.reply || t.content,
-              suggestedSql: res.suggestedSql,
-              contextUsed: res.contextUsed?.length ? res.contextUsed : t.contextUsed,
-              pendingApproval: res.pendingApproval ?? t.pendingApproval,
-              streaming: false,
-            })),
+            updateAssistant((t) => {
+              const mergedApprovals = [...(t.pendingApprovals ?? [])];
+              for (const appr of res.pendingApprovals ?? (res.pendingApproval ? [res.pendingApproval] : [])) {
+                if (!mergedApprovals.some((a) => a.approvalId === appr.approvalId)) {
+                  mergedApprovals.push(appr);
+                }
+              }
+              return {
+                ...t,
+                content: res.reply || t.content,
+                suggestedSql: res.suggestedSql,
+                contextUsed: res.contextUsed?.length ? res.contextUsed : t.contextUsed,
+                pendingApprovals: mergedApprovals,
+                streaming: false,
+              };
+            }),
           onError: (msg) =>
             updateAssistant((t) => ({
               ...t,
@@ -216,22 +286,39 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
     }
   };
 
-  // Handle "Fix with AI" triggered from ResultsGrid error banner
+  // Handle "Fix with AI" using the frozen failed-query context snapshot (never current editor state!)
   useEffect(() => {
     if (!pendingAiFixPrompt || busy) return;
-    const prompt = pendingAiFixPrompt.prompt;
+    const snap = pendingAiFixPrompt;
     consumePendingAiFixPrompt();
-    void sendPrompt(prompt);
+    void sendPrompt(snap.prompt, {
+      turnTier: 'SchemaAndDiagnostics',
+      contextOverride: {
+        projectId: snap.projectId,
+        connectionId: snap.connectionId,
+        database: snap.database,
+        activeSql: snap.sql,
+        lastError: snap.errorMessage,
+      },
+    });
   }, [pendingAiFixPrompt, busy]);
 
   if (!showAiPanel) return null;
 
   const handleResolveApproval = async (turnId: string, approval: AiSamplingApprovalRequest, approved: boolean) => {
+    const scopeAtClick = threadScopeKey;
     setResolvingApprovalId(approval.approvalId);
     try {
       const result = await api.resolveAiApproval(approval.approvalId, approved);
-      setMessages((prev) =>
-        prev.map((m) => (m.id === turnId ? { ...m, approvalResult: result } : m))
+      updateScopedMessages(scopeAtClick, (prev) =>
+        prev.map((m) =>
+          m.id === turnId
+            ? {
+                ...m,
+                approvalResults: { ...(m.approvalResults ?? {}), [approval.approvalId]: result },
+              }
+            : m
+        )
       );
 
       if (approved && !result.error && result.columns && result.rows) {
@@ -249,12 +336,17 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
   };
 
   const handleSendSampleBackToAi = (approval: AiSamplingApprovalRequest, result: AiApprovalResultResponse) => {
+    if (aiExposureMode !== 'ReadOnlySampling') {
+      setStatusMessage('Switch Exposure Tier to Read-Only Sampling to send sample rows to AI.');
+      return;
+    }
     const header = (result.columns ?? []).join(' | ');
     const rowsText = (result.rows ?? [])
       .map((r) => r.map((v) => (v === null || v === undefined ? 'NULL' : String(v))).join(' | '))
       .join('\n');
     void sendPrompt(
-      `Here is the approved 5-row read-only sample result for \`${approval.sql}\`:\n\n${header}\n${rowsText}\n\nPlease refine your SQL recommendation using this sample.`
+      `Here is the approved 5-row read-only sample result for \`${approval.sql}\`:\n\n${header}\n${rowsText}\n\nPlease refine your SQL recommendation using this sample.`,
+      { turnTier: 'ReadOnlySampling' }
     );
   };
 
@@ -292,159 +384,179 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
 
       {/* Chat Messages */}
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-        {messages.map((m) => (
-          <div
-            key={m.id}
-            className={`rounded-md p-2.5 ${
-              m.role === 'user'
-                ? 'ml-6 bg-sky-600/20 text-sky-100'
-                : 'mr-1 border border-zinc-800 bg-zinc-950/70 text-zinc-200'
-            }`}
-          >
-            {/* Tool Traces */}
-            {m.toolTraces && m.toolTraces.length > 0 && (
-              <div className="mb-2 space-y-1">
-                {m.toolTraces.map((tr, i) => (
-                  <div
-                    key={i}
-                    className="flex items-center gap-1.5 rounded bg-zinc-900 px-2 py-1 text-[10px] text-zinc-400"
-                  >
-                    <Wrench className="h-2.5 w-2.5 shrink-0 text-sky-400" />
-                    <span className="font-mono text-sky-300">{tr.toolName}</span>
-                    <span className="truncate text-zinc-500">({tr.argumentsSummary})</span>
-                    <span className="ml-auto shrink-0 text-emerald-400">{tr.resultSummary}</span>
-                  </div>
-                ))}
-              </div>
-            )}
+        {messages.map((m) => {
+          const excludedByTier = m.id !== 'welcome' && TIER_RANK[m.tier] > TIER_RANK[aiExposureMode];
 
-            {/* Message Content */}
-            {renderMarkdownBlocks(m.content, (sql) => {
-              void navigator.clipboard.writeText(sql);
-              setStatusMessage('Copied SQL to clipboard');
-            })}
-            {m.streaming && <span className="ml-1 inline-block h-3 w-1.5 animate-pulse bg-sky-400 align-middle" />}
-
-            {/* Tier 3 Read-Only Sampling Approval Card */}
-            {m.pendingApproval && (
-              <div className="mt-2.5 rounded border border-amber-700/60 bg-amber-950/25 p-2.5 text-[11px]">
-                <div className="mb-1 flex items-center justify-between font-medium text-amber-300">
-                  <span>Read-Only Sample Approval (max 5 rows)</span>
-                  {m.pendingApproval.database && (
-                    <span className="rounded bg-amber-900/40 px-1.5 py-0.5 text-[10px]">
-                      {m.pendingApproval.database}
-                    </span>
-                  )}
+          return (
+            <div
+              key={m.id}
+              className={`rounded-md p-2.5 ${
+                m.role === 'user'
+                  ? 'ml-6 bg-sky-600/20 text-sky-100'
+                  : 'mr-1 border border-zinc-800 bg-zinc-950/70 text-zinc-200'
+              } ${excludedByTier ? 'opacity-65' : ''}`}
+            >
+              {excludedByTier && (
+                <div className="mb-1.5 inline-block rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-amber-300">
+                  Excluded from outbound history under {aiExposureMode}
                 </div>
-                <div className="mb-1.5 text-zinc-300">{m.pendingApproval.reason}</div>
-                <pre className="mb-2 overflow-x-auto rounded bg-zinc-950 p-2 font-mono text-[10px] text-amber-200">
-                  {m.pendingApproval.sql}
-                </pre>
+              )}
 
-                {!m.approvalResult ? (
-                  <div className="flex gap-2">
-                    <button
-                      disabled={resolvingApprovalId === m.pendingApproval.approvalId}
-                      onClick={() => void handleResolveApproval(m.id, m.pendingApproval!, true)}
-                      className="flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              {m.toolTraces && m.toolTraces.length > 0 && (
+                <div className="mb-2 space-y-1">
+                  {m.toolTraces.map((tr, i) => (
+                    <div
+                      key={i}
+                      className="flex items-center gap-1.5 rounded bg-zinc-900 px-2 py-1 text-[10px] text-zinc-400"
                     >
-                      <Play className="h-3 w-3" />
-                      Approve &amp; Sample
-                    </button>
-                    <button
-                      disabled={resolvingApprovalId === m.pendingApproval.approvalId}
-                      onClick={() => void handleResolveApproval(m.id, m.pendingApproval!, false)}
-                      className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-300 hover:bg-zinc-700"
-                    >
-                      <X className="h-3 w-3" />
-                      Deny
-                    </button>
-                  </div>
-                ) : m.approvalResult.approved && !m.approvalResult.error ? (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center gap-1 text-emerald-300">
-                      <Check className="h-3 w-3" />
-                      Approved — sampled {m.approvalResult.rows?.length ?? 0} row(s) in rolled-back tx
+                      <Wrench className="h-2.5 w-2.5 shrink-0 text-sky-400" />
+                      <span className="font-mono text-sky-300">{tr.toolName}</span>
+                      <span className="truncate text-zinc-500">({tr.argumentsSummary})</span>
+                      <span className="ml-auto shrink-0 text-emerald-400">{tr.resultSummary}</span>
                     </div>
-                    {m.approvalResult.columns && m.approvalResult.rows && (
-                      <div className="max-h-32 overflow-auto rounded border border-zinc-800 bg-zinc-950 font-mono text-[10px]">
-                        <table className="w-full border-collapse text-left">
-                          <thead className="bg-zinc-900 text-zinc-400">
-                            <tr>
-                              {m.approvalResult.columns.map((c) => (
-                                <th key={c} className="border-b border-r border-zinc-800 px-1.5 py-1">
-                                  {c}
-                                </th>
-                              ))}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {m.approvalResult.rows.map((r, rIdx) => (
-                              <tr key={rIdx} className="border-b border-zinc-900">
-                                {r.map((cell, cIdx) => (
-                                  <td key={cIdx} className="max-w-32 truncate border-r border-zinc-800/60 px-1.5 py-0.5 text-zinc-200">
-                                    {cell === null || cell === undefined ? 'NULL' : String(cell)}
-                                  </td>
-                                ))}
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                    <button
-                      onClick={() => handleSendSampleBackToAi(m.pendingApproval!, m.approvalResult!)}
-                      className="rounded bg-sky-600/80 px-2 py-1 text-[10px] font-medium text-white hover:bg-sky-500"
+                  ))}
+                </div>
+              )}
+
+              {renderMarkdownBlocks(m.content, (sql) => {
+                void navigator.clipboard.writeText(sql);
+                setStatusMessage('Copied SQL to clipboard');
+              })}
+              {m.streaming && <span className="ml-1 inline-block h-3 w-1.5 animate-pulse bg-sky-400 align-middle" />}
+
+              {/* Render EVERY pending approval issued in this turn */}
+              {m.pendingApprovals &&
+                m.pendingApprovals.map((appr) => {
+                  const res = m.approvalResults?.[appr.approvalId];
+                  return (
+                    <div
+                      key={appr.approvalId}
+                      className="mt-2.5 rounded border border-amber-700/60 bg-amber-950/25 p-2.5 text-[11px]"
                     >
-                      Continue AI With Sample Data
-                    </button>
-                  </div>
-                ) : (
-                  <div className="text-zinc-400">
-                    {m.approvalResult.error ? `Error: ${m.approvalResult.error}` : 'Sampling denied by user.'}
-                  </div>
-                )}
-              </div>
-            )}
+                      <div className="mb-1 flex flex-wrap items-center justify-between gap-1 font-medium text-amber-300">
+                        <span>Read-Only Sample Approval (max 5 rows)</span>
+                      </div>
+                      <div className="mb-1 text-[10px] text-zinc-400">
+                        Target: <span className="text-zinc-200">{appr.targetSummary}</span>
+                      </div>
+                      <div className="mb-1.5 text-zinc-300">{appr.reason}</div>
+                      <pre className="mb-2 overflow-x-auto rounded bg-zinc-950 p-2 font-mono text-[10px] text-amber-200">
+                        {appr.sql}
+                      </pre>
 
-            {/* Context Badges */}
-            {m.contextUsed && m.contextUsed.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-1">
-                {m.contextUsed.map((ctx) => (
-                  <span key={ctx} className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                    {ctx}
-                  </span>
-                ))}
-              </div>
-            )}
+                      {!res ? (
+                        <div className="flex gap-2">
+                          <button
+                            disabled={resolvingApprovalId === appr.approvalId}
+                            onClick={() => void handleResolveApproval(m.id, appr, true)}
+                            className="flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            <Play className="h-3 w-3" />
+                            Approve &amp; Sample
+                          </button>
+                          <button
+                            disabled={resolvingApprovalId === appr.approvalId}
+                            onClick={() => void handleResolveApproval(m.id, appr, false)}
+                            className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-zinc-300 hover:bg-zinc-700"
+                          >
+                            <X className="h-3 w-3" />
+                            Deny
+                          </button>
+                        </div>
+                      ) : res.approved && !res.error ? (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center gap-1 text-emerald-300">
+                            <Check className="h-3 w-3" />
+                            Approved — sampled {res.rows?.length ?? 0} row(s) in read-only tx
+                          </div>
+                          {res.columns && res.rows && (
+                            <div className="max-h-32 overflow-auto rounded border border-zinc-800 bg-zinc-950 font-mono text-[10px]">
+                              <table className="w-full border-collapse text-left">
+                                <thead className="bg-zinc-900 text-zinc-400">
+                                  <tr>
+                                    {res.columns.map((c) => (
+                                      <th key={c} className="border-b border-r border-zinc-800 px-1.5 py-1">
+                                        {c}
+                                      </th>
+                                    ))}
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {res.rows.map((r, rIdx) => (
+                                    <tr key={rIdx} className="border-b border-zinc-900">
+                                      {r.map((cell, cIdx) => (
+                                        <td
+                                          key={cIdx}
+                                          className="max-w-32 truncate border-r border-zinc-800/60 px-1.5 py-0.5 text-zinc-200"
+                                        >
+                                          {cell === null || cell === undefined ? 'NULL' : String(cell)}
+                                        </td>
+                                      ))}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                          <button
+                            onClick={() => handleSendSampleBackToAi(appr, res)}
+                            disabled={aiExposureMode !== 'ReadOnlySampling'}
+                            className="rounded bg-sky-600/80 px-2 py-1 text-[10px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                            title={
+                              aiExposureMode !== 'ReadOnlySampling'
+                                ? 'Requires Read-Only Sampling exposure tier'
+                                : undefined
+                            }
+                          >
+                            Continue AI With Sample Data
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="text-red-300/90">
+                          {res.error ? `Error: ${res.error}` : 'Sampling denied by user.'}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
 
-            {/* Apply / Diff Actions for Suggested SQL */}
-            {m.suggestedSql && !m.streaming && (
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                <button
-                  onClick={() => {
-                    if (activeTab && activeProjectId) {
-                      void applyAiSqlToTab(activeProjectId, activeTab.tabId, m.suggestedSql!);
-                    } else {
-                      openScratchTab({ title: 'AI Query', content: m.suggestedSql! });
-                    }
-                  }}
-                  className="flex items-center gap-1 rounded bg-sky-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
-                >
-                  <ArrowLeftToLine className="h-3 w-3" />
-                  Insert into Editor
-                </button>
-                <button
-                  onClick={() => openAiDiffModal(m.suggestedSql!)}
-                  className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                >
-                  <GitCompare className="h-3 w-3 text-sky-400" />
-                  Diff against Editor
-                </button>
-              </div>
-            )}
-          </div>
-        ))}
+              {m.contextUsed && m.contextUsed.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {m.contextUsed.map((ctx) => (
+                    <span key={ctx} className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                      {ctx}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {m.suggestedSql && !m.streaming && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  <button
+                    onClick={() => {
+                      if (activeTab && activeProjectId) {
+                        void applyAiSqlToTab(activeProjectId, activeTab.tabId, m.suggestedSql!);
+                      } else {
+                        openScratchTab({ title: 'AI Query', content: m.suggestedSql! });
+                      }
+                    }}
+                    className="flex items-center gap-1 rounded bg-sky-600/80 px-2 py-1 text-[11px] font-medium text-white hover:bg-sky-500"
+                  >
+                    <ArrowLeftToLine className="h-3 w-3" />
+                    Insert into Editor
+                  </button>
+                  <button
+                    onClick={() => openAiDiffModal(m.suggestedSql!)}
+                    className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                  >
+                    <GitCompare className="h-3 w-3 text-sky-400" />
+                    Diff against Editor
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
         <div ref={scrollEndRef} />
       </div>
 

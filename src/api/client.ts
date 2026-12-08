@@ -158,9 +158,10 @@ export const api = {
 
   getHistoryDetail: (historyId: number) => request<FileHistoryDetail>(`/api/history/${historyId}`),
 
-  revertSqlFile: (projectId: string, fileId: string, historyId: number) =>
+  revertSqlFile: (projectId: string, fileId: string, historyId: number, currentBufferContent?: string) =>
     request<SqlFileContentResponse>(`/api/projects/${projectId}/files/${fileId}/revert/${historyId}`, {
       method: 'POST',
+      body: JSON.stringify({ currentBufferContent: currentBufferContent ?? null }),
     }),
 
   createCheckpoint: (projectId: string, fileId: string, content: string, label: string) =>

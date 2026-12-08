@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -21,6 +22,8 @@ public sealed partial class AiAssistantService
         string? Database,
         string Sql,
         string Reason,
+        string TargetFingerprint,
+        string TargetSummary,
         DateTimeOffset CreatedAt
     );
 
@@ -49,7 +52,7 @@ public sealed partial class AiAssistantService
         var collected = new StringBuilder();
         var contextUsed = new List<string>();
         var toolTraces = new List<AiToolTrace>();
-        AiSamplingApprovalRequest? pendingApproval = null;
+        var pendingApprovals = new List<AiSamplingApprovalRequest>();
         var usedFallback = false;
 
         await RunChatCoreAsync(
@@ -68,7 +71,7 @@ public sealed partial class AiAssistantService
                         if (payload is string delta) collected.Append(delta);
                         break;
                     case "approval_required":
-                        if (payload is AiSamplingApprovalRequest appr) pendingApproval = appr;
+                        if (payload is AiSamplingApprovalRequest appr) pendingApprovals.Add(appr);
                         break;
                     case "fallback":
                         usedFallback = true;
@@ -86,7 +89,8 @@ public sealed partial class AiAssistantService
             req.ExposureMode,
             usedFallback,
             toolTraces.Count > 0 ? toolTraces : null,
-            pendingApproval
+            pendingApprovals.FirstOrDefault(),
+            pendingApprovals.Count > 0 ? pendingApprovals : null
         );
     }
 
@@ -101,14 +105,14 @@ public sealed partial class AiAssistantService
         var fullReply = new StringBuilder();
         var contextUsed = new List<string>();
         var toolTraces = new List<AiToolTrace>();
-        AiSamplingApprovalRequest? pendingApproval = null;
+        var pendingApprovals = new List<AiSamplingApprovalRequest>();
         var usedFallback = false;
 
-        async Task WriteSseAsync(string eventName, object data)
+        async Task WriteSseAsync(string eventName, object data, CancellationToken writeCt)
         {
             var json = JsonSerializer.Serialize(data, CamelJson);
-            await response.WriteAsync($"event: {eventName}\ndata: {json}\n\n", ct);
-            await response.Body.FlushAsync(ct);
+            await response.WriteAsync($"event: {eventName}\ndata: {json}\n\n", writeCt);
+            await response.Body.FlushAsync(writeCt);
         }
 
         try
@@ -123,28 +127,28 @@ public sealed partial class AiAssistantService
                             if (payload is List<string> ctx)
                             {
                                 contextUsed = ctx;
-                                await WriteSseAsync("context", new { contextUsed = ctx });
+                                await WriteSseAsync("context", new { contextUsed = ctx }, ct);
                             }
                             break;
                         case "tool":
                             if (payload is AiToolTrace trace)
                             {
                                 toolTraces.Add(trace);
-                                await WriteSseAsync("tool", trace);
+                                await WriteSseAsync("tool", trace, ct);
                             }
                             break;
                         case "delta":
                             if (payload is string delta)
                             {
                                 fullReply.Append(delta);
-                                await WriteSseAsync("delta", new { text = delta });
+                                await WriteSseAsync("delta", new { text = delta }, ct);
                             }
                             break;
                         case "approval_required":
                             if (payload is AiSamplingApprovalRequest appr)
                             {
-                                pendingApproval = appr;
-                                await WriteSseAsync("approval_required", appr);
+                                pendingApprovals.Add(appr);
+                                await WriteSseAsync("approval_required", appr, ct);
                             }
                             break;
                         case "fallback":
@@ -163,16 +167,25 @@ public sealed partial class AiAssistantService
                 exposureMode = req.ExposureMode,
                 usedLocalFallback = usedFallback,
                 toolTraces,
-                pendingApproval
-            });
+                pendingApproval = pendingApprovals.FirstOrDefault(),
+                pendingApprovals
+            }, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Browser disconnected or user clicked Stop
         }
         catch (OperationCanceledException)
         {
-            // Client disconnected or cancelled
+            // Provider HttpClient timeout while browser is still connected — emit a terminal SSE error!
+            await WriteSseAsync("error", new { message = "AI provider request timed out." }, CancellationToken.None);
         }
         catch (Exception ex)
         {
-            await WriteSseAsync("error", new { message = ex.Message });
+            if (!ct.IsCancellationRequested)
+            {
+                await WriteSseAsync("error", new { message = ex.Message }, CancellationToken.None);
+            }
         }
     }
 
@@ -200,15 +213,37 @@ public sealed partial class AiAssistantService
         try
         {
             var project = _projects.GetProject(pending.ProjectId);
-            var connConfig = project.Connections.FirstOrDefault(c => c.Id == pending.ConnectionId)
-                ?? throw new KeyNotFoundException($"Connection '{pending.ConnectionId}' not found.");
+            var connConfig = project.Connections.FirstOrDefault(c => c.Id == pending.ConnectionId);
+            if (connConfig is null)
+            {
+                return new AiApprovalResultResponse(approvalId, false, Error: "Approval invalidated: connection no longer exists.");
+            }
 
-            var (conn, _, tunnel) = await _queryExec.OpenConnectionAsync(project, connConfig, ct, pending.Database);
+            // Verify connection target has not been repointed since approval was issued
+            var currentEffectiveDb = QueryExecutionService.ResolveEffectiveDatabase(connConfig, pending.Database);
+            var currentFingerprint = ComputeTargetFingerprint(connConfig, currentEffectiveDb);
+            if (!string.Equals(currentFingerprint, pending.TargetFingerprint, StringComparison.Ordinal))
+            {
+                return new AiApprovalResultResponse(
+                    approvalId,
+                    false,
+                    Error: "Approval invalidated: connection target changed since this sampling request was issued.");
+            }
+
+            if (!_queryExec.SupportsDatabaseEnforcedReadOnly(connConfig.Kind))
+            {
+                return new AiApprovalResultResponse(
+                    approvalId,
+                    false,
+                    Error: $"Database-enforced read-only sampling is disabled for {connConfig.Kind} connections.");
+            }
+
+            // Open a database-enforced read-only connection & read-only transaction (always rolled back)
+            var (conn, provider, tunnel) = await _queryExec.OpenReadOnlyConnectionAsync(project, connConfig, ct, pending.Database);
             using (tunnel)
             await using (conn)
             {
-                // Execute inside a transaction that is ALWAYS rolled back as a defense-in-depth read-only guard
-                await using var tx = await conn.BeginTransactionAsync(ct);
+                await using var tx = await provider.BeginReadOnlyTransactionAsync(conn, ct);
                 try
                 {
                     await using var cmd = conn.CreateCommand();
@@ -319,39 +354,54 @@ public sealed partial class AiAssistantService
 
         await onEvent("context", contextUsed);
 
-        // Resolve provider & decrypted API key (request override > encrypted vault > env var)
-        var (storedPublic, storedKey) = _appDb.GetAiSettingsWithKey();
+        // Resolve provider & endpoint-scoped credentials (NEVER reuse a secret across different providers or origins)
+        var (storedPublic, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
         var provider = (req.ProviderSettings?.Provider ?? storedPublic.Provider ?? "openai").Trim().ToLowerInvariant();
         var model = req.ProviderSettings?.Model ?? storedPublic.Model ?? DefaultModelFor(provider);
-        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? DefaultBaseUrlFor(provider);
-        var apiKey = req.ProviderSettings?.ApiKey ?? storedKey ?? FallbackEnvApiKey(provider);
+        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(provider);
+        var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
 
-        if (string.IsNullOrWhiteSpace(apiKey) && provider != "ollama")
+        string? apiKey = null;
+        if (!string.IsNullOrWhiteSpace(req.ProviderSettings?.ApiKey))
+        {
+            apiKey = req.ProviderSettings.ApiKey;
+        }
+        else if (!string.IsNullOrWhiteSpace(storedKey) &&
+                 string.Equals(boundProvider, provider, StringComparison.OrdinalIgnoreCase) &&
+                 !string.IsNullOrWhiteSpace(resolvedOrigin) &&
+                 string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
+        {
+            apiKey = storedKey;
+        }
+        else
+        {
+            apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
+        }
+
+        // Allow keyless requests for `ollama` AND for `custom` when a valid baseUrl is configured
+        var requiresApiKey = provider is "openai" or "anthropic" or "gemini";
+        var missingBaseUrl = string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null;
+
+        if (missingBaseUrl || (requiresApiKey && string.IsNullOrWhiteSpace(apiKey)))
         {
             await onEvent("fallback", true);
             await RunLocalFallbackAsync(req, conn, effectiveDb, schema, contextUsed, onEvent, ct);
             return;
         }
 
-        try
+        var samplingSupported = conn is not null && _queryExec.SupportsDatabaseEnforcedReadOnly(conn.Kind);
+
+        switch (provider)
         {
-            switch (provider)
-            {
-                case "anthropic":
-                    await RunAnthropicWithToolsAsync(req, conn, effectiveDb, schema, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
-                    break;
-                case "gemini":
-                    await RunGeminiStreamAsync(req, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
-                    break;
-                default:
-                    await RunOpenAiCompatibleWithToolsAsync(req, conn, effectiveDb, schema, systemPrompt.ToString(), baseUrl, model, apiKey, onEvent, ct);
-                    break;
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            await onEvent("fallback", true);
-            await onEvent("delta", $"Could not reach {provider} endpoint ({ex.Message}). Check your AI Settings (gear icon) or switch to local Ollama.");
+            case "anthropic":
+                await RunAnthropicWithToolsAsync(req, conn, effectiveDb, schema, samplingSupported, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
+                break;
+            case "gemini":
+                await RunGeminiStreamAsync(req, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
+                break;
+            default:
+                await RunOpenAiCompatibleWithToolsAsync(req, conn, effectiveDb, schema, samplingSupported, systemPrompt.ToString(), baseUrl, model, apiKey, onEvent, ct);
+                break;
         }
     }
 
@@ -360,6 +410,7 @@ public sealed partial class AiAssistantService
         ConnectionConfig? conn,
         string? effectiveDb,
         DatabaseSchemaResponse? schema,
+        bool samplingSupported,
         string systemPrompt,
         string baseUrl,
         string model,
@@ -373,9 +424,8 @@ public sealed partial class AiAssistantService
         };
         messages.AddRange(req.Messages.Select(m => (object)new { role = m.Role, content = m.Content }));
 
-        var tools = BuildOpenAiToolDefinitions(req.ExposureMode, schema is not null, conn is not null);
+        var tools = BuildOpenAiToolDefinitions(req.ExposureMode, schema is not null, conn is not null, samplingSupported);
 
-        // Up to 4 rounds: tool calls run non-streamed or streamed; final text turn streams token deltas
         for (var round = 0; round < 4; round++)
         {
             var allowToolsThisRound = tools.Count > 0 && round < 3;
@@ -462,7 +512,6 @@ public sealed partial class AiAssistantService
                 return;
             }
 
-            // Record assistant tool_calls turn and execute each local tool safely
             var orderedCalls = toolCallsByIndex.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
             messages.Add(new
             {
@@ -476,22 +525,25 @@ public sealed partial class AiAssistantService
                 }).ToList()
             });
 
-            var haltedForApproval = false;
+            var approvalsIssued = 0;
             foreach (var call in orderedCalls)
             {
                 var (toolOutput, trace, approvalReq) = await ExecuteToolAsync(
-                    call.Name, call.Args.ToString(), req, conn, effectiveDb, schema, ct);
+                    call.Name, call.Args.ToString(), req, conn, effectiveDb, schema, samplingSupported, ct);
                 await onEvent("tool", trace);
                 if (approvalReq is not null)
                 {
                     await onEvent("approval_required", approvalReq);
-                    await onEvent("delta", $"\n\nI'd like to run a read-only sample query (capped at 5 rows) to inspect data shape. Please approve or deny the sampling request below.");
-                    haltedForApproval = true;
+                    approvalsIssued++;
                 }
                 messages.Add(new { role = "tool", tool_call_id = call.Id, content = toolOutput });
             }
 
-            if (haltedForApproval) return;
+            if (approvalsIssued > 0)
+            {
+                await onEvent("delta", $"\n\nPlease approve or deny the {approvalsIssued} read-only sampling request(s) below.");
+                return;
+            }
         }
     }
 
@@ -500,6 +552,7 @@ public sealed partial class AiAssistantService
         ConnectionConfig? conn,
         string? effectiveDb,
         DatabaseSchemaResponse? schema,
+        bool samplingSupported,
         string systemPrompt,
         string baseUrl,
         string model,
@@ -508,7 +561,7 @@ public sealed partial class AiAssistantService
         CancellationToken ct)
     {
         var messages = req.Messages.Select(m => (object)new { role = m.Role, content = m.Content }).ToList();
-        var tools = BuildAnthropicToolDefinitions(req.ExposureMode, schema is not null, conn is not null);
+        var tools = BuildAnthropicToolDefinitions(req.ExposureMode, schema is not null, conn is not null, samplingSupported);
 
         for (var round = 0; round < 4; round++)
         {
@@ -585,22 +638,25 @@ public sealed partial class AiAssistantService
             });
 
             var toolResults = new List<object>();
-            var haltedForApproval = false;
+            var approvalsIssued = 0;
             foreach (var call in toolUses)
             {
                 var (toolOutput, trace, approvalReq) = await ExecuteToolAsync(
-                    call.Name, call.Args.ToString(), req, conn, effectiveDb, schema, ct);
+                    call.Name, call.Args.ToString(), req, conn, effectiveDb, schema, samplingSupported, ct);
                 await onEvent("tool", trace);
                 if (approvalReq is not null)
                 {
                     await onEvent("approval_required", approvalReq);
-                    await onEvent("delta", "\n\nI'd like to run a read-only sample query (capped at 5 rows). Please approve or deny below.");
-                    haltedForApproval = true;
+                    approvalsIssued++;
                 }
                 toolResults.Add(new { type = "tool_result", tool_use_id = call.Id, content = toolOutput });
             }
 
-            if (haltedForApproval) return;
+            if (approvalsIssued > 0)
+            {
+                await onEvent("delta", $"\n\nPlease approve or deny the {approvalsIssued} read-only sampling request(s) below.");
+                return;
+            }
             messages.Add(new { role = "user", content = toolResults });
         }
     }
@@ -673,6 +729,7 @@ public sealed partial class AiAssistantService
         ConnectionConfig? conn,
         string? effectiveDb,
         DatabaseSchemaResponse? schema,
+        bool samplingSupported,
         CancellationToken ct)
     {
         using var argsDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson);
@@ -777,16 +834,21 @@ public sealed partial class AiAssistantService
                 {
                     return ("Read-only sampling is disabled in the current exposure tier.", new AiToolTrace("sample_query", "blocked", "tier < ReadOnlySampling"), null);
                 }
+                if (!samplingSupported)
+                {
+                    return (
+                        $"Read-only sampling is disabled for {conn.Kind} because database-enforced read-only transactions are not guaranteed on writable logins.",
+                        new AiToolTrace("sample_query", "blocked", "read-only not enforced"),
+                        null
+                    );
+                }
                 var sql = root.TryGetProperty("sql", out var qp) ? qp.GetString() ?? "" : "";
                 var reason = root.TryGetProperty("reason", out var rp) ? rp.GetString() ?? "Inspect sample values" : "Inspect sample values";
                 if (!QueryExecutionService.IsSingleReadOnlySelect(sql))
                 {
                     return ("Blocked: sample_query only allows a single read-only SELECT statement.", new AiToolTrace("sample_query", "blocked", "non-SELECT"), null);
                 }
-                var approvalId = $"apr_{Guid.NewGuid():N}";
-                var pending = new PendingSamplingApproval(approvalId, req.ProjectId, conn.Id, effectiveDb, sql, reason, DateTimeOffset.UtcNow);
-                _pendingApprovals[approvalId] = pending;
-                var approvalReq = new AiSamplingApprovalRequest(approvalId, sql, reason, conn.Id, effectiveDb);
+                var approvalReq = RegisterSamplingApproval(req.ProjectId, conn, effectiveDb, sql, reason);
                 return (
                     "Pending explicit user approval before executing sample_query.",
                     new AiToolTrace("sample_query", reason, "awaiting user approval"),
@@ -797,6 +859,32 @@ public sealed partial class AiAssistantService
             default:
                 return ($"Unknown tool '{toolName}'.", new AiToolTrace(toolName, "", "unknown"), null);
         }
+    }
+
+    private AiSamplingApprovalRequest RegisterSamplingApproval(
+        string projectId,
+        ConnectionConfig conn,
+        string? effectiveDb,
+        string sql,
+        string reason)
+    {
+        var approvalId = $"apr_{Guid.NewGuid():N}";
+        var fingerprint = ComputeTargetFingerprint(conn, effectiveDb);
+        var targetSummary = BuildTargetSummary(conn, effectiveDb);
+
+        _pendingApprovals[approvalId] = new PendingSamplingApproval(
+            approvalId,
+            projectId,
+            conn.Id,
+            effectiveDb,
+            sql,
+            reason,
+            fingerprint,
+            targetSummary,
+            DateTimeOffset.UtcNow
+        );
+
+        return new AiSamplingApprovalRequest(approvalId, sql, reason, conn.Id, effectiveDb, targetSummary);
     }
 
     private async Task RunLocalFallbackAsync(
@@ -811,7 +899,6 @@ public sealed partial class AiAssistantService
         var tableList = schema?.Objects ?? [];
         var lastPrompt = req.Messages.LastOrDefault(m => m.Role == "user")?.Content ?? string.Empty;
 
-        // Demonstrate local schema tool execution even in offline preview mode
         if (tableList.Count > 0)
         {
             await onEvent("tool", new AiToolTrace("list_tables", "local schema cache", $"{tableList.Count} object(s)"));
@@ -823,21 +910,23 @@ public sealed partial class AiAssistantService
             ? $"SELECT {string.Join(", ", firstTable.Columns.Select(c => c.Name))}\nFROM {firstTable.Name}\nLIMIT 50;"
             : "SELECT 1;";
 
-        // In Tier 3 (ReadOnlySampling), if user asks to sample/preview rows, surface a real interactive approval card!
+        var samplingBlockedNote = string.Empty;
         if (req.ExposureMode == AiExposureMode.ReadOnlySampling &&
             conn is not null &&
             firstTable is not null &&
             Regex.IsMatch(lastPrompt, @"\b(sample|example|preview|values|rows)\b", RegexOptions.IgnoreCase))
         {
-            var probeSql = conn.Kind == DatabaseKind.SqlServer
-                ? $"SELECT TOP 5 * FROM [{firstTable.Schema}].[{firstTable.Name}];"
-                : $"SELECT * FROM \"{firstTable.Name}\" LIMIT 5;";
-            var approvalId = $"apr_{Guid.NewGuid():N}";
-            _pendingApprovals[approvalId] = new PendingSamplingApproval(
-                approvalId, req.ProjectId, conn.Id, effectiveDb, probeSql,
-                $"Inspect up to 5 sample rows from {firstTable.Name}", DateTimeOffset.UtcNow);
-            await onEvent("approval_required", new AiSamplingApprovalRequest(
-                approvalId, probeSql, $"Inspect up to 5 sample rows from {firstTable.Name}", conn.Id, effectiveDb));
+            if (_queryExec.SupportsDatabaseEnforcedReadOnly(conn.Kind))
+            {
+                var probeSql = $"SELECT * FROM \"{firstTable.Name}\" LIMIT 5;";
+                var approvalReq = RegisterSamplingApproval(
+                    req.ProjectId, conn, effectiveDb, probeSql, $"Inspect up to 5 sample rows from {firstTable.Name}");
+                await onEvent("approval_required", approvalReq);
+            }
+            else
+            {
+                samplingBlockedNote = $"\n- **Sampling Notice:** Database-enforced read-only sampling is disabled for `{conn.Kind}` connections.";
+            }
         }
 
         var errorHint = req.ExposureMode >= AiExposureMode.SchemaAndDiagnostics && !string.IsNullOrWhiteSpace(req.LastError)
@@ -849,10 +938,10 @@ public sealed partial class AiAssistantService
             : "(run a query or refresh schema first)";
 
         var reply = $"""
-            **Offline Schema-Aware Preview** *(Configure OpenAI, Anthropic, Gemini, or local Ollama via the AI Settings gear icon)*
+            **Offline Schema-Aware Preview** *(Configure OpenAI, Anthropic, Gemini, local Ollama, or a custom endpoint via the AI Settings gear icon)*
 
             - **Exposure Tier:** `{req.ExposureMode}`
-            - **Loaded Context:** {(contextUsed.Count > 0 ? string.Join(" · ", contextUsed) : "None")}{errorHint}
+            - **Loaded Context:** {(contextUsed.Count > 0 ? string.Join(" · ", contextUsed) : "None")}{errorHint}{samplingBlockedNote}
             - **Known Tables:** {tableSummary}
 
             ```sql
@@ -860,7 +949,6 @@ public sealed partial class AiAssistantService
             ```
             """;
 
-        // Stream in small chunks so the UI exercises the exact same SSE pipeline
         const int chunkSize = 48;
         for (var i = 0; i < reply.Length; i += chunkSize)
         {
@@ -870,7 +958,35 @@ public sealed partial class AiAssistantService
         }
     }
 
-    private static List<object> BuildOpenAiToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn)
+    private static string ComputeTargetFingerprint(ConnectionConfig conn, string? effectiveDb)
+    {
+        var canonical = JsonSerializer.Serialize(new
+        {
+            conn.Kind,
+            Host = conn.Host?.Trim().ToLowerInvariant(),
+            conn.Port,
+            FilePath = string.IsNullOrWhiteSpace(conn.FilePath) ? null : Path.GetFullPath(conn.FilePath).ToLowerInvariant(),
+            Database = effectiveDb?.Trim().ToLowerInvariant(),
+            Username = conn.Username?.Trim(),
+            conn.SshProfileId,
+            conn.SqlServerAuthMode
+        });
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    private static string BuildTargetSummary(ConnectionConfig conn, string? effectiveDb)
+    {
+        if (conn.Kind is DatabaseKind.Sqlite or DatabaseKind.Firebird)
+        {
+            var path = conn.FilePath ?? effectiveDb ?? "(unknown)";
+            return $"{conn.Name} ({conn.Kind} · {path})";
+        }
+        var hostPart = conn.Port is > 0 ? $"{conn.Host}:{conn.Port}" : (conn.Host ?? "localhost");
+        var dbPart = string.IsNullOrWhiteSpace(effectiveDb) ? string.Empty : $" / {effectiveDb}";
+        return $"{conn.Name} ({conn.Kind} · {hostPart}{dbPart})";
+    }
+
+    private static List<object> BuildOpenAiToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn, bool samplingSupported)
     {
         var list = new List<object>();
         if (hasSchema)
@@ -936,7 +1052,7 @@ public sealed partial class AiAssistantService
             });
         }
 
-        if (hasConn && mode == AiExposureMode.ReadOnlySampling)
+        if (hasConn && samplingSupported && mode == AiExposureMode.ReadOnlySampling)
         {
             list.Add(new
             {
@@ -944,7 +1060,7 @@ public sealed partial class AiAssistantService
                 function = new
                 {
                     name = "sample_query",
-                    description = "Request user approval to run a capped 5-row read-only SELECT sample query.",
+                    description = "Request user approval to run a capped 5-row database-enforced read-only SELECT sample query.",
                     parameters = new
                     {
                         type = "object",
@@ -958,7 +1074,7 @@ public sealed partial class AiAssistantService
         return list;
     }
 
-    private static List<object> BuildAnthropicToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn)
+    private static List<object> BuildAnthropicToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn, bool samplingSupported)
     {
         var list = new List<object>();
         if (hasSchema)
@@ -1008,12 +1124,12 @@ public sealed partial class AiAssistantService
             });
         }
 
-        if (hasConn && mode == AiExposureMode.ReadOnlySampling)
+        if (hasConn && samplingSupported && mode == AiExposureMode.ReadOnlySampling)
         {
             list.Add(new
             {
                 name = "sample_query",
-                description = "Request user approval to run a capped 5-row read-only SELECT sample query.",
+                description = "Request user approval to run a capped 5-row database-enforced read-only SELECT sample query.",
                 input_schema = new
                 {
                     type = "object",
@@ -1035,14 +1151,6 @@ public sealed partial class AiAssistantService
         }
     }
 
-    private static string DefaultBaseUrlFor(string provider) => provider switch
-    {
-        "anthropic" => "https://api.anthropic.com/v1",
-        "gemini" => "https://generativelanguage.googleapis.com/v1beta",
-        "ollama" => "http://localhost:11434/v1",
-        _ => "https://api.openai.com/v1"
-    };
-
     private static string DefaultModelFor(string provider) => provider switch
     {
         "anthropic" => "claude-sonnet-4-20250514",
@@ -1051,12 +1159,16 @@ public sealed partial class AiAssistantService
         _ => "gpt-4o-mini"
     };
 
-    private static string? FallbackEnvApiKey(string provider) => provider switch
+    // Only apply cloud environment variable keys to their official first-party origins
+    private static string? FallbackEnvApiKeyForOfficialOrigin(string provider, string? resolvedOrigin) => provider switch
     {
-        "anthropic" => Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY"),
-        "gemini" => Environment.GetEnvironmentVariable("GEMINI_API_KEY"),
-        "ollama" => null,
-        _ => Environment.GetEnvironmentVariable("OPENAI_API_KEY")
+        "openai" when string.Equals(resolvedOrigin, "https://api.openai.com", StringComparison.OrdinalIgnoreCase)
+            => Environment.GetEnvironmentVariable("OPENAI_API_KEY"),
+        "anthropic" when string.Equals(resolvedOrigin, "https://api.anthropic.com", StringComparison.OrdinalIgnoreCase)
+            => Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY"),
+        "gemini" when string.Equals(resolvedOrigin, "https://generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase)
+            => Environment.GetEnvironmentVariable("GEMINI_API_KEY"),
+        _ => null
     };
 
     private static List<SchemaTableInfo> SelectRelevantTables(List<SchemaTableInfo> all, string prompt, int max)

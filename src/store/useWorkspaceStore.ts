@@ -43,6 +43,16 @@ export interface ResultTarget {
   safeToRefresh: boolean;
 }
 
+export interface AiFixRequestSnapshot {
+  prompt: string;
+  projectId: string;
+  connectionId: string | null;
+  database: string | null;
+  sql: string;
+  errorMessage: string;
+  nonce: number;
+}
+
 export interface EditorTab {
   tabId: string;
   fileId: string | null; // null = scratch console
@@ -105,7 +115,8 @@ interface WorkspaceState {
     originalSql: string;
     proposedSql: string;
   } | null;
-  pendingAiFixPrompt: { prompt: string; nonce: number } | null;
+  pendingAiFixPrompt: AiFixRequestSnapshot | null;
+  aiEndpointScopeKey: string;
   aiExposureMode: AiExposureMode;
   statusMessage: string;
 
@@ -163,9 +174,10 @@ interface WorkspaceState {
   setShowAiSettingsModal: (open: boolean) => void;
   openAiDiffModal: (proposedSql: string) => void;
   closeAiDiffModal: () => void;
-  applyAiSqlToTab: (projectId: string, tabId: string, proposedSql: string) => Promise<void>;
-  requestAiFixForError: (errorMessage: string) => void;
+  applyAiSqlToTab: (projectId: string, tabId: string, proposedSql: string) => Promise<boolean>;
+  requestAiFixForError: (snapshot: Omit<AiFixRequestSnapshot, 'prompt' | 'nonce'>) => void;
   consumePendingAiFixPrompt: () => void;
+  setAiEndpointScopeKey: (scopeKey: string) => void;
   createManualCheckpoint: (fileId?: string | null) => Promise<void>;
   setAiExposureMode: (mode: AiExposureMode) => void;
   setStatusMessage: (msg: string) => void;
@@ -300,13 +312,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     showAiSettingsModal: false,
     pendingAiDiff: null,
     pendingAiFixPrompt: null,
+    aiEndpointScopeKey: 'default',
     aiExposureMode: 'SchemaOnly',
     statusMessage: 'Connecting to C# engine...',
 
     bootstrap: async () => {
       try {
-        const projects = await api.listProjects();
-        set({ projects, statusMessage: 'Engine ready' });
+        const [projects, aiSettings] = await Promise.all([
+          api.listProjects(),
+          api.getAiSettings().catch(() => null),
+        ]);
+        const aiScope = aiSettings
+          ? `${aiSettings.provider}::${aiSettings.boundOrigin ?? aiSettings.baseUrl ?? ''}`
+          : 'default';
+        set({ projects, aiEndpointScopeKey: aiScope, statusMessage: 'Engine ready' });
         if (projects.length > 0) {
           const currentId = get().activeProjectId;
           const targetId = currentId && projects.some((p) => p.id === currentId) ? currentId : projects[0].id;
@@ -925,51 +944,96 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     closeAiDiffModal: () => set({ pendingAiDiff: null }),
 
     applyAiSqlToTab: async (projectId, tabId, proposedSql) => {
-      const state = get();
-      const tabList = state.activeProjectId === projectId ? state.tabs : (state.tabsByProject[projectId] ?? []);
-      const tab = tabList.find((t) => t.tabId === tabId);
-      if (!tab) return;
+      const findTab = (s: WorkspaceState) => {
+        const tabList = s.activeProjectId === projectId ? s.tabs : (s.tabsByProject[projectId] ?? []);
+        return tabList.find((t) => t.tabId === tabId);
+      };
 
-      // Record a pre_ai_edit snapshot in local file history before overwriting editor content
-      if (tab.fileId) {
+      const initialTab = findTab(get());
+      if (!initialTab) return false;
+
+      const expectedContent = initialTab.content;
+
+      // Record a pre_ai_edit checkpoint BEFORE overwriting; abort if checkpoint fails so unsaved SQL is never lost
+      if (initialTab.fileId) {
         try {
-          await api.createCheckpoint(projectId, tab.fileId, tab.content, 'Before AI edit');
-        } catch {
-          // Best-effort snapshot
+          await api.createCheckpoint(projectId, initialTab.fileId, expectedContent, 'Before AI edit');
+        } catch (err) {
+          set({
+            statusMessage: `Pre-AI checkpoint failed — editor was not modified: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          return false;
         }
       }
 
-      updateProjectTab(projectId, tabId, (t) => ({
-        ...t,
-        content: proposedSql,
-        isDirty: proposedSql !== t.savedContent,
-      }));
-      set({
-        pendingAiDiff: null,
-        statusMessage: tab.fileId
-          ? `Applied AI SQL to "${tab.title}" (pre-AI checkpoint saved)`
-          : `Applied AI SQL to "${tab.title}"`,
+      // Only apply if the buffer still matches the exact checkpointed revision (prevent overwriting concurrent edits)
+      let applied = false;
+      let tabTitle = initialTab.title;
+      set((s) => {
+        const currentTab = findTab(s);
+        if (!currentTab || currentTab.content !== expectedContent) {
+          return s;
+        }
+
+        applied = true;
+        tabTitle = currentTab.title;
+        const applyUpdate = (t: EditorTab): EditorTab =>
+          t.tabId === tabId
+            ? { ...t, content: proposedSql, isDirty: proposedSql !== t.savedContent }
+            : t;
+
+        if (s.activeProjectId === projectId) {
+          const nextTabs = s.tabs.map(applyUpdate);
+          return {
+            tabs: nextTabs,
+            tabsByProject: { ...s.tabsByProject, [projectId]: nextTabs },
+            pendingAiDiff: null,
+          };
+        }
+
+        const stored = s.tabsByProject[projectId];
+        if (!stored) return s;
+        return {
+          tabsByProject: { ...s.tabsByProject, [projectId]: stored.map(applyUpdate) },
+          pendingAiDiff: null,
+        };
       });
+
+      if (!applied) {
+        set({
+          statusMessage: 'Editor changed while saving pre-AI checkpoint — AI edit was not applied to avoid overwriting your typing.',
+        });
+        return false;
+      }
+
+      set({
+        statusMessage: initialTab.fileId
+          ? `Applied AI SQL to "${tabTitle}" (pre-AI checkpoint saved)`
+          : `Applied AI SQL to "${tabTitle}"`,
+      });
+      return true;
     },
 
-    requestAiFixForError: (errorMessage) => {
+    requestAiFixForError: (snapshot) => {
       const { aiExposureMode } = get();
       const nextMode = aiExposureMode === 'SchemaOnly' ? 'SchemaAndDiagnostics' : aiExposureMode;
       set({
         showAiPanel: true,
         aiExposureMode: nextMode,
         pendingAiFixPrompt: {
-          prompt: `My query failed with this error:\n\n${errorMessage}\n\nPlease explain why it failed and provide a corrected SQL query.`,
+          ...snapshot,
+          prompt: `My query failed with this error:\n\n${snapshot.errorMessage}\n\nPlease explain why it failed and provide a corrected SQL query.`,
           nonce: Date.now(),
         },
         statusMessage:
           aiExposureMode === 'SchemaOnly'
             ? 'Switched AI exposure to Schema + Diagnostics to diagnose SQL error'
-            : 'Sending SQL error to AI assistant…',
+            : 'Sending failed query & error snapshot to AI assistant…',
       });
     },
 
     consumePendingAiFixPrompt: () => set({ pendingAiFixPrompt: null }),
+    setAiEndpointScopeKey: (scopeKey) => set({ aiEndpointScopeKey: scopeKey }),
 
     createManualCheckpoint: async (fileIdOverride) => {
       const { activeProjectId, tabs, activeTabId } = get();
