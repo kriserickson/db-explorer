@@ -1,0 +1,347 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using DbExplorer.Engine.Models;
+using Microsoft.Data.Sqlite;
+
+namespace DbExplorer.Engine.Services;
+
+public sealed partial class ProjectService
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    private readonly AppDatabase _appDb;
+
+    public ProjectService(AppDatabase appDb)
+    {
+        _appDb = appDb;
+    }
+
+    public List<ProjectManifest> ListProjects()
+    {
+        var roots = _appDb.ListProjectRoots();
+        var projects = new List<ProjectManifest>();
+        foreach (var (_, _, rootPath) in roots)
+        {
+            var manifest = TryLoadManifest(rootPath);
+            if (manifest is not null)
+            {
+                projects.Add(manifest);
+            }
+        }
+        return projects;
+    }
+
+    public ProjectManifest EnsureDefaultSampleProject()
+    {
+        var existing = ListProjects();
+        if (existing.Count > 0) return existing[0];
+
+        var sampleRoot = Path.Combine(_appDb.DataDirectory, "SampleProject");
+        return CreateProject(new CreateProjectRequest("Sample Store (SQLite)", sampleRoot, SeedSample: true));
+    }
+
+    public ProjectManifest CreateProject(CreateProjectRequest req)
+    {
+        var rootPath = Path.GetFullPath(req.RootPath);
+        Directory.CreateDirectory(rootPath);
+        Directory.CreateDirectory(Path.Combine(rootPath, "queries"));
+        Directory.CreateDirectory(Path.Combine(rootPath, ".dbproj"));
+
+        var existing = TryLoadManifest(rootPath);
+        if (existing is not null)
+        {
+            _appDb.UpsertProjectRoot(existing.Id, existing.Name, rootPath);
+            return existing;
+        }
+
+        var manifest = new ProjectManifest
+        {
+            Id = $"proj_{Guid.NewGuid():N}",
+            Name = req.Name.Trim(),
+            RootPath = rootPath
+        };
+
+        if (req.SeedSample)
+        {
+            SeedSampleData(manifest);
+        }
+
+        SaveManifest(manifest);
+        _appDb.UpsertProjectRoot(manifest.Id, manifest.Name, rootPath);
+        return manifest;
+    }
+
+    public ProjectManifest GetProject(string projectId)
+    {
+        var match = ListProjects().FirstOrDefault(p => p.Id == projectId);
+        return match ?? throw new KeyNotFoundException($"Project '{projectId}' not found.");
+    }
+
+    public SqlFileContentResponse CreateSqlFile(string projectId, CreateSqlFileRequest req)
+    {
+        var project = GetProject(projectId);
+        var relPath = string.IsNullOrWhiteSpace(req.RelativePath)
+            ? Path.Combine("queries", $"{Slugify(req.DisplayName)}.sql").Replace('\\', '/')
+            : req.RelativePath.Replace('\\', '/');
+
+        var fullPath = ResolveSafePath(project.RootPath, relPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+
+        // Avoid overwriting an existing file with the same slug
+        if (File.Exists(fullPath))
+        {
+            var baseName = Path.GetFileNameWithoutExtension(relPath);
+            var dir = Path.GetDirectoryName(relPath)?.Replace('\\', '/') ?? "queries";
+            relPath = $"{dir}/{baseName}-{Random.Shared.Next(100, 999)}.sql";
+            fullPath = ResolveSafePath(project.RootPath, relPath);
+        }
+
+        var content = req.InitialContent ?? $"-- {req.DisplayName}\nSELECT 1;\n";
+        File.WriteAllText(fullPath, content);
+
+        var entry = new SqlFileEntry
+        {
+            Id = $"file_{Guid.NewGuid():N}",
+            DisplayName = req.DisplayName.Trim(),
+            RelativePath = relPath,
+            DefaultConnectionId = req.DefaultConnectionId ?? project.Connections.FirstOrDefault()?.Id,
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+
+        project.Files.Add(entry);
+        SaveManifest(project);
+        _appDb.RecordFileSnapshot(project.Id, entry.Id, content, "create", "Initial version");
+        return new SqlFileContentResponse(entry, content);
+    }
+
+    public SqlFileContentResponse GetSqlFile(string projectId, string fileId)
+    {
+        var project = GetProject(projectId);
+        var entry = project.Files.FirstOrDefault(f => f.Id == fileId)
+            ?? throw new KeyNotFoundException($"SQL file '{fileId}' not found.");
+
+        var fullPath = ResolveSafePath(project.RootPath, entry.RelativePath);
+        var content = File.Exists(fullPath) ? File.ReadAllText(fullPath) : string.Empty;
+        return new SqlFileContentResponse(entry, content);
+    }
+
+    public SqlFileContentResponse UpdateSqlFile(string projectId, string fileId, UpdateSqlFileRequest req)
+    {
+        var project = GetProject(projectId);
+        var idx = project.Files.FindIndex(f => f.Id == fileId);
+        if (idx < 0) throw new KeyNotFoundException($"SQL file '{fileId}' not found.");
+
+        var entry = project.Files[idx];
+        var updated = entry with
+        {
+            DisplayName = string.IsNullOrWhiteSpace(req.DisplayName) ? entry.DisplayName : req.DisplayName.Trim(),
+            DefaultConnectionId = req.DefaultConnectionId ?? entry.DefaultConnectionId,
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+
+        var fullPath = ResolveSafePath(project.RootPath, updated.RelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        File.WriteAllText(fullPath, req.Content);
+
+        project.Files[idx] = updated;
+        SaveManifest(project);
+        _appDb.RecordFileSnapshot(project.Id, updated.Id, req.Content, req.Trigger, req.Label);
+
+        return new SqlFileContentResponse(updated, req.Content);
+    }
+
+    public SqlFileContentResponse RevertSqlFile(string projectId, string fileId, long historyId)
+    {
+        var detail = _appDb.GetFileHistoryDetail(historyId)
+            ?? throw new KeyNotFoundException($"History snapshot '{historyId}' not found.");
+        if (detail.Meta.ProjectId != projectId || detail.Meta.FileId != fileId)
+        {
+            throw new InvalidOperationException("History snapshot does not belong to the requested file.");
+        }
+
+        return UpdateSqlFile(projectId, fileId, new UpdateSqlFileRequest(
+            detail.Content,
+            Trigger: "revert",
+            Label: $"Reverted to snapshot #{historyId}"
+        ));
+    }
+
+    public ConnectionConfig UpsertConnection(string projectId, UpsertConnectionRequest req)
+    {
+        var project = GetProject(projectId);
+        var conn = req.Connection;
+        if (string.IsNullOrWhiteSpace(conn.Id))
+        {
+            conn = conn with { Id = $"conn_{Guid.NewGuid():N}" };
+        }
+
+        var existingIdx = project.Connections.FindIndex(c => c.Id == conn.Id);
+        var secretRef = existingIdx >= 0 ? project.Connections[existingIdx].SecretRef : conn.SecretRef;
+
+        if (!string.IsNullOrEmpty(req.Password))
+        {
+            secretRef = _appDb.SaveSecret(secretRef, req.Password);
+        }
+
+        conn = conn with { SecretRef = secretRef };
+        if (existingIdx >= 0) project.Connections[existingIdx] = conn;
+        else project.Connections.Add(conn);
+
+        SaveManifest(project);
+        return conn;
+    }
+
+    public SshProfile UpsertSshProfile(string projectId, UpsertSshProfileRequest req)
+    {
+        var project = GetProject(projectId);
+        var profile = req.Profile;
+        if (string.IsNullOrWhiteSpace(profile.Id))
+        {
+            profile = profile with { Id = $"ssh_{Guid.NewGuid():N}" };
+        }
+
+        var existingIdx = project.SshProfiles.FindIndex(s => s.Id == profile.Id);
+        var secretRef = existingIdx >= 0 ? project.SshProfiles[existingIdx].SecretRef : profile.SecretRef;
+
+        if (!string.IsNullOrEmpty(req.Secret))
+        {
+            secretRef = _appDb.SaveSecret(secretRef, req.Secret);
+        }
+
+        profile = profile with { SecretRef = secretRef };
+        if (existingIdx >= 0) project.SshProfiles[existingIdx] = profile;
+        else project.SshProfiles.Add(profile);
+
+        SaveManifest(project);
+        return profile;
+    }
+
+    private void SeedSampleData(ProjectManifest manifest)
+    {
+        var sampleDbPath = Path.Combine(manifest.RootPath, "sample-store.sqlite");
+        using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = sampleDbPath }.ToString()))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS customers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    full_name TEXT NOT NULL,
+                    email TEXT NOT NULL UNIQUE,
+                    tier TEXT NOT NULL DEFAULT 'standard',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+
+                CREATE TABLE IF NOT EXISTS orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL REFERENCES customers(id),
+                    status TEXT NOT NULL,
+                    total_cents INTEGER NOT NULL,
+                    notes TEXT NULL,
+                    ordered_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+
+                INSERT OR IGNORE INTO customers (id, full_name, email, tier, active) VALUES
+                    (1, 'Ada Lovelace', 'ada@analytical.io', 'enterprise', 1),
+                    (2, 'Grace Hopper', 'grace@compiler.dev', 'enterprise', 1),
+                    (3, 'Linus Torvalds', 'linus@kernel.org', 'pro', 1),
+                    (4, 'Margaret Hamilton', 'margaret@apollo.space', 'pro', 1),
+                    (5, 'Donald Knuth', 'knuth@tex.edu', 'standard', 1);
+
+                INSERT OR IGNORE INTO orders (id, customer_id, status, total_cents, notes) VALUES
+                    (101, 1, 'shipped', 42500, 'Priority delivery'),
+                    (102, 1, 'pending', 18900, 'Verify billing address'),
+                    (103, 2, 'shipped', 99000, 'Annual license'),
+                    (104, 3, 'processing', 12000, NULL),
+                    (105, 4, 'shipped', 64000, 'Flight-ready packaging');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var connId = $"conn_{Guid.NewGuid():N}";
+        manifest.Connections.Add(new ConnectionConfig
+        {
+            Id = connId,
+            Name = "Sample Store (Local SQLite)",
+            Kind = DatabaseKind.Sqlite,
+            FilePath = sampleDbPath
+        });
+
+        var file1Path = "queries/active-customers.sql";
+        var file1V1 = "-- Active Customers (Editable Grid Demo)\nSELECT id, full_name, email, tier, active\nFROM customers\nORDER BY id;\n";
+        var file1V2 = "-- Active Customers (Editable Grid Demo)\n-- Tip: Double-click any cell in the results grid below to stage inline edits!\nSELECT id, full_name, email, tier, active\nFROM customers\nWHERE active = 1\nORDER BY id;\n";
+        File.WriteAllText(ResolveSafePath(manifest.RootPath, file1Path), file1V2);
+
+        var file1 = new SqlFileEntry
+        {
+            Id = $"file_{Guid.NewGuid():N}",
+            DisplayName = "Active Customers (Editable)",
+            RelativePath = file1Path,
+            Description = "Single-table query with primary key — supports DataGrip-style inline editing",
+            Tags = ["customers", "editable"],
+            DefaultConnectionId = connId
+        };
+        manifest.Files.Add(file1);
+        _appDb.RecordFileSnapshot(manifest.Id, file1.Id, file1V1, "create", "Initial query");
+        _appDb.RecordFileSnapshot(manifest.Id, file1.Id, file1V2, "save", "Added active filter");
+
+        var file2Path = "queries/revenue-by-customer.sql";
+        var file2Sql = "-- Customer Order Summary (Read-Only Aggregate)\nSELECT c.full_name, c.tier, COUNT(o.id) AS order_count, ROUND(SUM(o.total_cents) / 100.0, 2) AS total_usd\nFROM customers c\nLEFT JOIN orders o ON o.customer_id = c.id\nGROUP BY c.id, c.full_name, c.tier\nORDER BY total_usd DESC;\n";
+        File.WriteAllText(ResolveSafePath(manifest.RootPath, file2Path), file2Sql);
+
+        var file2 = new SqlFileEntry
+        {
+            Id = $"file_{Guid.NewGuid():N}",
+            DisplayName = "Revenue by Customer",
+            RelativePath = file2Path,
+            Description = "Joined aggregate summary",
+            Tags = ["reporting", "orders"],
+            DefaultConnectionId = connId
+        };
+        manifest.Files.Add(file2);
+        _appDb.RecordFileSnapshot(manifest.Id, file2.Id, file2Sql, "create", "Initial report");
+    }
+
+    private static string ManifestPath(string rootPath) => Path.Combine(rootPath, ".dbproj", "project.json");
+
+    private static ProjectManifest? TryLoadManifest(string rootPath)
+    {
+        var path = ManifestPath(rootPath);
+        if (!File.Exists(path)) return null;
+        var json = File.ReadAllText(path);
+        var parsed = JsonSerializer.Deserialize<ProjectManifest>(json, JsonOptions);
+        return parsed is null ? null : parsed with { RootPath = rootPath };
+    }
+
+    private static void SaveManifest(ProjectManifest manifest)
+    {
+        var path = ManifestPath(manifest.RootPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, JsonSerializer.Serialize(manifest, JsonOptions));
+    }
+
+    private static string ResolveSafePath(string rootPath, string relativePath)
+    {
+        var fullRoot = Path.GetFullPath(rootPath);
+        var combined = Path.GetFullPath(Path.Combine(fullRoot, relativePath));
+        if (!combined.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("File path escapes project root.");
+        }
+        return combined;
+    }
+
+    private static string Slugify(string name)
+    {
+        var slug = NonAlphaNumRegex().Replace(name.ToLowerInvariant(), "-").Trim('-');
+        return string.IsNullOrWhiteSpace(slug) ? "query" : slug;
+    }
+
+    [GeneratedRegex("[^a-z0-9]+")]
+    private static partial Regex NonAlphaNumRegex();
+}

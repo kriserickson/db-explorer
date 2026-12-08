@@ -1,0 +1,347 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using DbExplorer.Engine.Models;
+using Microsoft.Data.Sqlite;
+
+namespace DbExplorer.Engine.Services;
+
+public sealed class AppDatabase
+{
+    private readonly string _connectionString;
+    private readonly VaultService _vault;
+
+    public string DataDirectory { get; }
+
+    public AppDatabase(VaultService vault, string? customDataDir = null)
+    {
+        _vault = vault;
+        DataDirectory = customDataDir
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DbExplorer");
+        Directory.CreateDirectory(DataDirectory);
+
+        var dbPath = Path.Combine(DataDirectory, "dbexplorer.sqlite");
+        _connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared
+        }.ToString();
+
+        InitializeSchema();
+    }
+
+    private SqliteConnection Open()
+    {
+        var conn = new SqliteConnection(_connectionString);
+        conn.Open();
+        using var pragma = conn.CreateCommand();
+        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;";
+        pragma.ExecuteNonQuery();
+        return conn;
+    }
+
+    private void InitializeSchema()
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS projects_index (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vault_secrets (
+                secret_id TEXT PRIMARY KEY,
+                nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS file_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                label TEXT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                content_gzip BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_file_history_lookup
+                ON file_history(project_id, file_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS schema_cache (
+                connection_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                database_name TEXT NOT NULL,
+                refreshed_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS query_runs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                file_id TEXT NULL,
+                sql_text TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                row_count INTEGER NOT NULL,
+                error TEXT NULL
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public List<(string Id, string Name, string RootPath)> ListProjectRoots()
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, name, root_path FROM projects_index ORDER BY updated_at DESC;";
+        using var reader = cmd.ExecuteReader();
+        var results = new List<(string, string, string)>();
+        while (reader.Read())
+        {
+            results.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+        }
+        return results;
+    }
+
+    public void UpsertProjectRoot(string id, string name, string rootPath)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO projects_index (id, name, root_path, updated_at)
+            VALUES ($id, $name, $root_path, $updated_at)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                root_path = excluded.root_path,
+                updated_at = excluded.updated_at;
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$name", name);
+        cmd.Parameters.AddWithValue("$root_path", rootPath);
+        cmd.Parameters.AddWithValue("$updated_at", DateTimeOffset.UtcNow.ToString("O"));
+        cmd.ExecuteNonQuery();
+    }
+
+    public string SaveSecret(string? existingRef, string plaintext)
+    {
+        var secretId = string.IsNullOrWhiteSpace(existingRef) ? $"sec_{Guid.NewGuid():N}" : existingRef;
+        var (nonce, cipher) = _vault.Encrypt(plaintext);
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO vault_secrets (secret_id, nonce, ciphertext, updated_at)
+            VALUES ($id, $nonce, $cipher, $updated_at)
+            ON CONFLICT(secret_id) DO UPDATE SET
+                nonce = excluded.nonce,
+                ciphertext = excluded.ciphertext,
+                updated_at = excluded.updated_at;
+            """;
+        cmd.Parameters.AddWithValue("$id", secretId);
+        cmd.Parameters.AddWithValue("$nonce", nonce);
+        cmd.Parameters.AddWithValue("$cipher", cipher);
+        cmd.Parameters.AddWithValue("$updated_at", DateTimeOffset.UtcNow.ToString("O"));
+        cmd.ExecuteNonQuery();
+        return secretId;
+    }
+
+    public string? GetSecret(string? secretRef)
+    {
+        if (string.IsNullOrWhiteSpace(secretRef)) return null;
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT nonce, ciphertext FROM vault_secrets WHERE secret_id = $id;";
+        cmd.Parameters.AddWithValue("$id", secretRef);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        var nonce = (byte[])reader[0];
+        var cipher = (byte[])reader[1];
+        return _vault.Decrypt(nonce, cipher);
+    }
+
+    public FileHistoryItem? RecordFileSnapshot(string projectId, string fileId, string content, string trigger, string? label = null)
+    {
+        var bytes = Encoding.UTF8.GetBytes(content);
+        var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+        using var conn = Open();
+
+        // Deduplicate against latest snapshot unless an explicit label was provided
+        if (string.IsNullOrWhiteSpace(label))
+        {
+            using var latestCmd = conn.CreateCommand();
+            latestCmd.CommandText = """
+                SELECT sha256 FROM file_history
+                WHERE project_id = $pid AND file_id = $fid
+                ORDER BY id DESC LIMIT 1;
+                """;
+            latestCmd.Parameters.AddWithValue("$pid", projectId);
+            latestCmd.Parameters.AddWithValue("$fid", fileId);
+            var latestSha = latestCmd.ExecuteScalar() as string;
+            if (latestSha == sha)
+            {
+                return null;
+            }
+        }
+
+        var compressed = Compress(bytes);
+        var now = DateTimeOffset.UtcNow;
+
+        using var insert = conn.CreateCommand();
+        insert.CommandText = """
+            INSERT INTO file_history (project_id, file_id, created_at, trigger, label, sha256, size_bytes, content_gzip)
+            VALUES ($pid, $fid, $ts, $trigger, $label, $sha, $size, $blob);
+            SELECT last_insert_rowid();
+            """;
+        insert.Parameters.AddWithValue("$pid", projectId);
+        insert.Parameters.AddWithValue("$fid", fileId);
+        insert.Parameters.AddWithValue("$ts", now.ToString("O"));
+        insert.Parameters.AddWithValue("$trigger", trigger);
+        insert.Parameters.AddWithValue("$label", (object?)label ?? DBNull.Value);
+        insert.Parameters.AddWithValue("$sha", sha);
+        insert.Parameters.AddWithValue("$size", bytes.Length);
+        insert.Parameters.AddWithValue("$blob", compressed);
+
+        var id = Convert.ToInt64(insert.ExecuteScalar());
+        return new FileHistoryItem(id, projectId, fileId, now, trigger, label, sha, bytes.Length);
+    }
+
+    public List<FileHistoryItem> ListFileHistory(string projectId, string fileId, int limit = 100)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, project_id, file_id, created_at, trigger, label, sha256, size_bytes
+            FROM file_history
+            WHERE project_id = $pid AND file_id = $fid
+            ORDER BY id DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$pid", projectId);
+        cmd.Parameters.AddWithValue("$fid", fileId);
+        cmd.Parameters.AddWithValue("$limit", limit);
+
+        var items = new List<FileHistoryItem>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            items.Add(new FileHistoryItem(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                DateTimeOffset.Parse(reader.GetString(3)),
+                reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.GetString(6),
+                reader.GetInt32(7)
+            ));
+        }
+        return items;
+    }
+
+    public FileHistoryDetail? GetFileHistoryDetail(long historyId)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, project_id, file_id, created_at, trigger, label, sha256, size_bytes, content_gzip
+            FROM file_history
+            WHERE id = $id;
+            """;
+        cmd.Parameters.AddWithValue("$id", historyId);
+
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+
+        var meta = new FileHistoryItem(
+            reader.GetInt64(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            DateTimeOffset.Parse(reader.GetString(3)),
+            reader.GetString(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5),
+            reader.GetString(6),
+            reader.GetInt32(7)
+        );
+        var content = Encoding.UTF8.GetString(Decompress((byte[])reader[8]));
+        return new FileHistoryDetail(meta, content);
+    }
+
+    public void SaveSchemaCache(DatabaseSchemaResponse schema)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO schema_cache (connection_id, kind, database_name, refreshed_at, payload_json)
+            VALUES ($cid, $kind, $db, $ts, $json)
+            ON CONFLICT(connection_id) DO UPDATE SET
+                kind = excluded.kind,
+                database_name = excluded.database_name,
+                refreshed_at = excluded.refreshed_at,
+                payload_json = excluded.payload_json;
+            """;
+        cmd.Parameters.AddWithValue("$cid", schema.ConnectionId);
+        cmd.Parameters.AddWithValue("$kind", schema.Kind.ToString());
+        cmd.Parameters.AddWithValue("$db", schema.DatabaseName);
+        cmd.Parameters.AddWithValue("$ts", schema.RefreshedAt.ToString("O"));
+        cmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(schema));
+        cmd.ExecuteNonQuery();
+    }
+
+    public DatabaseSchemaResponse? GetCachedSchema(string connectionId)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT payload_json FROM schema_cache WHERE connection_id = $cid;";
+        cmd.Parameters.AddWithValue("$cid", connectionId);
+        var json = cmd.ExecuteScalar() as string;
+        return json is null ? null : JsonSerializer.Deserialize<DatabaseSchemaResponse>(json);
+    }
+
+    public void RecordQueryRun(string queryId, string projectId, string connectionId, string? fileId, string sql, long durationMs, int rowCount, string? error)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO query_runs (id, project_id, connection_id, file_id, sql_text, started_at, duration_ms, row_count, error)
+            VALUES ($id, $pid, $cid, $fid, $sql, $ts, $dur, $rows, $err);
+            """;
+        cmd.Parameters.AddWithValue("$id", queryId);
+        cmd.Parameters.AddWithValue("$pid", projectId);
+        cmd.Parameters.AddWithValue("$cid", connectionId);
+        cmd.Parameters.AddWithValue("$fid", (object?)fileId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$sql", sql);
+        cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
+        cmd.Parameters.AddWithValue("$dur", durationMs);
+        cmd.Parameters.AddWithValue("$rows", rowCount);
+        cmd.Parameters.AddWithValue("$err", (object?)error ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
+    }
+
+    private static byte[] Compress(byte[] input)
+    {
+        using var output = new MemoryStream();
+        using (var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            gzip.Write(input, 0, input.Length);
+        }
+        return output.ToArray();
+    }
+
+    private static byte[] Decompress(byte[] compressed)
+    {
+        using var input = new MemoryStream(compressed);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        gzip.CopyTo(output);
+        return output.ToArray();
+    }
+}

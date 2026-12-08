@@ -1,0 +1,68 @@
+name: Build & Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-tauri:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            sidecar_target: win32-x64
+            tauri_args: ''
+          - platform: macos-latest
+            sidecar_target: darwin-arm64
+            tauri_args: '--target aarch64-apple-darwin'
+          - platform: macos-latest
+            sidecar_target: darwin-x64
+            tauri_args: '--target x86_64-apple-darwin'
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.sidecar_target == 'darwin-x64' && 'x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Publish self-contained C# sidecar
+        env:
+          SIDECAR_TARGET: ${{ matrix.sidecar_target }}
+        run: pnpm build:sidecar
+
+      - name: Build Tauri app bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'DB Explorer v__VERSION__'
+          releaseDraft: true
+          args: ${{ matrix.tauri_args }}

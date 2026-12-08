@@ -1,0 +1,293 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
+using System.Diagnostics;
+using DbExplorer.Engine.Models;
+using DbExplorer.Engine.Providers;
+
+namespace DbExplorer.Engine.Services;
+
+public sealed class QueryExecutionService
+{
+    private readonly ProjectService _projects;
+    private readonly AppDatabase _appDb;
+    private readonly ProviderRegistry _providers;
+    private readonly SshTunnelManager _tunnels;
+    private readonly GridEditEngine _gridEdit;
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeQueries = new();
+
+    public QueryExecutionService(
+        ProjectService projects,
+        AppDatabase appDb,
+        ProviderRegistry providers,
+        SshTunnelManager tunnels,
+        GridEditEngine gridEdit)
+    {
+        _projects = projects;
+        _appDb = appDb;
+        _providers = providers;
+        _tunnels = tunnels;
+        _gridEdit = gridEdit;
+    }
+
+    public async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenConnectionAsync(
+        ProjectManifest project,
+        ConnectionConfig config,
+        CancellationToken ct)
+    {
+        var provider = _providers.Resolve(config.Kind);
+        var password = _appDb.GetSecret(config.SecretRef);
+        TunnelLease? lease = null;
+        string? hostOverride = null;
+        int? portOverride = null;
+
+        if (!string.IsNullOrWhiteSpace(config.SshProfileId) && config.Kind != DatabaseKind.Sqlite)
+        {
+            var sshProfile = project.SshProfiles.FirstOrDefault(s => s.Id == config.SshProfileId)
+                ?? throw new KeyNotFoundException($"SSH profile '{config.SshProfileId}' not found.");
+            var remoteHost = config.Host ?? "127.0.0.1";
+            var remotePort = config.Port ?? provider.DefaultPort;
+            lease = await _tunnels.AcquireAsync(sshProfile, remoteHost, remotePort, ct);
+            hostOverride = lease.LocalHost;
+            portOverride = lease.LocalPort;
+        }
+
+        try
+        {
+            var conn = provider.CreateConnection(config, password, hostOverride, portOverride);
+            await conn.OpenAsync(ct);
+            return (conn, provider, lease);
+        }
+        catch
+        {
+            lease?.Dispose();
+            throw;
+        }
+    }
+
+    public async Task<ConnectionTestResponse> TestConnectionAsync(string projectId, string connectionId, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
+            ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
+
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            var (conn, _, tunnel) = await OpenConnectionAsync(project, config, ct);
+            using (tunnel)
+            await using (conn)
+            {
+                sw.Stop();
+                return new ConnectionTestResponse(true, "Connected successfully.", sw.ElapsedMilliseconds, conn.ServerVersion);
+            }
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return new ConnectionTestResponse(false, ex.Message, sw.ElapsedMilliseconds);
+        }
+    }
+
+    public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct)
+    {
+        if (!forceRefresh)
+        {
+            var cached = _appDb.GetCachedSchema(connectionId);
+            if (cached is not null) return cached;
+        }
+
+        var project = _projects.GetProject(projectId);
+        var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
+            ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
+
+        var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        using (tunnel)
+        await using (conn)
+        {
+            var schema = await provider.IntrospectSchemaAsync(conn, config, ct);
+            _appDb.SaveSchemaCache(schema);
+            return schema;
+        }
+    }
+
+    public async Task<ExecuteQueryResponse> ExecuteAsync(ExecuteQueryRequest req, CancellationToken httpCt)
+    {
+        var project = _projects.GetProject(req.ProjectId);
+        var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
+            ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
+
+        // Auto-snapshot SQL file on execution so the user can always revert to any executed query!
+        if (!string.IsNullOrWhiteSpace(req.FileId))
+        {
+            _appDb.RecordFileSnapshot(req.ProjectId, req.FileId, req.Sql, "execute");
+        }
+
+        var queryId = $"q_{Guid.NewGuid():N}";
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(httpCt);
+        _activeQueries[queryId] = linkedCts;
+        var sw = Stopwatch.StartNew();
+
+        try
+        {
+            var cachedSchema = _appDb.GetCachedSchema(config.Id);
+            var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, linkedCts.Token);
+            using (tunnel)
+            await using (conn)
+            {
+                if (cachedSchema is null)
+                {
+                    try
+                    {
+                        cachedSchema = await provider.IntrospectSchemaAsync(conn, config, linkedCts.Token);
+                        _appDb.SaveSchemaCache(cachedSchema);
+                    }
+                    catch { /* Schema cache warm-up is best-effort */ }
+                }
+
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = req.Sql;
+                cmd.CommandTimeout = 60;
+
+                await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, linkedCts.Token);
+                var columns = ReadColumns(reader);
+                var rows = new List<object?[]>();
+                var truncated = false;
+                var maxRows = Math.Clamp(req.MaxRows, 1, 50_000);
+
+                while (await reader.ReadAsync(linkedCts.Token))
+                {
+                    if (rows.Count >= maxRows)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
+                    var row = new object?[reader.FieldCount];
+                    for (var i = 0; i < reader.FieldCount; i++)
+                    {
+                        var val = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                        row[i] = NormalizeCellValue(val);
+                    }
+                    rows.Add(row);
+                }
+
+                sw.Stop();
+                var editability = _gridEdit.AnalyzeEditability(req.Sql, columns, cachedSchema);
+                _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, req.FileId, req.Sql, sw.ElapsedMilliseconds, rows.Count, null);
+
+                return new ExecuteQueryResponse(
+                    queryId,
+                    columns,
+                    rows,
+                    reader.RecordsAffected,
+                    sw.ElapsedMilliseconds,
+                    truncated,
+                    editability
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, req.FileId, req.Sql, sw.ElapsedMilliseconds, 0, ex.Message);
+            return new ExecuteQueryResponse(
+                queryId,
+                [],
+                [],
+                0,
+                sw.ElapsedMilliseconds,
+                false,
+                new EditabilityReport(false, ex.Message, null, null, [], []),
+                ex.Message
+            );
+        }
+        finally
+        {
+            _activeQueries.TryRemove(queryId, out _);
+        }
+    }
+
+    public bool CancelQuery(string queryId)
+    {
+        if (_activeQueries.TryGetValue(queryId, out var cts))
+        {
+            cts.Cancel();
+            return true;
+        }
+        return false;
+    }
+
+    public async Task<GridApplyResponse> ApplyGridChangesAsync(GridChangesetRequest req, bool dryRun, CancellationToken ct)
+    {
+        var project = _projects.GetProject(req.ProjectId);
+        var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
+            ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
+
+        if (dryRun)
+        {
+            var provider = _providers.Resolve(config.Kind);
+            var stmts = _gridEdit.BuildStatements(provider, req);
+            return new GridApplyResponse(false, 0, stmts);
+        }
+
+        var (conn, resolvedProvider, tunnel) = await OpenConnectionAsync(project, config, ct);
+        using (tunnel)
+        await using (conn)
+        {
+            return await _gridEdit.ApplyChangesetAsync(conn, resolvedProvider, req, dryRun: false, ct);
+        }
+    }
+
+    private static List<ResultColumnInfo> ReadColumns(DbDataReader reader)
+    {
+        var result = new List<ResultColumnInfo>();
+        if (reader.FieldCount == 0) return result;
+
+        try
+        {
+            var schemaCols = reader.GetColumnSchema();
+            for (var i = 0; i < schemaCols.Count; i++)
+            {
+                var c = schemaCols[i];
+                result.Add(new ResultColumnInfo(
+                    i,
+                    c.ColumnName,
+                    c.DataTypeName ?? c.DataType?.Name ?? "TEXT",
+                    c.BaseSchemaName,
+                    c.BaseTableName,
+                    c.BaseColumnName,
+                    c.IsKey == true,
+                    c.IsUnique == true,
+                    c.IsReadOnly == true,
+                    c.IsAutoIncrement == true,
+                    c.AllowDBNull != false
+                ));
+            }
+            return result;
+        }
+        catch
+        {
+            for (var i = 0; i < reader.FieldCount; i++)
+            {
+                result.Add(new ResultColumnInfo(
+                    i,
+                    reader.GetName(i),
+                    reader.GetDataTypeName(i),
+                    null, null, reader.GetName(i),
+                    false, false, false, false, true
+                ));
+            }
+            return result;
+        }
+    }
+
+    private static object? NormalizeCellValue(object? value) => value switch
+    {
+        null => null,
+        byte[] bytes => $"0x{Convert.ToHexString(bytes.AsSpan(0, Math.Min(bytes.Length, 32)))}" + (bytes.Length > 32 ? $"... ({bytes.Length} B)" : ""),
+        DateTime dt => dt.ToString("O"),
+        DateTimeOffset dto => dto.ToString("O"),
+        Guid g => g.ToString(),
+        _ => value
+    };
+}

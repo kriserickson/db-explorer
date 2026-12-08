@@ -1,0 +1,242 @@
+using System.Text.Json.Serialization;
+
+namespace DbExplorer.Engine.Models;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum DatabaseKind
+{
+    Sqlite,
+    SqlServer,
+    Postgres,
+    MySql,
+    Firebird
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum SqlServerAuthMode
+{
+    SqlLogin,
+    WindowsIntegrated,
+    AzureActiveDirectoryInteractive,
+    AzureActiveDirectoryDefault
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum SshAuthType
+{
+    PrivateKey,
+    Password
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum AiExposureMode
+{
+    SchemaOnly,
+    SchemaAndDiagnostics,
+    ReadOnlySampling
+}
+
+public sealed record SshProfile
+{
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    public required string Host { get; init; }
+    public int Port { get; init; } = 22;
+    public required string Username { get; init; }
+    public SshAuthType AuthType { get; init; } = SshAuthType.PrivateKey;
+    public string? PrivateKeyPath { get; init; }
+    public string? SecretRef { get; init; }
+}
+
+public sealed record ConnectionConfig
+{
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    public required DatabaseKind Kind { get; init; }
+    public string? Host { get; init; }
+    public int? Port { get; init; }
+    public string? Database { get; init; }
+    public string? FilePath { get; init; }
+    public string? Username { get; init; }
+    public string? SecretRef { get; init; }
+    public SqlServerAuthMode SqlServerAuthMode { get; init; } = SqlServerAuthMode.SqlLogin;
+    public bool Encrypt { get; init; } = true;
+    public bool TrustServerCertificate { get; init; } = true;
+    public string? SshProfileId { get; init; }
+    public string? AdditionalParameters { get; init; }
+}
+
+public sealed record SqlFileEntry
+{
+    public required string Id { get; init; }
+    public required string DisplayName { get; init; }
+    public required string RelativePath { get; init; }
+    public string? Description { get; init; }
+    public List<string> Tags { get; init; } = [];
+    public string? DefaultConnectionId { get; init; }
+    public string? DefaultDatabase { get; init; }
+    public DateTimeOffset UpdatedAt { get; init; } = DateTimeOffset.UtcNow;
+}
+
+public sealed record ProjectManifest
+{
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    public required string RootPath { get; init; }
+    public List<SqlFileEntry> Files { get; init; } = [];
+    public List<ConnectionConfig> Connections { get; init; } = [];
+    public List<SshProfile> SshProfiles { get; init; } = [];
+}
+
+public sealed record CreateProjectRequest(string Name, string RootPath, bool SeedSample = false);
+public sealed record CreateSqlFileRequest(string DisplayName, string? RelativePath, string? InitialContent, string? DefaultConnectionId);
+public sealed record UpdateSqlFileRequest(string Content, string? DisplayName = null, string? DefaultConnectionId = null, string Trigger = "save", string? Label = null);
+public sealed record UpsertConnectionRequest(ConnectionConfig Connection, string? Password);
+public sealed record UpsertSshProfileRequest(SshProfile Profile, string? Secret);
+
+public sealed record SqlFileContentResponse(SqlFileEntry File, string Content);
+
+public sealed record FileHistoryItem(
+    long Id,
+    string ProjectId,
+    string FileId,
+    DateTimeOffset CreatedAt,
+    string Trigger,
+    string? Label,
+    string Sha256,
+    int SizeBytes
+);
+
+public sealed record FileHistoryDetail(
+    FileHistoryItem Meta,
+    string Content
+);
+
+public sealed record SchemaColumnInfo(
+    string Name,
+    string DataType,
+    bool IsNullable,
+    bool IsPrimaryKey,
+    bool IsAutoIncrement,
+    string? DefaultValue
+);
+
+public sealed record SchemaForeignKeyInfo(
+    string Name,
+    string ColumnName,
+    string ReferencedSchema,
+    string ReferencedTable,
+    string ReferencedColumn
+);
+
+public sealed record SchemaTableInfo(
+    string Schema,
+    string Name,
+    string ObjectType, // TABLE | VIEW
+    List<SchemaColumnInfo> Columns,
+    List<SchemaForeignKeyInfo> ForeignKeys
+);
+
+public sealed record DatabaseSchemaResponse(
+    string ConnectionId,
+    DatabaseKind Kind,
+    string DatabaseName,
+    DateTimeOffset RefreshedAt,
+    List<SchemaTableInfo> Objects
+);
+
+public sealed record ResultColumnInfo(
+    int Ordinal,
+    string Name,
+    string DataTypeName,
+    string? BaseSchemaName,
+    string? BaseTableName,
+    string? BaseColumnName,
+    bool IsKey,
+    bool IsUnique,
+    bool IsReadOnly,
+    bool IsAutoIncrement,
+    bool AllowDbNull
+);
+
+public sealed record EditabilityReport(
+    bool Editable,
+    string? Reason,
+    string? TargetSchema,
+    string? TargetTable,
+    List<string> KeyColumns,
+    List<string> EditableColumns
+);
+
+public sealed record ExecuteQueryRequest(
+    string ProjectId,
+    string ConnectionId,
+    string Sql,
+    string? FileId = null,
+    int MaxRows = 1000
+);
+
+public sealed record ExecuteQueryResponse(
+    string QueryId,
+    List<ResultColumnInfo> Columns,
+    List<object?[]> Rows,
+    int RowsAffected,
+    long DurationMs,
+    bool Truncated,
+    EditabilityReport Editability,
+    string? Error = null
+);
+
+public sealed record GridRowUpdate(
+    Dictionary<string, object?> KeyValues,
+    Dictionary<string, object?> ChangedValues
+);
+
+public sealed record GridChangesetRequest(
+    string ProjectId,
+    string ConnectionId,
+    string? TargetSchema,
+    string TargetTable,
+    List<string> KeyColumns,
+    List<GridRowUpdate> Updates,
+    List<Dictionary<string, object?>> Inserts,
+    List<Dictionary<string, object?>> Deletes
+);
+
+public sealed record GeneratedStatement(string Sql, Dictionary<string, object?> Parameters);
+
+public sealed record GridApplyResponse(
+    bool Applied,
+    int AffectedRows,
+    List<GeneratedStatement> Statements,
+    string? Error = null
+);
+
+public sealed record AiChatMessage(string Role, string Content);
+
+public sealed record AiChatRequest(
+    string ProjectId,
+    string? ConnectionId,
+    string? ActiveSql,
+    string? LastError,
+    AiExposureMode ExposureMode,
+    List<AiChatMessage> Messages,
+    AiProviderSettings? ProviderSettings = null
+);
+
+public sealed record AiProviderSettings(
+    string Provider, // openai | anthropic | ollama | custom
+    string? BaseUrl,
+    string? Model,
+    string? ApiKey
+);
+
+public sealed record AiChatResponse(
+    string Reply,
+    string? SuggestedSql,
+    List<string> ContextUsed,
+    AiExposureMode ExposureMode,
+    bool UsedLocalFallback
+);
+
+public sealed record ConnectionTestResponse(bool Success, string Message, long LatencyMs, string? ServerVersion = null);

@@ -1,0 +1,95 @@
+using System.Data.Common;
+using DbExplorer.Engine.Models;
+using Microsoft.Data.Sqlite;
+
+namespace DbExplorer.Engine.Providers;
+
+public sealed class SqliteProvider : IDatabaseProvider
+{
+    public DatabaseKind Kind => DatabaseKind.Sqlite;
+    public int DefaultPort => 0;
+
+    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride)
+    {
+        var path = config.FilePath ?? config.Database ?? ":memory:";
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadWriteCreate
+        };
+        return new SqliteConnection(builder.ToString());
+    }
+
+    public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        var objects = new List<SchemaTableInfo>();
+        var tableRows = new List<(string Name, string Type)>();
+
+        await using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT name, UPPER(type)
+                FROM sqlite_master
+                WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+                ORDER BY type, name;
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                tableRows.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        foreach (var (name, objType) in tableRows)
+        {
+            var columns = new List<SchemaColumnInfo>();
+            var fks = new List<SchemaForeignKeyInfo>();
+
+            await using (var colCmd = connection.CreateCommand())
+            {
+                colCmd.CommandText = $"PRAGMA table_info({QuoteIdentifier(name)});";
+                await using var reader = await colCmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    var colName = reader.GetString(1);
+                    var dataType = reader.IsDBNull(2) ? "TEXT" : reader.GetString(2);
+                    var notNull = reader.GetInt32(3) != 0;
+                    var defaultVal = reader.IsDBNull(4) ? null : reader.GetValue(4)?.ToString();
+                    var pk = reader.GetInt32(5) > 0;
+                    var isAutoInc = pk && dataType.Equals("INTEGER", StringComparison.OrdinalIgnoreCase);
+
+                    columns.Add(new SchemaColumnInfo(colName, dataType, !notNull && !pk, pk, isAutoInc, defaultVal));
+                }
+            }
+
+            if (objType == "TABLE")
+            {
+                await using var fkCmd = connection.CreateCommand();
+                fkCmd.CommandText = $"PRAGMA foreign_key_list({QuoteIdentifier(name)});";
+                await using var reader = await fkCmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    var id = reader.GetInt32(0);
+                    var refTable = reader.GetString(2);
+                    var fromCol = reader.GetString(3);
+                    var toCol = reader.IsDBNull(4) ? "id" : reader.GetString(4);
+                    fks.Add(new SchemaForeignKeyInfo($"fk_{name}_{id}", fromCol, "main", refTable, toCol));
+                }
+            }
+
+            objects.Add(new SchemaTableInfo("main", name, objType, columns, fks));
+        }
+
+        return new DatabaseSchemaResponse(
+            config.Id,
+            DatabaseKind.Sqlite,
+            Path.GetFileName(config.FilePath ?? config.Database ?? "sqlite"),
+            DateTimeOffset.UtcNow,
+            objects
+        );
+    }
+
+    public string QuoteIdentifier(string identifier) => $"\"{identifier.Replace("\"", "\"\"")}\"";
+    public string ParameterName(int index) => $"@p{index}";
+    public string FormatQualifiedTable(string? schema, string table) => QuoteIdentifier(table);
+}

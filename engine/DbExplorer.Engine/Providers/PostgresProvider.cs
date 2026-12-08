@@ -1,0 +1,105 @@
+using System.Data.Common;
+using DbExplorer.Engine.Models;
+using Npgsql;
+
+namespace DbExplorer.Engine.Providers;
+
+public sealed class PostgresProvider : IDatabaseProvider
+{
+    public DatabaseKind Kind => DatabaseKind.Postgres;
+    public int DefaultPort => 5432;
+
+    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride)
+    {
+        var builder = new NpgsqlConnectionStringBuilder
+        {
+            Host = hostOverride ?? config.Host ?? "localhost",
+            Port = portOverride ?? config.Port ?? DefaultPort,
+            Database = config.Database ?? "postgres",
+            Username = config.Username ?? "postgres",
+            Password = password ?? string.Empty,
+            SslMode = config.Encrypt ? SslMode.Prefer : SslMode.Disable,
+            Timeout = 15
+        };
+        return new NpgsqlConnection(builder.ConnectionString);
+    }
+
+    public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        var tableMap = new Dictionary<(string Schema, string Name), SchemaTableInfo>();
+
+        await using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT table_schema, table_name,
+                       CASE WHEN table_type = 'VIEW' THEN 'VIEW' ELSE 'TABLE' END
+                FROM information_schema.tables
+                WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                ORDER BY table_schema, table_name;
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var key = (reader.GetString(0), reader.GetString(1));
+                tableMap[key] = new SchemaTableInfo(key.Item1, key.Item2, reader.GetString(2), [], []);
+            }
+        }
+
+        var pkSet = new HashSet<(string, string, string)>();
+        await using (var pkCmd = connection.CreateCommand())
+        {
+            pkCmd.CommandText = """
+                SELECT ku.table_schema, ku.table_name, ku.column_name
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage ku
+                  ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
+                WHERE tc.constraint_type = 'PRIMARY KEY';
+                """;
+            await using var reader = await pkCmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                pkSet.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+            }
+        }
+
+        await using (var colCmd = connection.CreateCommand())
+        {
+            colCmd.CommandText = """
+                SELECT table_schema, table_name, column_name, data_type,
+                       is_nullable = 'YES', column_default,
+                       is_identity = 'YES' OR COALESCE(column_default, '') LIKE 'nextval(%'
+                FROM information_schema.columns
+                WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                ORDER BY table_schema, table_name, ordinal_position;
+                """;
+            await using var reader = await colCmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var key = (reader.GetString(0), reader.GetString(1));
+                if (!tableMap.TryGetValue(key, out var tbl)) continue;
+                var colName = reader.GetString(2);
+                tbl.Columns.Add(new SchemaColumnInfo(
+                    colName,
+                    reader.GetString(3),
+                    reader.GetBoolean(4),
+                    pkSet.Contains((key.Item1, key.Item2, colName)),
+                    reader.GetBoolean(6),
+                    reader.IsDBNull(5) ? null : reader.GetString(5)
+                ));
+            }
+        }
+
+        return new DatabaseSchemaResponse(
+            config.Id,
+            DatabaseKind.Postgres,
+            config.Database ?? connection.Database,
+            DateTimeOffset.UtcNow,
+            tableMap.Values.ToList()
+        );
+    }
+
+    public string QuoteIdentifier(string identifier) => $"\"{identifier.Replace("\"", "\"\"")}\"";
+    public string ParameterName(int index) => $"@p{index}";
+    public string FormatQualifiedTable(string? schema, string table)
+        => string.IsNullOrWhiteSpace(schema) ? QuoteIdentifier(table) : $"{QuoteIdentifier(schema)}.{QuoteIdentifier(table)}";
+}

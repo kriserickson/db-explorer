@@ -1,0 +1,178 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using DbExplorer.Engine.Models;
+using DbExplorer.Engine.Providers;
+using DbExplorer.Engine.Services;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+
+var isDevMode = args.Contains("--dev") || Environment.GetEnvironmentVariable("DBEXPLORER_DEV") == "1";
+var listenPort = isDevMode
+    ? int.TryParse(Environment.GetEnvironmentVariable("DBEXPLORER_PORT"), out var p) ? p : 5142
+    : 0; // Ephemeral port when launched by Tauri sidecar
+
+string? sessionToken = null;
+string? vaultMasterKey = null;
+
+// When launched as a Tauri sidecar, read {"sessionToken","vaultMasterKey"} from stdin
+if (!isDevMode && Console.IsInputRedirected)
+{
+    var handshakeLine = await Console.In.ReadLineAsync();
+    if (!string.IsNullOrWhiteSpace(handshakeLine))
+    {
+        using var doc = JsonDocument.Parse(handshakeLine);
+        if (doc.RootElement.TryGetProperty("sessionToken", out var tok)) sessionToken = tok.GetString();
+        if (doc.RootElement.TryGetProperty("vaultMasterKey", out var key)) vaultMasterKey = key.GetString();
+    }
+}
+
+var builder = WebApplication.CreateBuilder(args);
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.Listen(IPAddress.Loopback, listenPort);
+});
+
+builder.Logging.ClearProviders();
+if (isDevMode)
+{
+    builder.Logging.AddConsole();
+}
+
+builder.Services.ConfigureHttpJsonOptions(opts =>
+{
+    opts.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+    opts.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
+});
+
+builder.Services.AddCors(opts =>
+{
+    opts.AddDefaultPolicy(policy =>
+        policy.AllowAnyHeader().AllowAnyMethod().SetIsOriginAllowed(origin =>
+            origin.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase)
+            || origin.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase)
+            || origin.StartsWith("tauri://", StringComparison.OrdinalIgnoreCase)
+            || origin.StartsWith("https://tauri.localhost", StringComparison.OrdinalIgnoreCase)));
+});
+
+builder.Services.AddSingleton(new VaultService(vaultMasterKey));
+builder.Services.AddSingleton<AppDatabase>();
+builder.Services.AddSingleton<ProjectService>();
+builder.Services.AddSingleton<SshTunnelManager>();
+builder.Services.AddSingleton<GridEditEngine>();
+builder.Services.AddSingleton<IDatabaseProvider, SqliteProvider>();
+builder.Services.AddSingleton<IDatabaseProvider, SqlServerProvider>();
+builder.Services.AddSingleton<IDatabaseProvider, PostgresProvider>();
+builder.Services.AddSingleton<IDatabaseProvider, MySqlProvider>();
+builder.Services.AddSingleton<IDatabaseProvider, FirebirdProvider>();
+builder.Services.AddSingleton<ProviderRegistry>();
+builder.Services.AddSingleton<QueryExecutionService>();
+builder.Services.AddHttpClient<AiAssistantService>();
+
+var app = builder.Build();
+app.UseCors();
+
+// Enforce one-time Bearer token when spawned by Tauri
+if (!string.IsNullOrWhiteSpace(sessionToken))
+{
+    app.Use(async (ctx, next) =>
+    {
+        if (ctx.Request.Method == HttpMethods.Options || ctx.Request.Path == "/api/health")
+        {
+            await next();
+            return;
+        }
+
+        var auth = ctx.Request.Headers.Authorization.ToString();
+        if (!string.Equals(auth, $"Bearer {sessionToken}", StringComparison.Ordinal))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        await next();
+    });
+}
+
+// Ensure there is at least one sample project on first launch
+var projectService = app.Services.GetRequiredService<ProjectService>();
+projectService.EnsureDefaultSampleProject();
+
+var api = app.MapGroup("/api");
+
+api.MapGet("/health", () => Results.Ok(new { status = "ok", engine = "DbExplorer.Engine", runtime = Environment.Version.ToString() }));
+
+// Projects & Named SQL Files
+api.MapGet("/projects", (ProjectService svc) => Results.Ok(svc.ListProjects()));
+api.MapPost("/projects", (CreateProjectRequest req, ProjectService svc) => Results.Ok(svc.CreateProject(req)));
+api.MapGet("/projects/{projectId}", (string projectId, ProjectService svc) => Results.Ok(svc.GetProject(projectId)));
+
+api.MapPost("/projects/{projectId}/files", (string projectId, CreateSqlFileRequest req, ProjectService svc)
+    => Results.Ok(svc.CreateSqlFile(projectId, req)));
+api.MapGet("/projects/{projectId}/files/{fileId}", (string projectId, string fileId, ProjectService svc)
+    => Results.Ok(svc.GetSqlFile(projectId, fileId)));
+api.MapPut("/projects/{projectId}/files/{fileId}", (string projectId, string fileId, UpdateSqlFileRequest req, ProjectService svc)
+    => Results.Ok(svc.UpdateSqlFile(projectId, fileId, req)));
+
+// File History (Right-click -> History -> Diff -> Revert)
+api.MapGet("/projects/{projectId}/files/{fileId}/history", (string projectId, string fileId, AppDatabase db)
+    => Results.Ok(db.ListFileHistory(projectId, fileId)));
+api.MapGet("/history/{historyId:long}", (long historyId, AppDatabase db) =>
+{
+    var detail = db.GetFileHistoryDetail(historyId);
+    return detail is null ? Results.NotFound() : Results.Ok(detail);
+});
+api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (string projectId, string fileId, long historyId, ProjectService svc)
+    => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId)));
+
+// Connections, SSH Profiles & Schema
+api.MapPost("/projects/{projectId}/connections", (string projectId, UpsertConnectionRequest req, ProjectService svc)
+    => Results.Ok(svc.UpsertConnection(projectId, req)));
+api.MapPost("/projects/{projectId}/ssh-profiles", (string projectId, UpsertSshProfileRequest req, ProjectService svc)
+    => Results.Ok(svc.UpsertSshProfile(projectId, req)));
+api.MapPost("/projects/{projectId}/connections/{connectionId}/test", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.TestConnectionAsync(projectId, connectionId, ct));
+api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct));
+
+// Query Execution & Cancellation
+api.MapPost("/queries/execute", (ExecuteQueryRequest req, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ExecuteAsync(req, ct));
+api.MapPost("/queries/{queryId}/cancel", (string queryId, QueryExecutionService qsvc)
+    => Results.Ok(new { cancelled = qsvc.CancelQuery(queryId) }));
+
+// Editable Results Grid (Preview & Apply)
+api.MapPost("/grid/preview", (GridChangesetRequest req, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ApplyGridChangesAsync(req, dryRun: true, ct));
+api.MapPost("/grid/apply", (GridChangesetRequest req, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ApplyGridChangesAsync(req, dryRun: false, ct));
+
+// Database-Aware AI Assistant
+api.MapPost("/ai/chat", (AiChatRequest req, AiAssistantService ai, CancellationToken ct)
+    => ai.ChatAsync(req, ct));
+
+await app.StartAsync();
+
+var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
+var boundUri = addresses?.Select(a => new Uri(a)).FirstOrDefault();
+var boundPort = boundUri?.Port ?? listenPort;
+
+// Sidecar readiness announcement consumed by Tauri Rust shell
+Console.Out.WriteLine(JsonSerializer.Serialize(new { port = boundPort, ready = true }));
+await Console.Out.FlushAsync();
+
+// Monitor stdin EOF when spawned by Tauri so we exit cleanly if parent dies
+if (!isDevMode && Console.IsInputRedirected)
+{
+    _ = Task.Run(async () =>
+    {
+        try
+        {
+            while (await Console.In.ReadLineAsync() is not null) { }
+        }
+        catch { }
+        await app.StopAsync();
+    });
+}
+
+await app.WaitForShutdownAsync();

@@ -1,0 +1,202 @@
+export type DatabaseKind = 'Sqlite' | 'SqlServer' | 'Postgres' | 'MySql' | 'Firebird';
+
+export type SqlServerAuthMode =
+  | 'SqlLogin'
+  | 'WindowsIntegrated'
+  | 'AzureActiveDirectoryInteractive'
+  | 'AzureActiveDirectoryDefault';
+
+export type SshAuthType = 'PrivateKey' | 'Password';
+
+export type AiExposureMode = 'SchemaOnly' | 'SchemaAndDiagnostics' | 'ReadOnlySampling';
+
+export interface SshProfile {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: SshAuthType;
+  privateKeyPath?: string | null;
+  secretRef?: string | null;
+}
+
+export interface ConnectionConfig {
+  id: string;
+  name: string;
+  kind: DatabaseKind;
+  host?: string | null;
+  port?: number | null;
+  database?: string | null;
+  filePath?: string | null;
+  username?: string | null;
+  secretRef?: string | null;
+  sqlServerAuthMode?: SqlServerAuthMode;
+  encrypt?: boolean;
+  trustServerCertificate?: boolean;
+  sshProfileId?: string | null;
+  additionalParameters?: string | null;
+}
+
+export interface SqlFileEntry {
+  id: string;
+  displayName: string;
+  relativePath: string;
+  description?: string | null;
+  tags: string[];
+  defaultConnectionId?: string | null;
+  defaultDatabase?: string | null;
+  updatedAt: string;
+}
+
+export interface ProjectManifest {
+  id: string;
+  name: string;
+  rootPath: string;
+  files: SqlFileEntry[];
+  connections: ConnectionConfig[];
+  sshProfiles: SshProfile[];
+}
+
+export interface SqlFileContentResponse {
+  file: SqlFileEntry;
+  content: string;
+}
+
+export interface FileHistoryItem {
+  id: number;
+  projectId: string;
+  fileId: string;
+  createdAt: string;
+  trigger: string;
+  label?: string | null;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface FileHistoryDetail {
+  meta: FileHistoryItem;
+  content: string;
+}
+
+export interface SchemaColumnInfo {
+  name: string;
+  dataType: string;
+  isNullable: boolean;
+  isPrimaryKey: boolean;
+  isAutoIncrement: boolean;
+  defaultValue?: string | null;
+}
+
+export interface SchemaForeignKeyInfo {
+  name: string;
+  columnName: string;
+  referencedSchema: string;
+  referencedTable: string;
+  referencedColumn: string;
+}
+
+export interface SchemaTableInfo {
+  schema: string;
+  name: string;
+  objectType: 'TABLE' | 'VIEW' | string;
+  columns: SchemaColumnInfo[];
+  foreignKeys: SchemaForeignKeyInfo[];
+}
+
+export interface DatabaseSchemaResponse {
+  connectionId: string;
+  kind: DatabaseKind;
+  databaseName: string;
+  refreshedAt: string;
+  objects: SchemaTableInfo[];
+}
+
+export interface ResultColumnInfo {
+  ordinal: number;
+  name: string;
+  dataTypeName: string;
+  baseSchemaName?: string | null;
+  baseTableName?: string | null;
+  baseColumnName?: string | null;
+  isKey: boolean;
+  isUnique: boolean;
+  isReadOnly: boolean;
+  isAutoIncrement: boolean;
+  allowDbNull: boolean;
+}
+
+export interface EditabilityReport {
+  editable: boolean;
+  reason?: string | null;
+  targetSchema?: string | null;
+  targetTable?: string | null;
+  keyColumns: string[];
+  editableColumns: string[];
+}
+
+export interface ExecuteQueryResponse {
+  queryId: string;
+  columns: ResultColumnInfo[];
+  rows: (unknown | null)[][];
+  rowsAffected: number;
+  durationMs: number;
+  truncated: boolean;
+  editability: EditabilityReport;
+  error?: string | null;
+}
+
+export interface GridRowUpdate {
+  keyValues: Record<string, unknown>;
+  changedValues: Record<string, unknown>;
+}
+
+export interface GridChangesetRequest {
+  projectId: string;
+  connectionId: string;
+  targetSchema?: string | null;
+  targetTable: string;
+  keyColumns: string[];
+  updates: GridRowUpdate[];
+  inserts: Record<string, unknown>[];
+  deletes: Record<string, unknown>[];
+}
+
+export interface GeneratedStatement {
+  sql: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface GridApplyResponse {
+  applied: boolean;
+  affectedRows: number;
+  statements: GeneratedStatement[];
+  error?: string | null;
+}
+
+export interface AiChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AiProviderSettings {
+  provider: 'openai' | 'ollama' | 'custom';
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+}
+
+export interface AiChatResponse {
+  reply: string;
+  suggestedSql?: string | null;
+  contextUsed: string[];
+  exposureMode: AiExposureMode;
+  usedLocalFallback: boolean;
+}
+
+export interface ConnectionTestResponse {
+  success: boolean;
+  message: string;
+  latencyMs: number;
+  serverVersion?: string | null;
+}
