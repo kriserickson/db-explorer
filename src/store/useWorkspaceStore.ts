@@ -2,11 +2,12 @@ import { create } from 'zustand';
 import { api } from '../api/client';
 import type {
   AiExposureMode,
+  ConnectionConfig,
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
   ProjectManifest,
-  SqlFileEntry,
 } from '../api/types';
+import { confirmDialog, promptDialog } from './useDialogStore';
 
 export interface PendingCellEdit {
   rowIndex: number;
@@ -15,195 +16,736 @@ export interface PendingCellEdit {
   newValue: unknown;
 }
 
+export interface ResultTarget {
+  projectId: string;
+  connectionId: string;
+  database: string | null;
+  sql: string;
+  queryId: string;
+}
+
+export interface EditorTab {
+  tabId: string;
+  fileId: string | null; // null = scratch console
+  title: string;
+  relativePath?: string;
+  content: string;
+  savedContent: string;
+  isDirty: boolean;
+  connectionId: string | null;
+  database: string | null;
+  isExecuting: boolean;
+  activeQueryId: string | null;
+  queryResult: ExecuteQueryResponse | null;
+  resultTarget: ResultTarget | null;
+  pendingEdits: Record<string, PendingCellEdit>;
+}
+
+export function schemaCacheKey(connectionId: string, database?: string | null): string {
+  return `${connectionId}::${database ?? ''}`;
+}
+
+function generateQueryId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `q_${crypto.randomUUID().replace(/-/g, '')}`;
+  }
+  return `q_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+let scratchCounter = 1;
+
 interface WorkspaceState {
   projects: ProjectManifest[];
   activeProjectId: string | null;
-  activeFile: SqlFileEntry | null;
-  activeConnectionId: string | null;
-  editorContent: string;
-  isDirty: boolean;
+  tabs: EditorTab[];
+  activeTabId: string | null;
+  tabsByProject: Record<string, EditorTab[]>;
+  activeTabIdByProject: Record<string, string | null>;
+  databasesByConn: Record<string, string[]>;
   schemas: Record<string, DatabaseSchemaResponse>;
-  isExecuting: boolean;
-  queryResult: ExecuteQueryResponse | null;
-  pendingEdits: Record<string, PendingCellEdit>; // key: `${rowIndex}::${columnName}`
   historyFileId: string | null;
   showConnectionModal: boolean;
+  editingConnection: ConnectionConfig | null;
+  showProjectModal: boolean;
+  showSshModal: boolean;
+  showCommandPalette: boolean;
   showAiPanel: boolean;
   aiExposureMode: AiExposureMode;
   statusMessage: string;
 
   bootstrap: () => Promise<void>;
+  reloadProjects: () => Promise<ProjectManifest[]>;
   selectProject: (projectId: string) => Promise<void>;
+  removeProjectState: (projectId: string) => void;
+
+  // Tabs & SQL Files
   openFile: (projectId: string, fileId: string) => Promise<void>;
-  createFile: (displayName: string) => Promise<void>;
-  setEditorContent: (sql: string) => void;
-  setActiveConnectionId: (connectionId: string | null) => void;
-  saveActiveFile: (trigger?: string, label?: string) => Promise<void>;
-  refreshSchema: (connectionId: string, force?: boolean) => Promise<void>;
-  runActiveQuery: (sqlOverride?: string) => Promise<void>;
+  openScratchTab: (opts?: { title?: string; content?: string; connectionId?: string | null; database?: string | null }) => void;
+  closeTab: (tabId: string) => Promise<void>;
+  setActiveTab: (tabId: string) => void;
+  createFile: (displayName: string, folder?: string | null, tags?: string[]) => Promise<void>;
+  updateFileMeta: (
+    fileId: string,
+    meta: { displayName?: string; folder?: string | null; tags?: string[] }
+  ) => Promise<void>;
+  deleteFile: (fileId: string, deleteFromDisk?: boolean) => Promise<void>;
+  setActiveTabContent: (sql: string) => void;
+  setActiveTabConnection: (connectionId: string | null, database?: string | null) => void;
+  setActiveTabDatabase: (database: string | null) => void;
+  saveActiveTab: (trigger?: string, label?: string) => Promise<void>;
+
+  // Connections, Databases & Schema
+  loadDatabases: (connectionId: string) => Promise<string[]>;
+  refreshSchema: (connectionId: string, force?: boolean, database?: string | null) => Promise<void>;
+  deleteConnection: (connectionId: string) => Promise<void>;
+  deleteSshProfile: (sshProfileId: string) => Promise<void>;
+
+  // Query Execution & Grid Edits
+  runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
+  rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
+  cancelActiveQuery: () => Promise<void>;
   stageCellEdit: (rowIndex: number, columnName: string, originalValue: unknown, newValue: unknown) => void;
   clearPendingEdits: () => void;
+  clearPendingEditsForTab: (projectId: string, tabId: string, expectedQueryId?: string) => void;
+
+  // Modals & UI
   openHistoryModal: (fileId: string | null) => void;
-  setShowConnectionModal: (open: boolean) => void;
+  openConnectionModal: (editing?: ConnectionConfig | null) => void;
+  closeConnectionModal: () => void;
+  setShowProjectModal: (open: boolean) => void;
+  setShowSshModal: (open: boolean) => void;
+  setShowCommandPalette: (open: boolean) => void;
   setShowAiPanel: (open: boolean) => void;
   setAiExposureMode: (mode: AiExposureMode) => void;
   setStatusMessage: (msg: string) => void;
 }
 
-export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
-  projects: [],
-  activeProjectId: null,
-  activeFile: null,
-  activeConnectionId: null,
-  editorContent: '',
-  isDirty: false,
-  schemas: {},
-  isExecuting: false,
-  queryResult: null,
-  pendingEdits: {},
-  historyFileId: null,
-  showConnectionModal: false,
-  showAiPanel: true,
-  aiExposureMode: 'SchemaOnly',
-  statusMessage: 'Connecting to C# engine...',
+export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
+  const updateTab = (tabId: string, updater: (t: EditorTab) => EditorTab) => {
+    set((s) => {
+      const nextTabs = s.tabs.map((t) => (t.tabId === tabId ? updater(t) : t));
+      return {
+        tabs: nextTabs,
+        tabsByProject: s.activeProjectId
+          ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
+          : s.tabsByProject,
+      };
+    });
+  };
 
-  bootstrap: async () => {
-    try {
-      const projects = await api.listProjects();
-      set({ projects, statusMessage: 'Engine ready' });
-      if (projects.length > 0) {
-        await get().selectProject(projects[0].id);
+  const updateProjectTab = (projectId: string, tabId: string, updater: (t: EditorTab) => EditorTab) => {
+    set((s) => {
+      if (s.activeProjectId === projectId) {
+        const nextTabs = s.tabs.map((t) => (t.tabId === tabId ? updater(t) : t));
+        return {
+          tabs: nextTabs,
+          tabsByProject: { ...s.tabsByProject, [projectId]: nextTabs },
+        };
       }
-    } catch (err) {
-      set({ statusMessage: `Engine unreachable: ${err instanceof Error ? err.message : String(err)}` });
-    }
-  },
-
-  selectProject: async (projectId) => {
-    const project = get().projects.find((p) => p.id === projectId);
-    if (!project) return;
-    const defaultConn = project.connections[0]?.id ?? null;
-    set({ activeProjectId: projectId, activeConnectionId: defaultConn, queryResult: null, pendingEdits: {} });
-
-    if (defaultConn) {
-      void get().refreshSchema(defaultConn, false);
-    }
-    if (project.files.length > 0) {
-      await get().openFile(projectId, project.files[0].id);
-    } else {
-      set({ activeFile: null, editorContent: '', isDirty: false });
-    }
-  },
-
-  openFile: async (projectId, fileId) => {
-    const res = await api.getSqlFile(projectId, fileId);
-    set({
-      activeFile: res.file,
-      editorContent: res.content,
-      isDirty: false,
-      activeConnectionId: res.file.defaultConnectionId ?? get().activeConnectionId,
-      statusMessage: `Opened ${res.file.displayName}`,
+      const stored = s.tabsByProject[projectId];
+      if (!stored) return s;
+      return {
+        tabsByProject: {
+          ...s.tabsByProject,
+          [projectId]: stored.map((t) => (t.tabId === tabId ? updater(t) : t)),
+        },
+      };
     });
-  },
+  };
 
-  createFile: async (displayName) => {
-    const { activeProjectId, activeConnectionId } = get();
-    if (!activeProjectId) return;
-    const res = await api.createSqlFile(activeProjectId, displayName, activeConnectionId);
-    const projects = await api.listProjects();
-    set({
-      projects,
-      activeFile: res.file,
-      editorContent: res.content,
-      isDirty: false,
-      statusMessage: `Created "${res.file.displayName}"`,
-    });
-  },
+  const executeForTab = async (
+    projectId: string,
+    tabId: string,
+    fileId: string | null,
+    connectionId: string,
+    database: string | null,
+    sql: string
+  ) => {
+    const queryId = generateQueryId();
+    updateProjectTab(projectId, tabId, (t) => ({
+      ...t,
+      isExecuting: true,
+      activeQueryId: queryId,
+      pendingEdits: {},
+    }));
+    set({ statusMessage: 'Executing query...' });
 
-  setEditorContent: (sql) => set({ editorContent: sql, isDirty: true }),
-
-  setActiveConnectionId: (connectionId) => {
-    set({ activeConnectionId: connectionId });
-    if (connectionId && !get().schemas[connectionId]) {
-      void get().refreshSchema(connectionId, false);
-    }
-  },
-
-  saveActiveFile: async (trigger = 'save', label) => {
-    const { activeProjectId, activeFile, editorContent, activeConnectionId } = get();
-    if (!activeProjectId || !activeFile) return;
-    const res = await api.saveSqlFile(activeProjectId, activeFile.id, editorContent, {
-      defaultConnectionId: activeConnectionId,
-      trigger,
-      label,
-    });
-    const projects = await api.listProjects();
-    set({
-      projects,
-      activeFile: res.file,
-      isDirty: false,
-      statusMessage: `Saved "${res.file.displayName}" (snapshot recorded)`,
-    });
-  },
-
-  refreshSchema: async (connectionId, force = true) => {
-    const { activeProjectId } = get();
-    if (!activeProjectId) return;
     try {
-      const schema = await api.getSchema(activeProjectId, connectionId, force);
-      set((s) => ({
-        schemas: { ...s.schemas, [connectionId]: schema },
-        statusMessage: `Loaded ${schema.objects.length} schema objects`,
-      }));
-    } catch (err) {
-      set({ statusMessage: `Schema error: ${err instanceof Error ? err.message : String(err)}` });
-    }
-  },
-
-  runActiveQuery: async (sqlOverride) => {
-    const { activeProjectId, activeConnectionId, activeFile, editorContent } = get();
-    if (!activeProjectId || !activeConnectionId) {
-      set({ statusMessage: 'Select a connection first.' });
-      return;
-    }
-    const sql = (sqlOverride ?? editorContent).trim();
-    if (!sql) return;
-
-    set({ isExecuting: true, pendingEdits: {}, statusMessage: 'Executing query...' });
-    try {
-      const result = await api.executeQuery(activeProjectId, activeConnectionId, sql, activeFile?.id);
+      const result = await api.executeQuery(projectId, connectionId, sql, fileId, database, queryId);
+      const target: ResultTarget = {
+        projectId,
+        connectionId,
+        database,
+        sql,
+        queryId: result.queryId,
+      };
+      updateProjectTab(projectId, tabId, (t) =>
+        t.activeQueryId === queryId
+          ? {
+              ...t,
+              isExecuting: false,
+              queryResult: result,
+              resultTarget: target,
+            }
+          : t
+      );
       set({
-        queryResult: result,
-        isExecuting: false,
         statusMessage: result.error
           ? `Query error (${result.durationMs} ms)`
           : `${result.rows.length} rows in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
       });
     } catch (err) {
+      updateProjectTab(projectId, tabId, (t) =>
+        t.activeQueryId === queryId ? { ...t, isExecuting: false } : t
+      );
       set({
-        isExecuting: false,
         statusMessage: `Execution failed: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
-  },
+  };
 
-  stageCellEdit: (rowIndex, columnName, originalValue, newValue) => {
-    const key = `${rowIndex}::${columnName}`;
-    set((s) => {
-      const next = { ...s.pendingEdits };
-      if (String(originalValue ?? '') === String(newValue ?? '')) {
-        delete next[key];
-      } else {
-        next[key] = { rowIndex, columnName, originalValue, newValue };
+  return {
+    projects: [],
+    activeProjectId: null,
+    tabs: [],
+    activeTabId: null,
+    tabsByProject: {},
+    activeTabIdByProject: {},
+    databasesByConn: {},
+    schemas: {},
+    historyFileId: null,
+    showConnectionModal: false,
+    editingConnection: null,
+    showProjectModal: false,
+    showSshModal: false,
+    showCommandPalette: false,
+    showAiPanel: true,
+    aiExposureMode: 'SchemaOnly',
+    statusMessage: 'Connecting to C# engine...',
+
+    bootstrap: async () => {
+      try {
+        const projects = await api.listProjects();
+        set({ projects, statusMessage: 'Engine ready' });
+        if (projects.length > 0) {
+          const currentId = get().activeProjectId;
+          const targetId = currentId && projects.some((p) => p.id === currentId) ? currentId : projects[0].id;
+          await get().selectProject(targetId);
+        }
+      } catch (err) {
+        set({ statusMessage: `Engine unreachable: ${err instanceof Error ? err.message : String(err)}` });
       }
-      return { pendingEdits: next };
-    });
-  },
+    },
 
-  clearPendingEdits: () => set({ pendingEdits: {} }),
-  openHistoryModal: (fileId) => set({ historyFileId: fileId }),
-  setShowConnectionModal: (open) => set({ showConnectionModal: open }),
-  setShowAiPanel: (open) => set({ showAiPanel: open }),
-  setAiExposureMode: (mode) => set({ aiExposureMode: mode }),
-  setStatusMessage: (msg) => set({ statusMessage: msg }),
-}));
+    reloadProjects: async () => {
+      const projects = await api.listProjects();
+      set({ projects });
+      return projects;
+    },
+
+    selectProject: async (projectId) => {
+      const state = get();
+      const project = state.projects.find((p) => p.id === projectId);
+      if (!project) return;
+      if (state.activeProjectId === projectId && state.tabs.length > 0) return;
+
+      // Persist outgoing project's tabs so unsaved edits and scratch consoles are preserved
+      const nextTabsByProject = { ...state.tabsByProject };
+      const nextActiveByProject = { ...state.activeTabIdByProject };
+      if (state.activeProjectId) {
+        nextTabsByProject[state.activeProjectId] = state.tabs;
+        nextActiveByProject[state.activeProjectId] = state.activeTabId;
+      }
+
+      const restoredTabs = nextTabsByProject[projectId];
+      const restoredActive = nextActiveByProject[projectId] ?? restoredTabs?.[0]?.tabId ?? null;
+
+      set({
+        activeProjectId: projectId,
+        tabs: restoredTabs ?? [],
+        activeTabId: restoredActive,
+        tabsByProject: nextTabsByProject,
+        activeTabIdByProject: nextActiveByProject,
+      });
+
+      const defaultConn = project.connections[0] ?? null;
+      if (defaultConn) {
+        if (!get().databasesByConn[defaultConn.id]) {
+          void get().loadDatabases(defaultConn.id);
+        }
+        if (!get().schemas[schemaCacheKey(defaultConn.id, defaultConn.database ?? null)]) {
+          void get().refreshSchema(defaultConn.id, false, defaultConn.database ?? null);
+        }
+      }
+
+      // Only open initial file/console if this project has never had tabs initialized yet
+      if (restoredTabs === undefined) {
+        if (project.files.length > 0) {
+          await get().openFile(projectId, project.files[0].id);
+        } else {
+          get().openScratchTab({
+            title: 'Console 1',
+            connectionId: defaultConn?.id ?? null,
+            database: defaultConn?.database ?? null,
+          });
+        }
+      }
+    },
+
+    removeProjectState: (projectId) => {
+      set((s) => {
+        const nextTabsByProject = { ...s.tabsByProject };
+        const nextActiveByProject = { ...s.activeTabIdByProject };
+        delete nextTabsByProject[projectId];
+        delete nextActiveByProject[projectId];
+        return {
+          tabsByProject: nextTabsByProject,
+          activeTabIdByProject: nextActiveByProject,
+        };
+      });
+    },
+
+    openFile: async (projectId, fileId) => {
+      const existingNow = get().tabs.find((t) => t.fileId === fileId);
+      if (existingNow && get().activeProjectId === projectId) {
+        set({ activeTabId: existingNow.tabId, statusMessage: `Switched to ${existingNow.title}` });
+        return;
+      }
+
+      const res = await api.getSqlFile(projectId, fileId);
+      const project = get().projects.find((p) => p.id === projectId);
+      const connId = res.file.defaultConnectionId ?? project?.connections[0]?.id ?? null;
+      const conn = project?.connections.find((c) => c.id === connId);
+      const db = res.file.defaultDatabase ?? conn?.database ?? null;
+
+      const tab: EditorTab = {
+        tabId: `tab_${fileId}`,
+        fileId: res.file.id,
+        title: res.file.displayName,
+        relativePath: res.file.relativePath,
+        content: res.content,
+        savedContent: res.content,
+        isDirty: false,
+        connectionId: connId,
+        database: db,
+        isExecuting: false,
+        activeQueryId: null,
+        queryResult: null,
+        resultTarget: null,
+        pendingEdits: {},
+      };
+
+      // Deduplicate against latest state after async fetch completes
+      set((s) => {
+        if (s.activeProjectId !== projectId) {
+          const projTabs = s.tabsByProject[projectId] ?? [];
+          if (projTabs.some((t) => t.fileId === fileId)) return s;
+          const updated = [...projTabs, tab];
+          return {
+            tabsByProject: { ...s.tabsByProject, [projectId]: updated },
+            activeTabIdByProject: { ...s.activeTabIdByProject, [projectId]: tab.tabId },
+          };
+        }
+
+        const alreadyOpen = s.tabs.find((t) => t.fileId === fileId);
+        if (alreadyOpen) {
+          return {
+            activeTabId: alreadyOpen.tabId,
+            activeTabIdByProject: { ...s.activeTabIdByProject, [projectId]: alreadyOpen.tabId },
+            statusMessage: `Switched to ${alreadyOpen.title}`,
+          };
+        }
+
+        const nextTabs = [...s.tabs, tab];
+        return {
+          tabs: nextTabs,
+          activeTabId: tab.tabId,
+          tabsByProject: { ...s.tabsByProject, [projectId]: nextTabs },
+          activeTabIdByProject: { ...s.activeTabIdByProject, [projectId]: tab.tabId },
+          statusMessage: `Opened ${res.file.displayName}`,
+        };
+      });
+
+      if (connId && !get().schemas[schemaCacheKey(connId, db)]) {
+        void get().refreshSchema(connId, false, db);
+      }
+    },
+
+    openScratchTab: (opts) => {
+      const activeTab = get().tabs.find((t) => t.tabId === get().activeTabId);
+      const project = get().projects.find((p) => p.id === get().activeProjectId);
+      const connId = opts?.connectionId ?? activeTab?.connectionId ?? project?.connections[0]?.id ?? null;
+      const db = opts?.database ?? activeTab?.database ?? null;
+      const title = opts?.title ?? `Console ${scratchCounter++}`;
+      const content = opts?.content ?? `-- ${title}\nSELECT 1;\n`;
+
+      const tab: EditorTab = {
+        tabId: `scratch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        fileId: null,
+        title,
+        content,
+        savedContent: content,
+        isDirty: false,
+        connectionId: connId,
+        database: db,
+        isExecuting: false,
+        activeQueryId: null,
+        queryResult: null,
+        resultTarget: null,
+        pendingEdits: {},
+      };
+
+      set((s) => {
+        const nextTabs = [...s.tabs, tab];
+        return {
+          tabs: nextTabs,
+          activeTabId: tab.tabId,
+          tabsByProject: s.activeProjectId
+            ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
+            : s.tabsByProject,
+          activeTabIdByProject: s.activeProjectId
+            ? { ...s.activeTabIdByProject, [s.activeProjectId]: tab.tabId }
+            : s.activeTabIdByProject,
+          statusMessage: `Opened ${title}`,
+        };
+      });
+    },
+
+    closeTab: async (tabId) => {
+      const target = get().tabs.find((t) => t.tabId === tabId);
+      if (!target) return;
+      if (target.isDirty) {
+        const ok = await confirmDialog({
+          title: 'Close Unsaved Tab?',
+          message: `"${target.title}" has unsaved changes. Closing it will discard those changes.`,
+          confirmLabel: 'Discard & Close',
+          destructive: true,
+        });
+        if (!ok) return;
+      }
+
+      set((s) => {
+        const idx = s.tabs.findIndex((t) => t.tabId === tabId);
+        if (idx < 0) return s;
+        const nextTabs = s.tabs.filter((t) => t.tabId !== tabId);
+        const nextActive =
+          s.activeTabId === tabId
+            ? (nextTabs[Math.min(idx, nextTabs.length - 1)]?.tabId ?? null)
+            : s.activeTabId;
+        return {
+          tabs: nextTabs,
+          activeTabId: nextActive,
+          tabsByProject: s.activeProjectId
+            ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
+            : s.tabsByProject,
+          activeTabIdByProject: s.activeProjectId
+            ? { ...s.activeTabIdByProject, [s.activeProjectId]: nextActive }
+            : s.activeTabIdByProject,
+        };
+      });
+    },
+
+    setActiveTab: (tabId) =>
+      set((s) => ({
+        activeTabId: tabId,
+        activeTabIdByProject: s.activeProjectId
+          ? { ...s.activeTabIdByProject, [s.activeProjectId]: tabId }
+          : s.activeTabIdByProject,
+      })),
+
+    createFile: async (displayName, folder, tags) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      if (!activeProjectId) return;
+      const activeTab = tabs.find((t) => t.tabId === activeTabId);
+      const res = await api.createSqlFile(activeProjectId, {
+        displayName,
+        defaultConnectionId: activeTab?.connectionId,
+        defaultDatabase: activeTab?.database,
+        folder: folder ?? null,
+        tags: tags ?? [],
+      });
+      await get().reloadProjects();
+      await get().openFile(activeProjectId, res.file.id);
+      set({ statusMessage: `Created "${res.file.displayName}"` });
+    },
+
+    updateFileMeta: async (fileId, meta) => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return;
+      const updated = await api.updateSqlFileMeta(activeProjectId, fileId, meta);
+      await get().reloadProjects();
+      set((s) => {
+        const nextTabs = s.tabs.map((t) => (t.fileId === fileId ? { ...t, title: updated.displayName } : t));
+        return {
+          tabs: nextTabs,
+          tabsByProject: { ...s.tabsByProject, [activeProjectId]: nextTabs },
+          statusMessage: `Updated "${updated.displayName}"`,
+        };
+      });
+    },
+
+    deleteFile: async (fileId, deleteFromDisk = false) => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return;
+      await api.deleteSqlFile(activeProjectId, fileId, deleteFromDisk);
+      await get().reloadProjects();
+
+      // Update against the latest tab state so concurrent typing in other tabs is preserved
+      set((s) => {
+        const nextProjTabs = (s.tabsByProject[activeProjectId] ?? []).filter((t) => t.fileId !== fileId);
+        const nextTabsByProject = { ...s.tabsByProject, [activeProjectId]: nextProjTabs };
+
+        if (s.activeProjectId !== activeProjectId) {
+          return { tabsByProject: nextTabsByProject, statusMessage: 'Deleted SQL file' };
+        }
+
+        const nextTabs = s.tabs.filter((t) => t.fileId !== fileId);
+        const nextActive = nextTabs.some((t) => t.tabId === s.activeTabId)
+          ? s.activeTabId
+          : (nextTabs[0]?.tabId ?? null);
+
+        return {
+          tabs: nextTabs,
+          activeTabId: nextActive,
+          tabsByProject: { ...nextTabsByProject, [activeProjectId]: nextTabs },
+          activeTabIdByProject: { ...s.activeTabIdByProject, [activeProjectId]: nextActive },
+          statusMessage: 'Deleted SQL file',
+        };
+      });
+    },
+
+    setActiveTabContent: (sql) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => ({ ...t, content: sql, isDirty: sql !== t.savedContent }));
+    },
+
+    setActiveTabConnection: (connectionId, database) => {
+      const { activeTabId, projects, activeProjectId } = get();
+      if (!activeTabId) return;
+      const project = projects.find((p) => p.id === activeProjectId);
+      const conn = project?.connections.find((c) => c.id === connectionId);
+      const nextDb = database !== undefined ? database : (conn?.database ?? null);
+
+      updateTab(activeTabId, (t) => ({ ...t, connectionId, database: nextDb }));
+      if (connectionId) {
+        if (!get().databasesByConn[connectionId]) {
+          void get().loadDatabases(connectionId);
+        }
+        if (!get().schemas[schemaCacheKey(connectionId, nextDb)]) {
+          void get().refreshSchema(connectionId, false, nextDb);
+        }
+      }
+    },
+
+    setActiveTabDatabase: (database) => {
+      const { activeTabId, tabs } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!tab) return;
+      updateTab(tab.tabId, (t) => ({ ...t, database }));
+      if (tab.connectionId && !get().schemas[schemaCacheKey(tab.connectionId, database)]) {
+        void get().refreshSchema(tab.connectionId, false, database);
+      }
+    },
+
+    saveActiveTab: async (trigger = 'save', label) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!activeProjectId || !tab) return;
+
+      // Saving a scratch console promotes it to a named SQL file in the project via in-app dialog
+      if (!tab.fileId) {
+        const result = await promptDialog({
+          title: 'Save Scratch Console to Project',
+          fields: [
+            { key: 'name', label: 'Friendly Display Name', defaultValue: tab.title, required: true },
+            { key: 'folder', label: 'Folder (optional)', placeholder: 'e.g. reporting, migrations' },
+            { key: 'tags', label: 'Tags (optional, comma-separated)', placeholder: 'e.g. billing, prod' },
+          ],
+          confirmLabel: 'Save File',
+        });
+        if (!result) return;
+
+        const name = result.name.trim();
+        if (!name) return;
+        const tags = (result.tags ?? '')
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+
+        const created = await api.createSqlFile(activeProjectId, {
+          displayName: name,
+          defaultConnectionId: tab.connectionId,
+          defaultDatabase: tab.database,
+          initialContent: tab.content,
+          folder: result.folder?.trim() || null,
+          tags,
+        });
+        await get().reloadProjects();
+        updateProjectTab(activeProjectId, tab.tabId, (t) => ({
+          ...t,
+          fileId: created.file.id,
+          title: created.file.displayName,
+          relativePath: created.file.relativePath,
+          savedContent: created.content,
+          isDirty: t.content !== created.content,
+        }));
+        set({ statusMessage: `Saved console as "${created.file.displayName}"` });
+        return;
+      }
+
+      const contentToSave = tab.content;
+      const res = await api.saveSqlFile(activeProjectId, tab.fileId, contentToSave, {
+        defaultConnectionId: tab.connectionId,
+        defaultDatabase: tab.database,
+        trigger,
+        label,
+      });
+      await get().reloadProjects();
+      updateProjectTab(activeProjectId, tab.tabId, (t) => ({
+        ...t,
+        title: res.file.displayName,
+        savedContent: res.content,
+        isDirty: t.content !== res.content,
+      }));
+      set({ statusMessage: `Saved "${res.file.displayName}" (snapshot recorded)` });
+    },
+
+    loadDatabases: async (connectionId) => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return [];
+      try {
+        const res = await api.listDatabases(activeProjectId, connectionId);
+        set((s) => ({
+          databasesByConn: { ...s.databasesByConn, [connectionId]: res.databases },
+        }));
+        return res.databases;
+      } catch {
+        return [];
+      }
+    },
+
+    refreshSchema: async (connectionId, force = true, database = null) => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return;
+      try {
+        const schema = await api.getSchema(activeProjectId, connectionId, force, database);
+        const key = schemaCacheKey(connectionId, database ?? schema.databaseName);
+        const fallbackKey = schemaCacheKey(connectionId, database);
+        set((s) => ({
+          schemas: { ...s.schemas, [key]: schema, [fallbackKey]: schema },
+          statusMessage: `Loaded ${schema.objects.length} objects from ${schema.databaseName}`,
+        }));
+      } catch (err) {
+        set({ statusMessage: `Schema error: ${err instanceof Error ? err.message : String(err)}` });
+      }
+    },
+
+    deleteConnection: async (connectionId) => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return;
+      await api.deleteConnection(activeProjectId, connectionId);
+      await get().reloadProjects();
+      set((s) => {
+        const nextTabs = s.tabs.map((t) =>
+          t.connectionId === connectionId ? { ...t, connectionId: null, database: null } : t
+        );
+        return {
+          tabs: nextTabs,
+          tabsByProject: { ...s.tabsByProject, [activeProjectId]: nextTabs },
+          statusMessage: 'Connection deleted',
+        };
+      });
+    },
+
+    deleteSshProfile: async (sshProfileId) => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return;
+      await api.deleteSshProfile(activeProjectId, sshProfileId);
+      await get().reloadProjects();
+      set({ statusMessage: 'SSH profile deleted' });
+    },
+
+    runActiveQuery: async (sqlOverride, targetOverride) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      let tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!activeProjectId) return;
+
+      if (!tab) {
+        get().openScratchTab({
+          content: sqlOverride ?? 'SELECT 1;',
+          connectionId: targetOverride?.connectionId ?? null,
+          database: targetOverride?.database ?? null,
+        });
+        tab = get().tabs.find((t) => t.tabId === get().activeTabId);
+        if (!tab) return;
+      }
+
+      const connectionId = targetOverride?.connectionId ?? tab.connectionId;
+      const database = targetOverride !== undefined ? (targetOverride.database ?? null) : tab.database;
+      if (!connectionId) {
+        set({ statusMessage: 'Select a connection first.' });
+        return;
+      }
+
+      const sql = (sqlOverride ?? tab.content).trim();
+      if (!sql) return;
+
+      await executeForTab(activeProjectId, tab.tabId, tab.fileId, connectionId, database, sql);
+    },
+
+    rerunTabQuery: async (projectId, tabId, target) => {
+      const state = get();
+      const tabList = state.activeProjectId === projectId ? state.tabs : (state.tabsByProject[projectId] ?? []);
+      const tab = tabList.find((t) => t.tabId === tabId);
+      if (!tab) return;
+      await executeForTab(projectId, tabId, tab.fileId, target.connectionId, target.database, target.sql);
+    },
+
+    cancelActiveQuery: async () => {
+      const tab = get().tabs.find((t) => t.tabId === get().activeTabId);
+      if (!tab?.activeQueryId || !tab.isExecuting) return;
+      set({ statusMessage: 'Cancelling query…' });
+      await api.cancelQuery(tab.activeQueryId);
+      // Keep isExecuting=true until executeForTab resolves so the UI reflects real completion
+    },
+
+    stageCellEdit: (rowIndex, columnName, originalValue, newValue) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      const key = `${rowIndex}::${columnName}`;
+      updateTab(activeTabId, (t) => {
+        const next = { ...t.pendingEdits };
+        if (String(originalValue ?? '') === String(newValue ?? '')) {
+          delete next[key];
+        } else {
+          next[key] = { rowIndex, columnName, originalValue, newValue };
+        }
+        return { ...t, pendingEdits: next };
+      });
+    },
+
+    clearPendingEdits: () => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => ({ ...t, pendingEdits: {} }));
+    },
+
+    clearPendingEditsForTab: (projectId, tabId, expectedQueryId) => {
+      updateProjectTab(projectId, tabId, (t) => {
+        if (expectedQueryId && t.resultTarget?.queryId !== expectedQueryId) return t;
+        return { ...t, pendingEdits: {} };
+      });
+    },
+
+    openHistoryModal: (fileId) => set({ historyFileId: fileId }),
+    openConnectionModal: (editing = null) => set({ showConnectionModal: true, editingConnection: editing }),
+    closeConnectionModal: () => set({ showConnectionModal: false, editingConnection: null }),
+    setShowProjectModal: (open) => set({ showProjectModal: open }),
+    setShowSshModal: (open) => set({ showSshModal: open }),
+    setShowCommandPalette: (open) => set({ showCommandPalette: open }),
+    setShowAiPanel: (open) => set({ showAiPanel: open }),
+    setAiExposureMode: (mode) => set({ aiExposureMode: mode }),
+    setStatusMessage: (msg) => set({ statusMessage: msg }),
+  };
+});

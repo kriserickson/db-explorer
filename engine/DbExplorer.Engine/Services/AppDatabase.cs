@@ -131,6 +131,25 @@ public sealed class AppDatabase
         cmd.ExecuteNonQuery();
     }
 
+    public void DeleteProjectRoot(string id)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM projects_index WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void DeleteSecret(string? secretRef)
+    {
+        if (string.IsNullOrWhiteSpace(secretRef)) return;
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM vault_secrets WHERE secret_id = $id;";
+        cmd.Parameters.AddWithValue("$id", secretRef);
+        cmd.ExecuteNonQuery();
+    }
+
     public string SaveSecret(string? existingRef, string plaintext)
     {
         var secretId = string.IsNullOrWhiteSpace(existingRef) ? $"sec_{Guid.NewGuid():N}" : existingRef;
@@ -275,8 +294,9 @@ public sealed class AppDatabase
         return new FileHistoryDetail(meta, content);
     }
 
-    public void SaveSchemaCache(DatabaseSchemaResponse schema)
+    public void SaveSchemaCache(DatabaseSchemaResponse schema, string? databaseOverride = null)
     {
+        var cacheKey = BuildSchemaCacheKey(schema.ConnectionId, databaseOverride ?? schema.DatabaseName);
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -288,7 +308,7 @@ public sealed class AppDatabase
                 refreshed_at = excluded.refreshed_at,
                 payload_json = excluded.payload_json;
             """;
-        cmd.Parameters.AddWithValue("$cid", schema.ConnectionId);
+        cmd.Parameters.AddWithValue("$cid", cacheKey);
         cmd.Parameters.AddWithValue("$kind", schema.Kind.ToString());
         cmd.Parameters.AddWithValue("$db", schema.DatabaseName);
         cmd.Parameters.AddWithValue("$ts", schema.RefreshedAt.ToString("O"));
@@ -296,15 +316,19 @@ public sealed class AppDatabase
         cmd.ExecuteNonQuery();
     }
 
-    public DatabaseSchemaResponse? GetCachedSchema(string connectionId)
+    public DatabaseSchemaResponse? GetCachedSchema(string connectionId, string? effectiveDatabase = null)
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT payload_json FROM schema_cache WHERE connection_id = $cid;";
-        cmd.Parameters.AddWithValue("$cid", connectionId);
+        cmd.Parameters.AddWithValue("$cid", BuildSchemaCacheKey(connectionId, effectiveDatabase));
+
         var json = cmd.ExecuteScalar() as string;
         return json is null ? null : JsonSerializer.Deserialize<DatabaseSchemaResponse>(json);
     }
+
+    private static string BuildSchemaCacheKey(string connectionId, string? databaseName)
+        => string.IsNullOrWhiteSpace(databaseName) ? connectionId : $"{connectionId}::{databaseName}";
 
     public void RecordQueryRun(string queryId, string projectId, string connectionId, string? fileId, string sql, long durationMs, int rowCount, string? error)
     {

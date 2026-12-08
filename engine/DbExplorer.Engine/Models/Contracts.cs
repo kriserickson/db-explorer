@@ -71,6 +71,7 @@ public sealed record SqlFileEntry
     public required string Id { get; init; }
     public required string DisplayName { get; init; }
     public required string RelativePath { get; init; }
+    public string? Folder { get; init; }
     public string? Description { get; init; }
     public List<string> Tags { get; init; } = [];
     public string? DefaultConnectionId { get; init; }
@@ -89,10 +90,36 @@ public sealed record ProjectManifest
 }
 
 public sealed record CreateProjectRequest(string Name, string RootPath, bool SeedSample = false);
-public sealed record CreateSqlFileRequest(string DisplayName, string? RelativePath, string? InitialContent, string? DefaultConnectionId);
-public sealed record UpdateSqlFileRequest(string Content, string? DisplayName = null, string? DefaultConnectionId = null, string Trigger = "save", string? Label = null);
+public sealed record UpdateProjectRequest(string Name);
+public sealed record CreateSqlFileRequest(
+    string DisplayName,
+    string? RelativePath = null,
+    string? InitialContent = null,
+    string? DefaultConnectionId = null,
+    string? DefaultDatabase = null,
+    string? Folder = null,
+    List<string>? Tags = null
+);
+public sealed record UpdateSqlFileRequest(
+    string Content,
+    string? DisplayName = null,
+    string? DefaultConnectionId = null,
+    string? DefaultDatabase = null,
+    string Trigger = "save",
+    string? Label = null
+);
+public sealed record UpdateSqlFileMetaRequest(
+    string? DisplayName = null,
+    string? Folder = null,
+    string? Description = null,
+    List<string>? Tags = null,
+    string? DefaultConnectionId = null,
+    string? DefaultDatabase = null
+);
 public sealed record UpsertConnectionRequest(ConnectionConfig Connection, string? Password);
 public sealed record UpsertSshProfileRequest(SshProfile Profile, string? Secret);
+public sealed record DatabaseListResponse(string ConnectionId, DatabaseKind Kind, List<string> Databases);
+public sealed record SshTestResponse(bool Success, string Message, long LatencyMs);
 
 public sealed record SqlFileContentResponse(SqlFileEntry File, string Content);
 
@@ -173,7 +200,9 @@ public sealed record ExecuteQueryRequest(
     string ConnectionId,
     string Sql,
     string? FileId = null,
-    int MaxRows = 1000
+    int MaxRows = 1000,
+    string? Database = null,
+    string? QueryId = null
 );
 
 public sealed record ExecuteQueryResponse(
@@ -200,7 +229,8 @@ public sealed record GridChangesetRequest(
     List<string> KeyColumns,
     List<GridRowUpdate> Updates,
     List<Dictionary<string, object?>> Inserts,
-    List<Dictionary<string, object?>> Deletes
+    List<Dictionary<string, object?>> Deletes,
+    string? Database = null
 );
 
 public sealed record GeneratedStatement(string Sql, Dictionary<string, object?> Parameters);

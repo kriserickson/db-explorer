@@ -9,15 +9,28 @@ public sealed class SqliteProvider : IDatabaseProvider
     public DatabaseKind Kind => DatabaseKind.Sqlite;
     public int DefaultPort => 0;
 
-    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride)
+    public DbConnection CreateConnection(ConnectionConfig config, string? password, string? hostOverride, int? portOverride, string? databaseOverride = null)
     {
-        var path = config.FilePath ?? config.Database ?? ":memory:";
+        var path = config.FilePath ?? databaseOverride ?? config.Database ?? ":memory:";
         var builder = new SqliteConnectionStringBuilder
         {
             DataSource = path,
             Mode = SqliteOpenMode.ReadWriteCreate
         };
         return new SqliteConnection(builder.ToString());
+    }
+
+    public async Task<List<string>> ListDatabasesAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        var list = new List<string>();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "PRAGMA database_list;";
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            list.Add(reader.GetString(1));
+        }
+        return list.Count > 0 ? list : ["main"];
     }
 
     public async Task<DatabaseSchemaResponse> IntrospectSchemaAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)

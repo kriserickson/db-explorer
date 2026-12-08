@@ -32,7 +32,8 @@ public sealed partial class AiAssistantService
         {
             var project = _projects.GetProject(req.ProjectId);
             conn = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId);
-            schema = _appDb.GetCachedSchema(req.ConnectionId);
+            var effectiveDb = conn is null ? null : QueryExecutionService.ResolveEffectiveDatabase(conn, null);
+            schema = _appDb.GetCachedSchema(req.ConnectionId, effectiveDb);
         }
 
         if (conn is not null)

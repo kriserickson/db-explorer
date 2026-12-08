@@ -1,0 +1,199 @@
+import { useState } from 'react';
+import { FolderOpen, FolderPlus, Trash2, X } from 'lucide-react';
+import { api } from '../api/client';
+import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { confirmDialog } from '../store/useDialogStore';
+import { isTauriRuntime, pickDirectory } from '../utils/nativeDialogs';
+
+export function ProjectModal() {
+  const {
+    projects,
+    activeProjectId,
+    showProjectModal,
+    setShowProjectModal,
+    reloadProjects,
+    selectProject,
+    removeProjectState,
+    setStatusMessage,
+  } = useWorkspaceStore();
+
+  const [name, setName] = useState('');
+  const [rootPath, setRootPath] = useState('');
+  const [seedSample, setSeedSample] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  if (!showProjectModal) return null;
+
+  const handleBrowse = async () => {
+    const dir = await pickDirectory('Select or Create Project Folder');
+    if (dir) {
+      setRootPath(dir);
+      if (!name.trim()) {
+        const parts = dir.split(/[\\/]/).filter(Boolean);
+        setName(parts[parts.length - 1] ?? 'My Project');
+      }
+    }
+  };
+
+  const handleCreate = async () => {
+    if (!name.trim() || !rootPath.trim()) {
+      setError('Both project name and folder path are required.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await api.createProject(name.trim(), rootPath.trim(), seedSample);
+      await reloadProjects();
+      await selectProject(created.id);
+      setStatusMessage(`Opened project "${created.name}"`);
+      setName('');
+      setRootPath('');
+      setShowProjectModal(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async (projectId: string, projectName: string) => {
+    const ok = await confirmDialog({
+      title: 'Unregister Project',
+      message: `Remove "${projectName}" from DB Explorer? Your .sql files on disk will NOT be deleted.`,
+      confirmLabel: 'Remove',
+      destructive: true,
+    });
+    if (!ok) return;
+    await api.deleteProject(projectId);
+    removeProjectState(projectId);
+    const remaining = await reloadProjects();
+    if (activeProjectId === projectId && remaining.length > 0) {
+      await selectProject(remaining[0].id);
+    }
+    setStatusMessage(`Unregistered project "${projectName}"`);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+      <div className="w-full max-w-lg rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl">
+        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-medium text-zinc-100">
+            <FolderPlus className="h-4 w-4 text-sky-400" />
+            Manage Projects
+          </div>
+          <button
+            onClick={() => setShowProjectModal(false)}
+            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 p-4">
+          {/* Existing Projects */}
+          <div>
+            <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+              Registered Projects
+            </div>
+            <div className="max-h-40 space-y-1 overflow-y-auto">
+              {projects.map((p) => (
+                <div
+                  key={p.id}
+                  className={`flex items-center justify-between rounded border px-2.5 py-2 ${
+                    p.id === activeProjectId
+                      ? 'border-sky-500/50 bg-sky-500/10 text-zinc-100'
+                      : 'border-zinc-800 bg-zinc-900/50 text-zinc-300'
+                  }`}
+                >
+                  <button
+                    className="min-w-0 flex-1 text-left"
+                    onClick={() => {
+                      void selectProject(p.id);
+                      setShowProjectModal(false);
+                    }}
+                  >
+                    <div className="truncate font-medium">{p.name}</div>
+                    <div className="truncate text-[10px] text-zinc-500">{p.rootPath}</div>
+                  </button>
+                  {projects.length > 1 && (
+                    <button
+                      onClick={() => void handleRemove(p.id, p.name)}
+                      className="ml-2 rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-red-400"
+                      title="Unregister project (keeps files on disk)"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Create or Open Project Folder */}
+          <div className="border-t border-zinc-800 pt-3">
+            <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+              Create or Open Folder
+            </div>
+            <div className="space-y-2.5">
+              <div>
+                <label className="mb-1 block text-zinc-400">Project Name</label>
+                <input
+                  className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+                  placeholder="Billing Platform"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-zinc-400">Local Folder Path</label>
+                <div className="flex gap-2">
+                  <input
+                    className="flex-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+                    placeholder="C:\Projects\sql\billing-platform"
+                    value={rootPath}
+                    onChange={(e) => setRootPath(e.target.value)}
+                  />
+                  {isTauriRuntime() && (
+                    <button
+                      onClick={() => void handleBrowse()}
+                      className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-zinc-200 hover:bg-zinc-700"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Browse…
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-zinc-300">
+                <input type="checkbox" checked={seedSample} onChange={(e) => setSeedSample(e.target.checked)} />
+                Seed with sample SQLite database &amp; example SQL files
+              </label>
+            </div>
+          </div>
+
+          {error && <div className="rounded border border-red-800/60 bg-red-950/30 p-2 text-red-300">{error}</div>}
+        </div>
+
+        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+          <button
+            onClick={() => setShowProjectModal(false)}
+            className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+          >
+            Close
+          </button>
+          <button
+            onClick={() => void handleCreate()}
+            disabled={busy}
+            className="rounded bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            {busy ? 'Opening…' : 'Create / Open Project'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
