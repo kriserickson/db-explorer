@@ -1,0 +1,89 @@
+using System.Security.Cryptography;
+using DbExplorer.Engine.Models;
+using DbExplorer.Engine.Services;
+
+namespace DbExplorer.Engine.Tests;
+
+public sealed class VaultAndHistoryTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public VaultAndHistoryTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"dbexp-vault-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, true); } catch { }
+    }
+
+    [Fact]
+    public void VaultService_RoundTripsAndDetectsTampering()
+    {
+        var rawKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var vault = new VaultService(rawKey);
+
+        var (nonce, cipher) = vault.Encrypt("super-secret-password");
+        Assert.Equal("super-secret-password", vault.Decrypt(nonce, cipher));
+
+        // Flip one byte in ciphertext -> AES-GCM authentication tag must fail
+        cipher[0] ^= 0xFF;
+        Assert.ThrowsAny<CryptographicException>(() => vault.Decrypt(nonce, cipher));
+    }
+
+    [Fact]
+    public void AppDatabase_AiSettingsVaultAndHistoryPrunePreserveCheckpoints()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata"));
+
+        // AI settings encrypt & clear API key
+        var saved = appDb.SaveAiSettings(new UpdateAiSettingsRequest("anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-20250514", "sk-secret"));
+        Assert.True(saved.HasApiKey);
+        var (pub, decrypted) = appDb.GetAiSettingsWithKey();
+        Assert.Equal("anthropic", pub.Provider);
+        Assert.Equal("sk-secret", decrypted);
+
+        var cleared = appDb.SaveAiSettings(new UpdateAiSettingsRequest("openai", null, "gpt-4o-mini", ClearApiKey: true));
+        Assert.False(cleared.HasApiKey);
+        Assert.Null(appDb.GetAiSettingsWithKey().DecryptedApiKey);
+
+        // File history pruning keeps checkpoints + latest N auto-snapshots
+        appDb.RecordFileSnapshot("p1", "f1", "SELECT 1;", "save");
+        appDb.RecordFileSnapshot("p1", "f1", "SELECT 2;", "checkpoint", "Baseline");
+        appDb.RecordFileSnapshot("p1", "f1", "SELECT 3;", "save");
+        appDb.RecordFileSnapshot("p1", "f1", "SELECT 4;", "save");
+        appDb.RecordFileSnapshot("p1", "f1", "SELECT 5;", "save");
+
+        var pruned = appDb.PruneFileHistory("p1", "f1", keepAutoSnapshots: 2);
+        Assert.Equal(2, pruned.DeletedCount);
+        Assert.Equal(3, pruned.RemainingCount);
+
+        var remaining = appDb.ListFileHistory("p1", "f1");
+        Assert.Contains(remaining, h => h.Trigger == "checkpoint" && h.Label == "Baseline");
+    }
+
+    [Fact]
+    public void ProjectService_BlocksDeletingInUseSshProfile()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata"));
+        var projects = new ProjectService(appDb);
+        var proj = projects.CreateProject(new CreateProjectRequest("Sec", Path.Combine(_tempDir, "proj")));
+
+        var ssh = projects.UpsertSshProfile(proj.Id, new UpsertSshProfileRequest(
+            new SshProfile { Id = "", Name = "Bastion", Host = "10.0.0.1", Port = 22, Username = "ops" }, "pw"));
+        var conn = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig { Id = "", Name = "ProdPG", Kind = DatabaseKind.Postgres, Host = "localhost", SshProfileId = ssh.Id }, "dbpw"));
+
+        var ex = Assert.Throws<InvalidOperationException>(() => projects.DeleteSshProfile(proj.Id, ssh.Id));
+        Assert.Contains("ProdPG", ex.Message);
+
+        // Deleting connection first unblocks SSH profile deletion
+        projects.DeleteConnection(proj.Id, conn.Id);
+        projects.DeleteSshProfile(proj.Id, ssh.Id);
+        Assert.Empty(projects.GetProject(proj.Id).SshProfiles);
+    }
+}

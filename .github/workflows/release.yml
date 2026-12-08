@@ -7,7 +7,27 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build:ui
+      - run: dotnet test engine/DbExplorer.slnx --configuration Release
+
   build-tauri:
+    needs: verify
     permissions:
       contents: write
     strategy:
@@ -57,12 +77,53 @@ jobs:
           SIDECAR_TARGET: ${{ matrix.sidecar_target }}
         run: pnpm build:sidecar
 
-      - name: Build Tauri app bundle
+      - name: Configure updater overlay when public key is provided
+        id: updater-cfg
+        shell: bash
+        env:
+          UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$UPDATER_PUBKEY" ]; then
+            cat <<EOF > tauri.updater.overlay.json
+          {
+            "bundle": {
+              "createUpdaterArtifacts": true
+            },
+            "plugins": {
+              "updater": {
+                "pubkey": "$UPDATER_PUBKEY",
+                "endpoints": [
+                  "https://github.com/$REPO/releases/latest/download/latest.json"
+                ]
+              }
+            }
+          }
+          EOF
+            echo "extra_args=--config tauri.updater.overlay.json" >> "$GITHUB_OUTPUT"
+          else
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build & sign Tauri app bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Tauri Auto-Updater signing keypair (see docs/RELEASE.md)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS Code Signing & Apple Notarization
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Windows Code Signing
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: 'DB Explorer v__VERSION__'
           releaseDraft: true
-          args: ${{ matrix.tauri_args }}
+          args: ${{ matrix.tauri_args }} ${{ steps.updater-cfg.outputs.extra_args }}

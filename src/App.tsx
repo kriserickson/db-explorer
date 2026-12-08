@@ -13,11 +13,12 @@ import { SplitHandle } from './components/SplitPane';
 import { SqlEditorPane } from './components/SqlEditorPane';
 import { SshProfileModal } from './components/SshProfileModal';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
+import { checkForAppUpdate } from './utils/updater';
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
 export function App() {
-  const { bootstrap, showAiPanel, statusMessage } = useWorkspaceStore();
+  const { bootstrap, showAiPanel, statusMessage, setStatusMessage } = useWorkspaceStore();
 
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [aiWidth, setAiWidth] = useState(330);
@@ -80,7 +81,16 @@ export function App() {
       </div>
 
       <footer className="flex h-6 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-400">
-        <span>DB Explorer · Tauri v2 + .NET 10 Sidecar · Ctrl+K Quick Open</span>
+        <div className="flex items-center gap-3">
+          <span>DB Explorer · Tauri v2 + .NET 10 Sidecar · Ctrl+K Quick Open</span>
+          <button
+            onClick={() => void checkForAppUpdate(setStatusMessage)}
+            className="text-zinc-500 hover:text-sky-400"
+            title="Check for signed desktop app updates"
+          >
+            Check Updates
+          </button>
+        </div>
         <span className="truncate">{statusMessage}</span>
       </footer>
 

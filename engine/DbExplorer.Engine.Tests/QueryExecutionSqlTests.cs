@@ -1,0 +1,131 @@
+using DbExplorer.Engine.Models;
+using DbExplorer.Engine.Providers;
+using DbExplorer.Engine.Services;
+
+namespace DbExplorer.Engine.Tests;
+
+public sealed class QueryExecutionSqlTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public QueryExecutionSqlTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"dbexp-qexec-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, true); } catch { }
+    }
+
+    [Fact]
+    public void SplitSqlServerGoBatches_IgnoresGoInsideStringsIdentifiersAndComments()
+    {
+        var sql = """
+            SELECT 'line1
+            GO
+            line2' AS literal_txt, [GO] AS col_bracket;
+            /* nested /* block
+            GO
+            comment */ still comment
+            GO
+            */
+            -- GO
+            GO
+            SELECT 2 AS second_batch;
+            GO -- trailing comment
+            SELECT 3 AS third_batch;
+            """;
+
+        var batches = QueryExecutionService.SplitSqlServerGoBatches(sql);
+        Assert.Equal(3, batches.Count);
+        Assert.Contains("literal_txt", batches[0]);
+        Assert.Contains("second_batch", batches[1]);
+        Assert.Contains("third_batch", batches[2]);
+    }
+
+    [Theory]
+    [InlineData("SELECT id, name FROM customers;", true)]
+    [InlineData("-- comment\nSELECT * FROM orders WHERE note = 'INSERT INTO foo';", true)]
+    [InlineData("INSERT INTO logs VALUES (1); SELECT * FROM logs;", false)]
+    [InlineData("SELECT * INTO backup_orders FROM orders;", false)]
+    [InlineData("UPDATE customers SET active = 0;", false)]
+    [InlineData("SELECT 1; SELECT 2;", false)]
+    public void IsSingleReadOnlySelect_ClassifiesSafely(string sql, bool expected)
+    {
+        Assert.Equal(expected, QueryExecutionService.IsSingleReadOnlySelect(sql));
+    }
+
+    [Fact]
+    public void ResolveEffectiveDatabase_UsesDialectDefaultsAndOverrides()
+    {
+        var sqlServer = new ConnectionConfig { Id = "1", Name = "SS", Kind = DatabaseKind.SqlServer, Database = "app" };
+        Assert.Equal("app", QueryExecutionService.ResolveEffectiveDatabase(sqlServer, null));
+        Assert.Equal("staging", QueryExecutionService.ResolveEffectiveDatabase(sqlServer, "staging"));
+
+        var sqlServerNoDb = new ConnectionConfig { Id = "2", Name = "SS2", Kind = DatabaseKind.SqlServer };
+        Assert.Equal("master", QueryExecutionService.ResolveEffectiveDatabase(sqlServerNoDb, null));
+
+        var pgNoDb = new ConnectionConfig { Id = "3", Name = "PG", Kind = DatabaseKind.Postgres };
+        Assert.Equal("postgres", QueryExecutionService.ResolveEffectiveDatabase(pgNoDb, null));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_IsolatesMultiStatementsCountsAffectedOnceAndVerifiesSqliteRowId()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var exec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine());
+
+        var proj = projects.CreateProject(new CreateProjectRequest("Test", Path.Combine(_tempDir, "proj")));
+        var dbPath = Path.Combine(_tempDir, "test.sqlite");
+        var conn = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig { Id = "", Name = "Local", Kind = DatabaseKind.Sqlite, FilePath = dbPath }, null));
+
+        await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id, """
+            CREATE TABLE first_t (id INTEGER PRIMARY KEY, label TEXT);
+            INSERT INTO first_t VALUES (1, 'one');
+            CREATE TABLE second_t (id INTEGER PRIMARY KEY, label TEXT);
+            INSERT INTO second_t VALUES (1, 'two');
+            CREATE TABLE shadowed (rowid TEXT, label TEXT);
+            INSERT INTO shadowed VALUES ('dup', 'a'), ('dup', 'b');
+            """), CancellationToken.None);
+
+        await exec.GetSchemaAsync(proj.Id, conn.Id, forceRefresh: true, CancellationToken.None);
+
+        // Multi-statement expression result must NOT fall back to first_t
+        var multi = await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id,
+            "SELECT label FROM first_t; SELECT id + 0 AS id FROM second_t;"), CancellationToken.None);
+        Assert.Equal(2, multi.ResultSets?.Count);
+        Assert.False(multi.ResultSets![1].Editability.Editable);
+
+        // 1 INSERT + 2 SELECTs must report rowsAffected == 1 (not 2) and safeToRefresh == false
+        var batch = await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id,
+            "INSERT INTO first_t VALUES (2, 'two'); SELECT * FROM first_t; SELECT * FROM second_t;"), CancellationToken.None);
+        Assert.Equal(1, batch.RowsAffected);
+        Assert.False(batch.SafeToRefresh);
+
+        // Shadowed SQLite rowid rejected, aliased literal rejected, unshadowed `_rowid_ AS _rowid_` accepted
+        var shadowed = await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id,
+            "SELECT rowid, label FROM shadowed;"), CancellationToken.None);
+        Assert.False(shadowed.Editability.Editable);
+
+        var aliased = await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id,
+            "SELECT 1 AS _rowid_, label FROM shadowed;"), CancellationToken.None);
+        Assert.False(aliased.Editability.Editable);
+
+        var unshadowed = await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id,
+            "SELECT _rowid_ AS _rowid_, label FROM shadowed;"), CancellationToken.None);
+        Assert.True(unshadowed.Editability.Editable);
+        Assert.Equal(["_rowid_"], unshadowed.Editability.KeyColumns);
+
+        // Query runs recorded with databaseName
+        var runs = appDb.ListQueryRuns(proj.Id, 10);
+        Assert.NotEmpty(runs);
+        Assert.Equal("test.sqlite", runs[0].DatabaseName);
+    }
+}
