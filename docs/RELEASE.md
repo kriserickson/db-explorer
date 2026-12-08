@@ -40,7 +40,9 @@ The `.NET 10` sidecar requires the Hardened Runtime JIT entitlements already con
 | `WINDOWS_CERTIFICATE` | Base64-encoded `.pfx` Authenticode certificate |
 | `WINDOWS_CERTIFICATE_PASSWORD` | Password for the `.pfx` file |
 
-*(For Azure Trusted Signing, swap the certificate env vars for Tauri's `signCommand` hook in `tauri.conf.json`.)*
+When `WINDOWS_CERTIFICATE` is set, the Windows release job imports the `.pfx` into `Cert:\CurrentUser\My`, extracts its thumbprint, removes the temporary `.pfx` file, and merges `bundle.windows.certificateThumbprint` (SHA-256 + DigiCert timestamping) into `tauri.ci.overlay.json` for `tauri-action`.
+
+*(For Azure Trusted Signing or EV hardware tokens, replace the certificate import step with Tauri's `bundle.windows.signCommand` hook.)*
 
 ## 4. Cutting a Release
 

@@ -13,7 +13,7 @@ import { SplitHandle } from './components/SplitPane';
 import { SqlEditorPane } from './components/SqlEditorPane';
 import { SshProfileModal } from './components/SshProfileModal';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
-import { checkForAppUpdate } from './utils/updater';
+import { checkForAppUpdate, isAppUpdaterAvailable } from './utils/updater';
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
@@ -23,10 +23,32 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [aiWidth, setAiWidth] = useState(330);
   const [editorHeight, setEditorHeight] = useState(340);
+  const [updaterAvailable, setUpdaterAvailable] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  useEffect(() => {
+    let active = true;
+    void isAppUpdaterAvailable().then((available) => {
+      if (active) setUpdaterAvailable(available);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleCheckUpdates = async () => {
+    if (updatingApp) return;
+    setUpdatingApp(true);
+    try {
+      await checkForAppUpdate(setStatusMessage);
+    } finally {
+      setUpdatingApp(false);
+    }
+  };
 
   // Global IDE keyboard shortcuts (Ctrl/Cmd+K quick switcher, Ctrl/Cmd+W close tab)
   useEffect(() => {
@@ -83,13 +105,16 @@ export function App() {
       <footer className="flex h-6 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-400">
         <div className="flex items-center gap-3">
           <span>DB Explorer · Tauri v2 + .NET 10 Sidecar · Ctrl+K Quick Open</span>
-          <button
-            onClick={() => void checkForAppUpdate(setStatusMessage)}
-            className="text-zinc-500 hover:text-sky-400"
-            title="Check for signed desktop app updates"
-          >
-            Check Updates
-          </button>
+          {updaterAvailable && (
+            <button
+              onClick={() => void handleCheckUpdates()}
+              disabled={updatingApp}
+              className="text-zinc-500 hover:text-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              title="Check for signed desktop app updates"
+            >
+              {updatingApp ? 'Updating…' : 'Check Updates'}
+            </button>
+          )}
         </div>
         <span className="truncate">{statusMessage}</span>
       </footer>
