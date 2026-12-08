@@ -14,6 +14,7 @@ vi.mock('../api/client', () => ({
 }));
 
 import { api } from '../api/client';
+import { filterOutboundTurns } from '../components/AiChatPanel';
 import { stagedResultKey, useWorkspaceStore } from '../store/useWorkspaceStore';
 
 const projA: ProjectManifest = {
@@ -159,5 +160,61 @@ describe('useWorkspaceStore', () => {
     expect(tabs).toHaveLength(1);
     expect(tabs[0].tabId).toBe('tab_f2');
     expect(tabs[0].content).toBe('SELECT 222;');
+  });
+
+  it('applyAiSqlToTab preserves buffer when checkpoint creation fails or buffer changes mid-checkpoint', async () => {
+    useWorkspaceStore.setState({
+      activeProjectId: 'proj_a',
+      activeTabId: 'tab_f1',
+      tabs: [
+        {
+          tabId: 'tab_f1', fileId: 'f1', title: 'File 1', content: 'SELECT 1;', savedContent: 'SELECT 1;',
+          isDirty: false, connectionId: 'c1', database: null, isExecuting: false, activeQueryId: null,
+          queryResult: null, resultTarget: null, resultStale: false, activeResultSetIndex: 0, stagedByResult: {},
+        },
+      ],
+    });
+
+    // 1. Checkpoint failure must abort and keep existing content intact
+    vi.mocked(api.createCheckpoint).mockRejectedValueOnce(new Error('disk full'));
+    const okFail = await useWorkspaceStore.getState().applyAiSqlToTab('proj_a', 'tab_f1', 'SELECT 999;');
+    expect(okFail).toBe(false);
+    expect(useWorkspaceStore.getState().tabs[0].content).toBe('SELECT 1;');
+    expect(useWorkspaceStore.getState().statusMessage).toMatch(/checkpoint failed/i);
+
+    // 2. Concurrent user edit while checkpoint is in-flight must abort apply
+    let resolveCkpt!: () => void;
+    vi.mocked(api.createCheckpoint).mockReturnValueOnce(new Promise<any>((r) => { resolveCkpt = () => r({ id: 100 }); }));
+    const applyPromise = useWorkspaceStore.getState().applyAiSqlToTab('proj_a', 'tab_f1', 'SELECT 999;');
+    useWorkspaceStore.getState().setActiveTabContent('SELECT user_edit;');
+    resolveCkpt();
+    const okRace = await applyPromise;
+    expect(okRace).toBe(false);
+    expect(useWorkspaceStore.getState().tabs[0].content).toBe('SELECT user_edit;');
+    expect(useWorkspaceStore.getState().statusMessage).toMatch(/Editor changed/i);
+
+    // 3. Clean apply succeeds when checkpoint resolves and buffer is unchanged
+    vi.mocked(api.createCheckpoint).mockResolvedValueOnce({ id: 101 } as any);
+    const okClean = await useWorkspaceStore.getState().applyAiSqlToTab('proj_a', 'tab_f1', 'SELECT ai_applied;');
+    expect(okClean).toBe(true);
+    expect(useWorkspaceStore.getState().tabs[0].content).toBe('SELECT ai_applied;');
+  });
+
+  it('filterOutboundTurns excludes higher-tier diagnostic and sampling turns when exposure mode is lowered', () => {
+    const turns = [
+      { id: '1', role: 'user' as const, content: 'schema question', tier: 'SchemaOnly' as const },
+      { id: '2', role: 'assistant' as const, content: 'schema answer', tier: 'SchemaOnly' as const },
+      { id: '3', role: 'user' as const, content: 'fix this error', tier: 'SchemaAndDiagnostics' as const },
+      { id: '4', role: 'assistant' as const, content: 'sampled rows: alice@example.com', tier: 'ReadOnlySampling' as const },
+    ];
+
+    expect(filterOutboundTurns(turns, 'SchemaOnly').map((t) => t.content)).toEqual(['schema question', 'schema answer']);
+    expect(filterOutboundTurns(turns, 'SchemaAndDiagnostics').map((t) => t.content)).toEqual(['schema question', 'schema answer', 'fix this error']);
+    expect(filterOutboundTurns(turns, 'ReadOnlySampling').map((t) => t.content)).toEqual([
+      'schema question',
+      'schema answer',
+      'fix this error',
+      'sampled rows: alice@example.com',
+    ]);
   });
 });

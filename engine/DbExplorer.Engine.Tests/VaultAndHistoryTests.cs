@@ -39,13 +39,22 @@ public sealed class VaultAndHistoryTests : IDisposable
         var vault = new VaultService(null);
         var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata"));
 
-        // AI settings encrypt & clear API key
+        // AI settings encrypt, bind origin, and clear API key on endpoint change
         var saved = appDb.SaveAiSettings(new UpdateAiSettingsRequest("anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-20250514", "sk-secret"));
         Assert.True(saved.HasApiKey);
-        var (pub, decrypted) = appDb.GetAiSettingsWithKey();
+        var (pub, decrypted, boundProvider, boundOrigin) = appDb.GetAiSettingsWithKey();
         Assert.Equal("anthropic", pub.Provider);
         Assert.Equal("sk-secret", decrypted);
+        Assert.Equal("anthropic", boundProvider);
+        Assert.Equal("https://api.anthropic.com", boundOrigin);
 
+        // Changing endpoint origin without supplying a new key MUST clear the old credential
+        var switched = appDb.SaveAiSettings(new UpdateAiSettingsRequest("custom", "http://127.0.0.1:11434/v1", "llama3"));
+        Assert.False(switched.HasApiKey);
+        Assert.Null(appDb.GetAiSettingsWithKey().DecryptedApiKey);
+
+        // Re-save and explicitly clear
+        appDb.SaveAiSettings(new UpdateAiSettingsRequest("openai", null, "gpt-4o-mini", "sk-openai"));
         var cleared = appDb.SaveAiSettings(new UpdateAiSettingsRequest("openai", null, "gpt-4o-mini", ClearApiKey: true));
         Assert.False(cleared.HasApiKey);
         Assert.Null(appDb.GetAiSettingsWithKey().DecryptedApiKey);
@@ -85,5 +94,29 @@ public sealed class VaultAndHistoryTests : IDisposable
         projects.DeleteConnection(proj.Id, conn.Id);
         projects.DeleteSshProfile(proj.Id, ssh.Id);
         Assert.Empty(projects.GetProject(proj.Id).SshProfiles);
+    }
+
+    [Fact]
+    public void ProjectService_RevertCapturesUnsavedLiveBufferInPreRevertSnapshot()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata"));
+        var projects = new ProjectService(appDb);
+        var proj = projects.CreateProject(new CreateProjectRequest("Hist", Path.Combine(_tempDir, "proj")));
+
+        var created = projects.CreateSqlFile(proj.Id, new CreateSqlFileRequest("Report", InitialContent: "SELECT 1;"));
+        var fileId = created.File.Id;
+        projects.UpdateSqlFile(proj.Id, fileId, new UpdateSqlFileRequest("SELECT 2;"));
+
+        var historyBefore = appDb.ListFileHistory(proj.Id, fileId);
+        var initialId = historyBefore[^1].Id;
+
+        var reverted = projects.RevertSqlFile(proj.Id, fileId, initialId, "-- UNSAVED LIVE EDIT");
+        Assert.Equal("SELECT 1;", reverted.Content);
+
+        var historyAfter = appDb.ListFileHistory(proj.Id, fileId);
+        var preRevert = historyAfter.FirstOrDefault(h => h.Trigger == "pre_revert");
+        Assert.NotNull(preRevert);
+        Assert.Equal("-- UNSAVED LIVE EDIT", appDb.GetFileHistoryDetail(preRevert!.Id)?.Content);
     }
 }
