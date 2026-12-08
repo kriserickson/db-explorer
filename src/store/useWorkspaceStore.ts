@@ -6,6 +6,7 @@ import type {
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
   ProjectManifest,
+  QueryRunItem,
 } from '../api/types';
 import { confirmDialog, promptDialog } from './useDialogStore';
 
@@ -38,7 +39,10 @@ export interface EditorTab {
   activeQueryId: string | null;
   queryResult: ExecuteQueryResponse | null;
   resultTarget: ResultTarget | null;
+  activeResultSetIndex: number;
   pendingEdits: Record<string, PendingCellEdit>;
+  pendingInserts: { insertId: string; values: Record<string, unknown> }[];
+  pendingDeletes: number[];
 }
 
 export function schemaCacheKey(connectionId: string, database?: string | null): string {
@@ -63,6 +67,7 @@ interface WorkspaceState {
   activeTabIdByProject: Record<string, string | null>;
   databasesByConn: Record<string, string[]>;
   schemas: Record<string, DatabaseSchemaResponse>;
+  queryRuns: QueryRunItem[];
   historyFileId: string | null;
   showConnectionModal: boolean;
   editingConnection: ConnectionConfig | null;
@@ -100,11 +105,17 @@ interface WorkspaceState {
   deleteConnection: (connectionId: string) => Promise<void>;
   deleteSshProfile: (sshProfileId: string) => Promise<void>;
 
-  // Query Execution & Grid Edits
+  // Query Execution, History & Grid Edits
   runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
   rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
   cancelActiveQuery: () => Promise<void>;
+  loadQueryRuns: () => Promise<void>;
+  setActiveResultSetIndex: (index: number) => void;
   stageCellEdit: (rowIndex: number, columnName: string, originalValue: unknown, newValue: unknown) => void;
+  addPendingInsertRow: () => void;
+  updatePendingInsertCell: (insertId: string, columnName: string, value: unknown) => void;
+  removePendingInsertRow: (insertId: string) => void;
+  togglePendingDeleteRow: (rowIndex: number) => void;
   clearPendingEdits: () => void;
   clearPendingEditsForTab: (projectId: string, tabId: string, expectedQueryId?: string) => void;
 
@@ -166,12 +177,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       ...t,
       isExecuting: true,
       activeQueryId: queryId,
+      activeResultSetIndex: 0,
       pendingEdits: {},
+      pendingInserts: [],
+      pendingDeletes: [],
     }));
     set({ statusMessage: 'Executing query...' });
 
     try {
       const result = await api.executeQuery(projectId, connectionId, sql, fileId, database, queryId);
+      const setCount = result.resultSets?.length ?? 1;
       const target: ResultTarget = {
         projectId,
         connectionId,
@@ -186,13 +201,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               isExecuting: false,
               queryResult: result,
               resultTarget: target,
+              activeResultSetIndex: 0,
             }
           : t
       );
+      if (get().activeProjectId === projectId) {
+        void get().loadQueryRuns();
+      }
       set({
         statusMessage: result.error
           ? `Query error (${result.durationMs} ms)`
-          : `${result.rows.length} rows in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
+          : `${result.rows.length} rows${setCount > 1 ? ` (${setCount} result sets)` : ''} in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
       });
     } catch (err) {
       updateProjectTab(projectId, tabId, (t) =>
@@ -213,6 +232,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     activeTabIdByProject: {},
     databasesByConn: {},
     schemas: {},
+    queryRuns: [],
     historyFileId: null,
     showConnectionModal: false,
     editingConnection: null,
@@ -266,7 +286,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeTabId: restoredActive,
         tabsByProject: nextTabsByProject,
         activeTabIdByProject: nextActiveByProject,
+        queryRuns: [],
       });
+
+      void get().loadQueryRuns();
 
       const defaultConn = project.connections[0] ?? null;
       if (defaultConn) {
@@ -278,7 +301,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }
       }
 
-      // Only open initial file/console if this project has never had tabs initialized yet
       if (restoredTabs === undefined) {
         if (project.files.length > 0) {
           await get().openFile(projectId, project.files[0].id);
@@ -332,10 +354,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeQueryId: null,
         queryResult: null,
         resultTarget: null,
+        activeResultSetIndex: 0,
         pendingEdits: {},
+        pendingInserts: [],
+        pendingDeletes: [],
       };
 
-      // Deduplicate against latest state after async fetch completes
       set((s) => {
         if (s.activeProjectId !== projectId) {
           const projTabs = s.tabsByProject[projectId] ?? [];
@@ -392,7 +416,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         activeQueryId: null,
         queryResult: null,
         resultTarget: null,
+        activeResultSetIndex: 0,
         pendingEdits: {},
+        pendingInserts: [],
+        pendingDeletes: [],
       };
 
       set((s) => {
@@ -490,7 +517,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       await api.deleteSqlFile(activeProjectId, fileId, deleteFromDisk);
       await get().reloadProjects();
 
-      // Update against the latest tab state so concurrent typing in other tabs is preserved
       set((s) => {
         const nextProjTabs = (s.tabsByProject[activeProjectId] ?? []).filter((t) => t.fileId !== fileId);
         const nextTabsByProject = { ...s.tabsByProject, [activeProjectId]: nextProjTabs };
@@ -553,7 +579,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!activeProjectId || !tab) return;
 
-      // Saving a scratch console promotes it to a named SQL file in the project via in-app dialog
       if (!tab.fileId) {
         const result = await promptDialog({
           title: 'Save Scratch Console to Project',
@@ -707,7 +732,31 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!tab?.activeQueryId || !tab.isExecuting) return;
       set({ statusMessage: 'Cancelling query…' });
       await api.cancelQuery(tab.activeQueryId);
-      // Keep isExecuting=true until executeForTab resolves so the UI reflects real completion
+    },
+
+    loadQueryRuns: async () => {
+      const { activeProjectId } = get();
+      if (!activeProjectId) return;
+      try {
+        const queryRuns = await api.listQueryRuns(activeProjectId, 100);
+        if (get().activeProjectId === activeProjectId) {
+          set({ queryRuns });
+        }
+      } catch {
+        // Best effort
+      }
+    },
+
+    setActiveResultSetIndex: (index) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => ({
+        ...t,
+        activeResultSetIndex: index,
+        pendingEdits: {},
+        pendingInserts: [],
+        pendingDeletes: [],
+      }));
     },
 
     stageCellEdit: (rowIndex, columnName, originalValue, newValue) => {
@@ -716,7 +765,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const key = `${rowIndex}::${columnName}`;
       updateTab(activeTabId, (t) => {
         const next = { ...t.pendingEdits };
-        if (String(originalValue ?? '') === String(newValue ?? '')) {
+        if (String(originalValue ?? '') === String(newValue ?? '') && (originalValue === null) === (newValue === null)) {
           delete next[key];
         } else {
           next[key] = { rowIndex, columnName, originalValue, newValue };
@@ -725,16 +774,60 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       });
     },
 
+    addPendingInsertRow: () => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      const insertId = `ins_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      updateTab(activeTabId, (t) => ({
+        ...t,
+        pendingInserts: [{ insertId, values: {} }, ...t.pendingInserts],
+      }));
+    },
+
+    updatePendingInsertCell: (insertId, columnName, value) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => ({
+        ...t,
+        pendingInserts: t.pendingInserts.map((ins) =>
+          ins.insertId === insertId ? { ...ins, values: { ...ins.values, [columnName]: value } } : ins
+        ),
+      }));
+    },
+
+    removePendingInsertRow: (insertId) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => ({
+        ...t,
+        pendingInserts: t.pendingInserts.filter((ins) => ins.insertId !== insertId),
+      }));
+    },
+
+    togglePendingDeleteRow: (rowIndex) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => {
+        const exists = t.pendingDeletes.includes(rowIndex);
+        return {
+          ...t,
+          pendingDeletes: exists
+            ? t.pendingDeletes.filter((r) => r !== rowIndex)
+            : [...t.pendingDeletes, rowIndex],
+        };
+      });
+    },
+
     clearPendingEdits: () => {
       const { activeTabId } = get();
       if (!activeTabId) return;
-      updateTab(activeTabId, (t) => ({ ...t, pendingEdits: {} }));
+      updateTab(activeTabId, (t) => ({ ...t, pendingEdits: {}, pendingInserts: [], pendingDeletes: [] }));
     },
 
     clearPendingEditsForTab: (projectId, tabId, expectedQueryId) => {
       updateProjectTab(projectId, tabId, (t) => {
         if (expectedQueryId && t.resultTarget?.queryId !== expectedQueryId) return t;
-        return { ...t, pendingEdits: {} };
+        return { ...t, pendingEdits: {}, pendingInserts: [], pendingDeletes: [] };
       });
     },
 

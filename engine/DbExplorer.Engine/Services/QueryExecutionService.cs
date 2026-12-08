@@ -191,45 +191,95 @@ public sealed class QueryExecutionService
                     catch { /* Schema cache warm-up is best-effort */ }
                 }
 
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = req.Sql;
-                cmd.CommandTimeout = 60;
+                var batches = config.Kind == DatabaseKind.SqlServer
+                    ? SplitSqlServerGoBatches(req.Sql)
+                    : [req.Sql];
 
-                await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, linkedCts.Token);
-                var columns = ReadColumns(reader);
-                var rows = new List<object?[]>();
-                var truncated = false;
+                var resultSets = new List<QueryResultSet>();
+                var totalRows = 0;
+                var totalAffected = 0;
                 var maxRows = Math.Clamp(req.MaxRows, 1, 50_000);
 
-                while (await reader.ReadAsync(linkedCts.Token))
+                foreach (var batch in batches)
                 {
-                    if (rows.Count >= maxRows)
-                    {
-                        truncated = true;
-                        break;
-                    }
+                    var trimmedBatch = batch.Trim();
+                    if (string.IsNullOrEmpty(trimmedBatch)) continue;
 
-                    var row = new object?[reader.FieldCount];
-                    for (var i = 0; i < reader.FieldCount; i++)
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = trimmedBatch;
+                    cmd.CommandTimeout = 60;
+
+                    await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, linkedCts.Token);
+                    do
                     {
-                        var val = reader.IsDBNull(i) ? null : reader.GetValue(i);
-                        row[i] = NormalizeCellValue(val);
+                        var columns = ReadColumns(reader);
+                        var rows = new List<object?[]>();
+                        var truncated = false;
+
+                        if (columns.Count > 0)
+                        {
+                            while (await reader.ReadAsync(linkedCts.Token))
+                            {
+                                if (rows.Count >= maxRows)
+                                {
+                                    truncated = true;
+                                    break;
+                                }
+
+                                var row = new object?[reader.FieldCount];
+                                for (var i = 0; i < reader.FieldCount; i++)
+                                {
+                                    var val = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                                    row[i] = NormalizeCellValue(val);
+                                }
+                                rows.Add(row);
+                            }
+
+                            var idx = resultSets.Count;
+                            var editability = _gridEdit.AnalyzeEditability(trimmedBatch, columns, cachedSchema, config.Kind);
+                            resultSets.Add(new QueryResultSet(
+                                idx,
+                                $"Result {idx + 1}",
+                                columns,
+                                rows,
+                                reader.RecordsAffected,
+                                truncated,
+                                editability
+                            ));
+                            totalRows += rows.Count;
+                        }
+
+                        if (reader.RecordsAffected > 0)
+                        {
+                            totalAffected += reader.RecordsAffected;
+                        }
                     }
-                    rows.Add(row);
+                    while (await reader.NextResultAsync(linkedCts.Token));
                 }
 
                 sw.Stop();
-                var editability = _gridEdit.AnalyzeEditability(req.Sql, columns, cachedSchema);
-                _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, req.FileId, req.Sql, sw.ElapsedMilliseconds, rows.Count, null);
+                var primary = resultSets.FirstOrDefault() ?? new QueryResultSet(
+                    0,
+                    "Result 1",
+                    [],
+                    [],
+                    totalAffected,
+                    false,
+                    new EditabilityReport(false, "Statement executed with no result set.", null, null, [], [])
+                );
+
+                _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, req.FileId, req.Sql, sw.ElapsedMilliseconds, totalRows, null);
 
                 return new ExecuteQueryResponse(
                     queryId,
-                    columns,
-                    rows,
-                    reader.RecordsAffected,
+                    primary.Columns,
+                    primary.Rows,
+                    totalAffected > 0 ? totalAffected : primary.RowsAffected,
                     sw.ElapsedMilliseconds,
-                    truncated,
-                    editability
+                    primary.Truncated,
+                    primary.Editability,
+                    null,
+                    resultSets
                 );
             }
         }
@@ -337,4 +387,38 @@ public sealed class QueryExecutionService
         Guid g => g.ToString(),
         _ => value
     };
+
+    public static List<string> SplitSqlServerGoBatches(string sql)
+    {
+        var batches = new List<string>();
+        var current = new System.Text.StringBuilder();
+        using var reader = new StringReader(sql);
+        string? line;
+        var inBlockComment = false;
+
+        while ((line = reader.ReadLine()) is not null)
+        {
+            var trimmed = line.Trim();
+            if (!inBlockComment && trimmed.Equals("GO", StringComparison.OrdinalIgnoreCase))
+            {
+                if (current.Length > 0)
+                {
+                    batches.Add(current.ToString());
+                    current.Clear();
+                }
+                continue;
+            }
+
+            if (line.Contains("/*")) inBlockComment = true;
+            if (line.Contains("*/")) inBlockComment = false;
+            current.AppendLine(line);
+        }
+
+        if (current.Length > 0)
+        {
+            batches.Add(current.ToString());
+        }
+
+        return batches.Count > 0 ? batches : [sql];
+    }
 }

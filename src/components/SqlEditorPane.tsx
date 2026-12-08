@@ -1,6 +1,7 @@
 import Editor from '@monaco-editor/react';
 import { History, Play, Save, Search, Sparkles, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
 import { EditorTabs } from './EditorTabs';
 
 interface SqlEditorPaneProps {
@@ -151,6 +152,7 @@ export function SqlEditorPane({ height }: SqlEditorPaneProps) {
             value={activeTab.content}
             onChange={(val) => setActiveTabContent(val ?? '')}
             onMount={(editor, monaco) => {
+              ensureSqlAutocompleteRegistered(monaco);
               editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
                 const sel = editor.getSelection();
                 const selectedText = sel && !sel.isEmpty() ? editor.getModel()?.getValueInRange(sel) : undefined;

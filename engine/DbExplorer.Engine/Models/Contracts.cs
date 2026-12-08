@@ -205,6 +205,16 @@ public sealed record ExecuteQueryRequest(
     string? QueryId = null
 );
 
+public sealed record QueryResultSet(
+    int Index,
+    string Label,
+    List<ResultColumnInfo> Columns,
+    List<object?[]> Rows,
+    int RowsAffected,
+    bool Truncated,
+    EditabilityReport Editability
+);
+
 public sealed record ExecuteQueryResponse(
     string QueryId,
     List<ResultColumnInfo> Columns,
@@ -213,7 +223,20 @@ public sealed record ExecuteQueryResponse(
     long DurationMs,
     bool Truncated,
     EditabilityReport Editability,
-    string? Error = null
+    string? Error = null,
+    List<QueryResultSet>? ResultSets = null
+);
+
+public sealed record QueryRunItem(
+    string Id,
+    string ProjectId,
+    string ConnectionId,
+    string? FileId,
+    string SqlText,
+    DateTimeOffset StartedAt,
+    long DurationMs,
+    int RowCount,
+    string? Error
 );
 
 public sealed record GridRowUpdate(

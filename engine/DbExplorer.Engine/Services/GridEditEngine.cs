@@ -11,7 +11,8 @@ public sealed partial class GridEditEngine
     public EditabilityReport AnalyzeEditability(
         string sql,
         List<ResultColumnInfo> columns,
-        DatabaseSchemaResponse? cachedSchema)
+        DatabaseSchemaResponse? cachedSchema,
+        DatabaseKind kind = DatabaseKind.Sqlite)
     {
         if (columns.Count == 0)
         {
@@ -59,7 +60,7 @@ public sealed partial class GridEditEngine
             targetTable = Unquote(match.Groups["table"].Value);
         }
 
-        // Resolve primary keys from ADO.NET metadata, augmented with cached schema metadata
+        // 1. Primary keys from ADO.NET metadata
         var keyColumns = columns
             .Where(c => c.IsKey)
             .Select(c => c.BaseColumnName ?? c.Name)
@@ -77,6 +78,7 @@ public sealed partial class GridEditEngine
                 return new EditabilityReport(false, "Read-only: target object is a VIEW.", targetSchema, targetTable, [], []);
             }
 
+            // 2. Fallback to introspected table PKs present in the result set
             if (keyColumns.Count == 0)
             {
                 var tablePks = schemaTable.Columns
@@ -92,21 +94,59 @@ public sealed partial class GridEditEngine
             }
         }
 
+        // 3. Fallback to NOT NULL UNIQUE column
         if (keyColumns.Count == 0)
         {
+            var uniqueCol = columns.FirstOrDefault(c => c.IsUnique && !c.AllowDbNull);
+            if (uniqueCol is not null)
+            {
+                keyColumns = [uniqueCol.BaseColumnName ?? uniqueCol.Name];
+            }
+        }
+
+        // 4. Fallback to engine row-ID pseudo-column (rowid / ctid / RDB$DB_KEY)
+        var pseudoRowIdNames = GetEngineRowIdNames(kind);
+        if (keyColumns.Count == 0 && pseudoRowIdNames.Length > 0)
+        {
+            var rowIdCol = columns.FirstOrDefault(c =>
+                pseudoRowIdNames.Contains(c.Name, StringComparer.OrdinalIgnoreCase) ||
+                (c.BaseColumnName is not null && pseudoRowIdNames.Contains(c.BaseColumnName, StringComparer.OrdinalIgnoreCase)));
+            if (rowIdCol is not null)
+            {
+                keyColumns = [rowIdCol.Name];
+            }
+        }
+
+        if (keyColumns.Count == 0)
+        {
+            var hint = pseudoRowIdNames.Length > 0
+                ? $" (or include `{pseudoRowIdNames[0]}`)"
+                : string.Empty;
             return new EditabilityReport(
                 false,
-                $"Read-only: include primary key column(s) of '{targetTable}' to enable inline editing.",
+                $"Read-only: include primary key column(s) of '{targetTable}'{hint} to enable inline editing.",
                 targetSchema, targetTable, [], []);
         }
 
         var editableCols = columns
-            .Where(c => !c.IsReadOnly && !c.IsAutoIncrement && (string.IsNullOrWhiteSpace(c.BaseTableName) || c.BaseTableName.Equals(targetTable, StringComparison.OrdinalIgnoreCase)))
+            .Where(c =>
+                !c.IsReadOnly &&
+                !c.IsAutoIncrement &&
+                !pseudoRowIdNames.Contains(c.Name, StringComparer.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(c.BaseTableName) || c.BaseTableName.Equals(targetTable, StringComparison.OrdinalIgnoreCase)))
             .Select(c => c.Name)
             .ToList();
 
         return new EditabilityReport(true, null, targetSchema, targetTable, keyColumns, editableCols);
     }
+
+    private static string[] GetEngineRowIdNames(DatabaseKind kind) => kind switch
+    {
+        DatabaseKind.Sqlite => ["rowid", "_rowid_", "oid"],
+        DatabaseKind.Postgres => ["ctid"],
+        DatabaseKind.Firebird => ["RDB$DB_KEY"],
+        _ => []
+    };
 
     public List<GeneratedStatement> BuildStatements(IDatabaseProvider provider, GridChangesetRequest changeset)
     {

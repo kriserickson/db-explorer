@@ -13,6 +13,7 @@ import type {
   GridApplyResponse,
   GridChangesetRequest,
   ProjectManifest,
+  QueryRunItem,
   SqlFileContentResponse,
   SqlFileEntry,
   SshProfile,
@@ -210,6 +211,9 @@ export const api = {
 
   cancelQuery: (queryId: string) =>
     request<{ cancelled: boolean }>(`/api/queries/${queryId}/cancel`, { method: 'POST' }),
+
+  listQueryRuns: (projectId: string, limit = 100) =>
+    request<QueryRunItem[]>(`/api/projects/${projectId}/query-runs?limit=${limit}`),
 
   previewGridChanges: (changeset: GridChangesetRequest) =>
     request<GridApplyResponse>('/api/grid/preview', {

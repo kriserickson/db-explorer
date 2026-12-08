@@ -350,6 +350,39 @@ public sealed class AppDatabase
         cmd.ExecuteNonQuery();
     }
 
+    public List<QueryRunItem> ListQueryRuns(string projectId, int limit = 100)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, project_id, connection_id, file_id, sql_text, started_at, duration_ms, row_count, error
+            FROM query_runs
+            WHERE project_id = $pid
+            ORDER BY started_at DESC
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$pid", projectId);
+        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 500));
+
+        var list = new List<QueryRunItem>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new QueryRunItem(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetString(4),
+                DateTimeOffset.Parse(reader.GetString(5)),
+                reader.GetInt64(6),
+                reader.GetInt32(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8)
+            ));
+        }
+        return list;
+    }
+
     private static byte[] Compress(byte[] input)
     {
         using var output = new MemoryStream();

@@ -170,11 +170,13 @@ api.MapGet("/projects/{projectId}/connections/{connectionId}/databases", (string
 api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, string? database, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct, database));
 
-// Query Execution & Cancellation
+// Query Execution, Cancellation & History
 api.MapPost("/queries/execute", (ExecuteQueryRequest req, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.ExecuteAsync(req, ct));
 api.MapPost("/queries/{queryId}/cancel", (string queryId, QueryExecutionService qsvc)
     => Results.Ok(new { cancelled = qsvc.CancelQuery(queryId) }));
+api.MapGet("/projects/{projectId}/query-runs", (string projectId, int? limit, AppDatabase db)
+    => Results.Ok(db.ListQueryRuns(projectId, limit ?? 100)));
 
 // Editable Results Grid (Preview & Apply)
 api.MapPost("/grid/preview", (GridChangesetRequest req, QueryExecutionService qsvc, CancellationToken ct)
