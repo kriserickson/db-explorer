@@ -3,7 +3,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use keyring::Entry;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State};
+#[cfg(not(target_os = "macos"))]
+use tauri::menu::PredefinedMenuItem;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
@@ -83,6 +86,134 @@ fn generate_session_token() -> String {
     STANDARD.encode(raw)
 }
 
+fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    let open_settings = MenuItemBuilder::with_id("open-settings", "Settings…")
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+
+    let new_sql = MenuItemBuilder::with_id("file-new", "New SQL File…")
+        .accelerator("CmdOrCtrl+N")
+        .build(app)?;
+    let new_scratch = MenuItemBuilder::with_id("file-new-scratch", "New Scratch Console")
+        .accelerator("CmdOrCtrl+Shift+N")
+        .build(app)?;
+    let open_sql = MenuItemBuilder::with_id("file-open", "Open SQL File…")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
+    let save_file = MenuItemBuilder::with_id("file-save", "Save")
+        .accelerator("CmdOrCtrl+S")
+        .build(app)?;
+    let close_tab = MenuItemBuilder::with_id("file-close-tab", "Close Tab")
+        .accelerator("CmdOrCtrl+W")
+        .build(app)?;
+    let manage_projects = MenuItemBuilder::with_id("project-manage", "Manage Projects…").build(app)?;
+    let new_connection = MenuItemBuilder::with_id("connection-new", "New Connection…").build(app)?;
+
+    let mut file_builder = SubmenuBuilder::new(app, "File")
+        .item(&new_sql)
+        .item(&new_scratch)
+        .item(&open_sql)
+        .separator()
+        .item(&save_file)
+        .item(&close_tab)
+        .separator()
+        .item(&manage_projects)
+        .item(&new_connection);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        file_builder = file_builder
+            .separator()
+            .item(&open_settings)
+            .separator()
+            .item(&PredefinedMenuItem::quit(app, Some("Exit"))?);
+    }
+
+    let file_menu = file_builder.build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+
+    let cmd_palette = MenuItemBuilder::with_id("view-command-palette", "Command Palette…")
+        .accelerator("CmdOrCtrl+K")
+        .build(app)?;
+    let toggle_sidebar = MenuItemBuilder::with_id("view-toggle-sidebar", "Toggle Left Sidebar")
+        .accelerator("CmdOrCtrl+B")
+        .build(app)?;
+    let toggle_results = MenuItemBuilder::with_id("view-toggle-results", "Toggle Results Panel")
+        .accelerator("CmdOrCtrl+J")
+        .build(app)?;
+    let toggle_ai = MenuItemBuilder::with_id("view-toggle-ai", "Toggle AI Assistant")
+        .accelerator("CmdOrCtrl+Shift+I")
+        .build(app)?;
+    let reset_layout = MenuItemBuilder::with_id("view-reset-layout", "Reset Layout").build(app)?;
+
+    let view_menu = SubmenuBuilder::new(app, "View")
+        .item(&cmd_palette)
+        .separator()
+        .item(&toggle_sidebar)
+        .item(&toggle_results)
+        .item(&toggle_ai)
+        .separator()
+        .item(&reset_layout)
+        .separator()
+        .fullscreen()
+        .build()?;
+
+    let run_query = MenuItemBuilder::with_id("query-run", "Run Query").build(app)?;
+    let cancel_query = MenuItemBuilder::with_id("query-cancel", "Cancel Running Query").build(app)?;
+    let query_menu = SubmenuBuilder::new(app, "Query")
+        .item(&run_query)
+        .item(&cancel_query)
+        .build()?;
+
+    let mut menu_builder = MenuBuilder::new(app);
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = SubmenuBuilder::new(app, "DB Explorer")
+            .about(None)
+            .separator()
+            .item(&open_settings)
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .quit()
+            .build()?;
+        menu_builder = menu_builder.item(&app_menu);
+    }
+
+    menu_builder = menu_builder
+        .item(&file_menu)
+        .item(&edit_menu)
+        .item(&view_menu)
+        .item(&query_menu);
+
+    #[cfg(target_os = "macos")]
+    {
+        let window_menu = SubmenuBuilder::new(app, "Window")
+            .minimize()
+            .maximize()
+            .separator()
+            .close_window()
+            .build()?;
+        menu_builder = menu_builder.item(&window_menu);
+    }
+
+    menu_builder.build()
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     let updater_enabled = has_valid_updater_config(context.config().plugins.0.get("updater"));
@@ -101,6 +232,9 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            let menu = build_app_menu(app.handle())?;
+            app.set_menu(menu)?;
+
             let session_token = generate_session_token();
             let vault_master_key = load_or_create_vault_key();
 
@@ -147,6 +281,9 @@ pub fn run() {
             });
 
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            let _ = app.emit("menu-action", event.id().as_ref());
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_connection,

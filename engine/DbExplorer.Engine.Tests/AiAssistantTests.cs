@@ -105,4 +105,84 @@ public sealed class AiAssistantTests : IDisposable
         Assert.False(queryExec.SupportsDatabaseEnforcedReadOnly(DatabaseKind.SqlServer));
         Assert.True(queryExec.SupportsDatabaseEnforcedReadOnly(DatabaseKind.Sqlite));
     }
+
+    private sealed class FakeModelsHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var json = """
+                {
+                  "data": [
+                    { "id": "anthropic/claude-sonnet-4", "name": "Anthropic: Claude Sonnet 4", "created": 1750000000 },
+                    { "id": "openai/gpt-4.1", "name": "OpenAI: GPT-4.1", "created": 1749000000 }
+                  ]
+                }
+                """;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class FakeModelsHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new FakeModelsHttpHandler());
+    }
+
+    [Fact]
+    public async Task ListModelsAsync_SupportsOpenRouterLiveFetchAndCuratedFallbacks()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-models"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var queryExec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine());
+        var ai = new AiAssistantService(appDb, projects, queryExec, new FakeModelsHttpClientFactory());
+
+        // Live fetch from OpenRouter (no key required)
+        var openRouter = await ai.ListModelsAsync(new AiModelsRequest("openrouter"), CancellationToken.None);
+        Assert.Equal("openrouter", openRouter.Provider);
+        Assert.Equal("live", openRouter.Source);
+        Assert.Contains(openRouter.Models, m => m.Id == "anthropic/claude-sonnet-4");
+        Assert.Contains(openRouter.Models, m => m.Id == "openai/gpt-4.1");
+
+        // Curated fallback for OpenAI when no API key is configured
+        var openAi = await ai.ListModelsAsync(new AiModelsRequest("openai"), CancellationToken.None);
+        Assert.Equal("openai", openAi.Provider);
+        Assert.Equal("curated", openAi.Source);
+        Assert.NotEmpty(openAi.Models);
+
+        // Legacy "ollama" normalizes to "custom"
+        var legacyOllama = await ai.ListModelsAsync(new AiModelsRequest("ollama"), CancellationToken.None);
+        Assert.Equal("custom", legacyOllama.Provider);
+        Assert.NotEmpty(legacyOllama.Models);
+    }
+
+    [Fact]
+    public async Task TestAdHocConnectionAsync_TestsWithoutSavingConnection()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-adhoc"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var queryExec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine());
+
+        var proj = projects.CreateProject(new CreateProjectRequest("AdHoc", Path.Combine(_tempDir, "proj-adhoc"), SeedSample: true));
+        var sampleDb = proj.Connections[0].FilePath!;
+        var initialCount = projects.GetProject(proj.Id).Connections.Count;
+
+        var testRes = await queryExec.TestAdHocConnectionAsync(
+            proj.Id,
+            new UpsertConnectionRequest(
+                new ConnectionConfig { Id = "", Name = "Unsaved SQLite", Kind = DatabaseKind.Sqlite, FilePath = sampleDb },
+                null),
+            CancellationToken.None);
+
+        Assert.True(testRes.Success);
+        // Must NOT persist into project.json
+        Assert.Equal(initialCount, projects.GetProject(proj.Id).Connections.Count);
+    }
 }

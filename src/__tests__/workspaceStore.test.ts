@@ -5,7 +5,11 @@ vi.mock('../api/client', () => ({
   api: {
     listProjects: vi.fn(),
     getSqlFile: vi.fn(),
+    createSqlFile: vi.fn(),
     deleteSqlFile: vi.fn(),
+    inspectExternalSqlFile: vi.fn(),
+    registerExistingProjectFile: vi.fn(),
+    saveExternalSqlFile: vi.fn(),
     listDatabases: vi.fn().mockResolvedValue({ connectionId: 'c1', kind: 'Sqlite', databases: ['main'] }),
     getSchema: vi.fn().mockResolvedValue({ connectionId: 'c1', kind: 'Sqlite', databaseName: 'main', refreshedAt: '', objects: [] }),
     listQueryRuns: vi.fn().mockResolvedValue([]),
@@ -15,6 +19,8 @@ vi.mock('../api/client', () => ({
 
 import { api } from '../api/client';
 import { filterOutboundTurns } from '../components/AiChatPanel';
+import { buildSqlFileTree } from '../components/Sidebar';
+import { useDialogStore } from '../store/useDialogStore';
 import { stagedResultKey, useWorkspaceStore } from '../store/useWorkspaceStore';
 
 const projA: ProjectManifest = {
@@ -216,5 +222,105 @@ describe('useWorkspaceStore', () => {
       'fix this error',
       'sampled rows: alice@example.com',
     ]);
+  });
+
+  it('buildSqlFileTree organizes SQL files into sorted collapsible folder explorer tree', () => {
+    const tree = buildSqlFileTree([
+      { id: '1', displayName: 'Revenue', relativePath: 'queries/revenue.sql', tags: [], updatedAt: '' },
+      { id: '2', displayName: 'Select 1', relativePath: 'queries/sysadmin/select-1.sql', folder: 'sysadmin', tags: [], updatedAt: '' },
+      { id: '3', displayName: 'Active', relativePath: 'queries/active.sql', tags: [], updatedAt: '' },
+    ]);
+
+    expect(tree).toHaveLength(1);
+    const queriesDir = tree[0];
+    expect(queriesDir.kind).toBe('folder');
+    if (queriesDir.kind === 'folder') {
+      expect(queriesDir.name).toBe('queries');
+      // Folders sort before files
+      expect(queriesDir.children[0].kind).toBe('folder');
+      expect(queriesDir.children[0].name).toBe('sysadmin');
+      expect(queriesDir.children[1].kind).toBe('file');
+      expect(queriesDir.children[1].name).toBe('active.sql');
+      expect(queriesDir.children[2].kind).toBe('file');
+      expect(queriesDir.children[2].name).toBe('revenue.sql');
+    }
+  });
+
+  it('openSqlFileFromDisk prompts to import external SQL files and supports saving external tabs', async () => {
+    useWorkspaceStore.setState({ activeProjectId: 'proj_a', tabs: [], activeTabId: null });
+
+    vi.mocked(api.inspectExternalSqlFile).mockResolvedValueOnce({
+      absolutePath: '/outside/report.sql',
+      fileName: 'report.sql',
+      content: 'SELECT 7;',
+      isInProject: false,
+      existingFileId: null,
+      relativePath: null,
+    });
+
+    // Open without importing -> opens external tab and saves directly to disk
+    const openPromise = useWorkspaceStore.getState().openSqlFileFromDisk('/outside/report.sql');
+    await Promise.resolve();
+    const dlg = useDialogStore.getState().active;
+    expect(dlg?.kind).toBe('choice');
+    if (dlg?.kind === 'choice') {
+      useDialogStore.getState().close();
+      dlg.resolve('external');
+    }
+    await openPromise;
+
+    const extTab = useWorkspaceStore.getState().tabs[0];
+    expect(extTab.externalPath).toBe('/outside/report.sql');
+    expect(extTab.fileId).toBeNull();
+
+    useWorkspaceStore.getState().setActiveTabContent('SELECT 8;');
+    vi.mocked(api.saveExternalSqlFile).mockResolvedValueOnce(undefined);
+    await useWorkspaceStore.getState().saveActiveTab('save');
+    expect(api.saveExternalSqlFile).toHaveBeenCalledWith('/outside/report.sql', 'SELECT 8;');
+    expect(useWorkspaceStore.getState().tabs[0].isDirty).toBe(false);
+
+    // Import into project -> calls createSqlFile
+    vi.mocked(api.inspectExternalSqlFile).mockResolvedValueOnce({
+      absolutePath: '/outside/imported.sql',
+      fileName: 'imported.sql',
+      content: 'SELECT 42;',
+      isInProject: false,
+      existingFileId: null,
+      relativePath: null,
+    });
+    const importedEntry = { id: 'f_imp', displayName: 'imported', relativePath: 'queries/imported.sql', tags: [], updatedAt: '' };
+    vi.mocked(api.createSqlFile).mockResolvedValueOnce({ file: importedEntry, content: 'SELECT 42;' });
+    vi.mocked(api.listProjects).mockResolvedValueOnce([{ ...projA, files: [...projA.files, importedEntry] }, projB]);
+    vi.mocked(api.getSqlFile).mockResolvedValueOnce({ file: importedEntry, content: 'SELECT 42;' });
+
+    const importPromise = useWorkspaceStore.getState().openSqlFileFromDisk('/outside/imported.sql');
+    await Promise.resolve();
+    const dlg2 = useDialogStore.getState().active;
+    if (dlg2?.kind === 'choice') {
+      useDialogStore.getState().close();
+      dlg2.resolve('import');
+    }
+    await importPromise;
+    expect(api.createSqlFile).toHaveBeenCalledWith('proj_a', expect.objectContaining({ displayName: 'imported', initialContent: 'SELECT 42;' }));
+  });
+
+  it('toggles layout sidebars, bottom panel, and opens Settings modal to requested tab', () => {
+    useWorkspaceStore.getState().setShowLeftSidebar(false);
+    useWorkspaceStore.getState().setShowBottomPanel(false);
+    useWorkspaceStore.getState().setShowAiPanel(false);
+    expect(useWorkspaceStore.getState().showLeftSidebar).toBe(false);
+    expect(useWorkspaceStore.getState().showBottomPanel).toBe(false);
+    expect(useWorkspaceStore.getState().showAiPanel).toBe(false);
+
+    useWorkspaceStore.getState().resetLayout();
+    expect(useWorkspaceStore.getState().showLeftSidebar).toBe(true);
+    expect(useWorkspaceStore.getState().showBottomPanel).toBe(true);
+    expect(useWorkspaceStore.getState().showAiPanel).toBe(true);
+
+    useWorkspaceStore.getState().openSettingsModal('ai');
+    expect(useWorkspaceStore.getState().showSettingsModal).toBe(true);
+    expect(useWorkspaceStore.getState().settingsTab).toBe('ai');
+    useWorkspaceStore.getState().closeSettingsModal();
+    expect(useWorkspaceStore.getState().showSettingsModal).toBe(false);
   });
 });

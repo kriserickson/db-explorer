@@ -3,6 +3,7 @@ import type {
   AiChatMessage,
   AiChatResponse,
   AiExposureMode,
+  AiModelsResponse,
   AiProviderSettings,
   AiSamplingApprovalRequest,
   AiSettingsResponse,
@@ -12,6 +13,7 @@ import type {
   DatabaseListResponse,
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
+  ExternalSqlFileInspectResponse,
   FileHistoryDetail,
   FileHistoryItem,
   GridApplyResponse,
@@ -152,6 +154,24 @@ export const api = {
       method: 'DELETE',
     }),
 
+  inspectExternalSqlFile: (projectId: string, filePath: string) =>
+    request<ExternalSqlFileInspectResponse>(`/api/projects/${projectId}/files/inspect-external`, {
+      method: 'POST',
+      body: JSON.stringify({ filePath }),
+    }),
+
+  registerExistingProjectFile: (projectId: string, filePath: string, displayName?: string) =>
+    request<SqlFileContentResponse>(`/api/projects/${projectId}/files/register-existing`, {
+      method: 'POST',
+      body: JSON.stringify({ filePath, displayName }),
+    }),
+
+  saveExternalSqlFile: (filePath: string, content: string) =>
+    request<void>('/api/files/external', {
+      method: 'PUT',
+      body: JSON.stringify({ filePath, content }),
+    }),
+
   // File History
   listFileHistory: (projectId: string, fileId: string) =>
     request<FileHistoryItem[]>(`/api/projects/${projectId}/files/${fileId}/history`),
@@ -196,6 +216,12 @@ export const api = {
 
   testSshProfile: (projectId: string, sshProfileId: string) =>
     request<SshTestResponse>(`/api/projects/${projectId}/ssh-profiles/${sshProfileId}/test`, { method: 'POST' }),
+
+  testConnectionConfig: (projectId: string, connection: ConnectionConfig, password?: string) =>
+    request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/test`, {
+      method: 'POST',
+      body: JSON.stringify({ connection, password }),
+    }),
 
   testConnection: (projectId: string, connectionId: string) =>
     request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/${connectionId}/test`, {
@@ -251,6 +277,12 @@ export const api = {
   saveAiSettings: (payload: UpdateAiSettingsRequest) =>
     request<AiSettingsResponse>('/api/ai/settings', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  listAiModels: (payload: { provider: string; baseUrl?: string | null; apiKey?: string | null }) =>
+    request<AiModelsResponse>('/api/ai/models', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 

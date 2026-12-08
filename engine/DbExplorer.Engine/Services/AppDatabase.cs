@@ -348,6 +348,7 @@ public sealed class AppDatabase
     {
         "anthropic" => "https://api.anthropic.com/v1",
         "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "openrouter" => "https://openrouter.ai/api/v1",
         "ollama" => "http://localhost:11434/v1",
         "custom" => string.Empty,
         _ => "https://api.openai.com/v1"

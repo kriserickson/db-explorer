@@ -22,6 +22,7 @@ import type {
   AiToolTrace,
 } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { FlatSelect } from './FlatSelect';
 
 export interface ChatTurn extends AiChatMessage {
   id: string;
@@ -132,7 +133,7 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
     aiEndpointScopeKey,
     pendingAiFixPrompt,
     setAiExposureMode,
-    setShowAiSettingsModal,
+    openSettingsModal,
     openAiDiffModal,
     applyAiSqlToTab,
     openScratchTab,
@@ -359,9 +360,9 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
             DB-Aware AI Assistant
           </div>
           <button
-            onClick={() => setShowAiSettingsModal(true)}
+            onClick={() => openSettingsModal('ai')}
             className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            title="Configure AI provider & encrypted API key"
+            title="Open AI Assistant settings (Ctrl+,)"
           >
             <Settings className="h-3.5 w-3.5" />
           </button>
@@ -371,15 +372,18 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
           <Shield className="h-3 w-3 text-emerald-400" />
           Context Exposure Tier
         </label>
-        <select
-          className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 outline-none focus:border-sky-500"
+        <FlatSelect
+          size="sm"
+          buttonClassName="bg-zinc-950"
           value={aiExposureMode}
-          onChange={(e) => setAiExposureMode(e.target.value as AiExposureMode)}
-        >
-          <option value="SchemaOnly">1. Schema Only (Zero Row Data)</option>
-          <option value="SchemaAndDiagnostics">2. Schema + SQL Errors / Plans</option>
-          <option value="ReadOnlySampling">3. Read-Only Sampling (Approval Required)</option>
-        </select>
+          onChange={(v) => setAiExposureMode(v as AiExposureMode)}
+          ariaLabel="Context Exposure Tier"
+          options={[
+            { value: 'SchemaOnly', label: '1. Schema Only (Zero Row Data)' },
+            { value: 'SchemaAndDiagnostics', label: '2. Schema + SQL Errors / Plans' },
+            { value: 'ReadOnlySampling', label: '3. Read-Only Sampling (Approval Required)' },
+          ]}
+        />
       </div>
 
       {/* Chat Messages */}

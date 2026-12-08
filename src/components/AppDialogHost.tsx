@@ -33,10 +33,17 @@ export function AppDialogHost() {
       }
       close();
       current.resolve({ ...values });
-    } else {
+    } else if (current.kind === 'confirm') {
       close();
       current.resolve(true);
     }
+  };
+
+  const handleChoice = (value: string) => {
+    if (active.kind !== 'choice') return;
+    const current = active;
+    close();
+    current.resolve(value);
   };
 
   return (
@@ -89,24 +96,59 @@ export function AppDialogHost() {
           </div>
 
           <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-            <button
-              type="button"
-              onClick={handleCancel}
-              className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
-            >
-              {active.options.cancelLabel ?? 'Cancel'}
-            </button>
-            <button
-              type="submit"
-              autoFocus={active.kind === 'confirm'}
-              className={`rounded px-3.5 py-1.5 font-medium text-white ${
-                active.kind === 'confirm' && active.options.destructive
-                  ? 'bg-red-600 hover:bg-red-500'
-                  : 'bg-sky-600 hover:bg-sky-500'
-              }`}
-            >
-              {active.options.confirmLabel ?? (active.kind === 'confirm' ? 'Confirm' : 'Save')}
-            </button>
+            {active.kind === 'choice' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                >
+                  Cancel
+                </button>
+                {active.options.choices.map((c) => {
+                  const styleClass =
+                    c.variant === 'primary'
+                      ? 'bg-sky-600 font-medium text-white hover:bg-sky-500'
+                      : c.variant === 'destructive'
+                        ? 'bg-red-600 font-medium text-white hover:bg-red-500'
+                        : c.variant === 'secondary'
+                          ? 'border border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                          : 'border border-zinc-700 text-zinc-300 hover:bg-zinc-800';
+                  return (
+                    <button
+                      key={c.value}
+                      type="button"
+                      autoFocus={c.variant === 'primary'}
+                      onClick={() => handleChoice(c.value)}
+                      className={`rounded px-3 py-1.5 ${styleClass}`}
+                    >
+                      {c.label}
+                    </button>
+                  );
+                })}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                >
+                  {active.options.cancelLabel ?? 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  autoFocus={active.kind === 'confirm'}
+                  className={`rounded px-3.5 py-1.5 font-medium text-white ${
+                    active.kind === 'confirm' && active.options.destructive
+                      ? 'bg-red-600 hover:bg-red-500'
+                      : 'bg-sky-600 hover:bg-sky-500'
+                  }`}
+                >
+                  {active.options.confirmLabel ?? (active.kind === 'confirm' ? 'Confirm' : 'Save')}
+                </button>
+              </>
+            )}
           </div>
         </form>
       </div>

@@ -8,7 +8,32 @@ import type {
   ProjectManifest,
   QueryRunItem,
 } from '../api/types';
-import { confirmDialog, promptDialog } from './useDialogStore';
+import { choiceDialog, confirmDialog, promptDialog } from './useDialogStore';
+import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
+
+export type SettingsTab = 'general' | 'ai';
+export type SqlFilesViewMode = 'list' | 'tree';
+
+function readStoredPref<T>(key: string, fallback: T): T {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStoredPref(key: string, value: unknown): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    }
+  } catch {
+    // Ignore storage quota or SSR errors
+  }
+}
 
 export interface PendingCellEdit {
   rowIndex: number;
@@ -55,7 +80,8 @@ export interface AiFixRequestSnapshot {
 
 export interface EditorTab {
   tabId: string;
-  fileId: string | null; // null = scratch console
+  fileId: string | null; // null = scratch console or external SQL file
+  externalPath?: string | null; // non-null when opened directly from disk outside project
   title: string;
   relativePath?: string;
   content: string;
@@ -105,8 +131,17 @@ interface WorkspaceState {
   showProjectModal: boolean;
   showSshModal: boolean;
   showCommandPalette: boolean;
+  showLeftSidebar: boolean;
+  showBottomPanel: boolean;
   showAiPanel: boolean;
+  showSettingsModal: boolean;
+  settingsTab: SettingsTab;
   showAiSettingsModal: boolean;
+  sqlFilesViewMode: SqlFilesViewMode;
+  editorFontSize: number;
+  editorWordWrap: boolean;
+  editorMinimap: boolean;
+  tablesCollapsedByDefault: boolean;
   pendingAiDiff: {
     projectId: string;
     tabId: string;
@@ -127,7 +162,9 @@ interface WorkspaceState {
 
   // Tabs & SQL Files
   openFile: (projectId: string, fileId: string) => Promise<void>;
-  openScratchTab: (opts?: { title?: string; content?: string; connectionId?: string | null; database?: string | null }) => void;
+  openScratchTab: (opts?: { title?: string; content?: string; connectionId?: string | null; database?: string | null; externalPath?: string | null }) => void;
+  promptNewSqlFile: () => Promise<void>;
+  openSqlFileFromDisk: (explicitPath?: string) => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
   setActiveTab: (tabId: string) => void;
   createFile: (displayName: string, folder?: string | null, tags?: string[]) => Promise<void>;
@@ -170,8 +207,22 @@ interface WorkspaceState {
   setShowProjectModal: (open: boolean) => void;
   setShowSshModal: (open: boolean) => void;
   setShowCommandPalette: (open: boolean) => void;
+  setShowLeftSidebar: (open: boolean) => void;
+  setShowBottomPanel: (open: boolean) => void;
   setShowAiPanel: (open: boolean) => void;
+  resetLayout: () => void;
+  openSettingsModal: (tab?: SettingsTab) => void;
+  closeSettingsModal: () => void;
   setShowAiSettingsModal: (open: boolean) => void;
+  setSqlFilesViewMode: (mode: SqlFilesViewMode) => void;
+  setEditorSettings: (
+    patch: Partial<{
+      editorFontSize: number;
+      editorWordWrap: boolean;
+      editorMinimap: boolean;
+      tablesCollapsedByDefault: boolean;
+    }>
+  ) => void;
   openAiDiffModal: (proposedSql: string) => void;
   closeAiDiffModal: () => void;
   applyAiSqlToTab: (projectId: string, tabId: string, proposedSql: string) => Promise<boolean>;
@@ -308,8 +359,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     showProjectModal: false,
     showSshModal: false,
     showCommandPalette: false,
+    showLeftSidebar: true,
+    showBottomPanel: true,
     showAiPanel: true,
+    showSettingsModal: false,
+    settingsTab: 'general',
     showAiSettingsModal: false,
+    sqlFilesViewMode: readStoredPref<SqlFilesViewMode>('dbexplorer.sqlFilesViewMode', 'list'),
+    editorFontSize: readStoredPref<number>('dbexplorer.editorFontSize', 13),
+    editorWordWrap: readStoredPref<boolean>('dbexplorer.editorWordWrap', false),
+    editorMinimap: readStoredPref<boolean>('dbexplorer.editorMinimap', false),
+    tablesCollapsedByDefault: readStoredPref<boolean>('dbexplorer.tablesCollapsedByDefault', true),
     pendingAiDiff: null,
     pendingAiFixPrompt: null,
     aiEndpointScopeKey: 'default',
@@ -481,8 +541,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const content = opts?.content ?? `-- ${title}\nSELECT 1;\n`;
 
       const tab: EditorTab = {
-        tabId: `scratch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        tabId: opts?.externalPath
+          ? `ext_${opts.externalPath}`
+          : `scratch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         fileId: null,
+        externalPath: opts?.externalPath ?? null,
         title,
         content,
         savedContent: content,
@@ -499,6 +562,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       };
 
       set((s) => {
+        if (opts?.externalPath) {
+          const existing = s.tabs.find((t) => t.externalPath === opts.externalPath);
+          if (existing) {
+            return {
+              activeTabId: existing.tabId,
+              activeTabIdByProject: s.activeProjectId
+                ? { ...s.activeTabIdByProject, [s.activeProjectId]: existing.tabId }
+                : s.activeTabIdByProject,
+              statusMessage: `Switched to ${existing.title}`,
+            };
+          }
+        }
         const nextTabs = [...s.tabs, tab];
         return {
           tabs: nextTabs,
@@ -512,6 +587,111 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           statusMessage: `Opened ${title}`,
         };
       });
+    },
+
+    promptNewSqlFile: async () => {
+      const res = await promptDialog({
+        title: 'New Named SQL File',
+        fields: [
+          { key: 'name', label: 'Friendly Display Name', defaultValue: 'New Query', required: true },
+          { key: 'folder', label: 'Folder (optional)', placeholder: 'e.g. reporting, migrations' },
+          { key: 'tags', label: 'Tags (optional, comma-separated)', placeholder: 'e.g. billing, prod' },
+        ],
+        confirmLabel: 'Create File',
+      });
+      if (!res?.name.trim()) return;
+      const tags = (res.tags ?? '')
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+      await get().createFile(res.name.trim(), res.folder?.trim() || null, tags);
+    },
+
+    openSqlFileFromDisk: async (explicitPath) => {
+      const { activeProjectId, projects } = get();
+      const activeProject = projects.find((p) => p.id === activeProjectId);
+      if (!activeProject) {
+        set({ statusMessage: 'No active project to open SQL file into.' });
+        return;
+      }
+
+      let filePath = explicitPath?.trim() || null;
+      if (!filePath) {
+        if (isTauriRuntime()) {
+          filePath = await pickFile('Open SQL File', [
+            { name: 'SQL Files', extensions: ['sql', 'ddl', 'dml'] },
+            { name: 'All Files', extensions: ['*'] },
+          ]);
+        } else {
+          const prompted = await promptDialog({
+            title: 'Open SQL File',
+            message: 'Enter the full path to a .sql file on disk:',
+            fields: [
+              {
+                key: 'path',
+                label: 'SQL File Path',
+                placeholder: 'C:\\path\\to\\query.sql or /Users/you/query.sql',
+                required: true,
+              },
+            ],
+            confirmLabel: 'Open',
+          });
+          filePath = prompted?.path?.trim() || null;
+        }
+      }
+
+      if (!filePath) return;
+
+      try {
+        const inspected = await api.inspectExternalSqlFile(activeProject.id, filePath);
+
+        if (inspected.isInProject) {
+          if (inspected.existingFileId) {
+            await get().openFile(activeProject.id, inspected.existingFileId);
+            return;
+          }
+          const registered = await api.registerExistingProjectFile(activeProject.id, inspected.absolutePath);
+          await get().reloadProjects();
+          await get().openFile(activeProject.id, registered.file.id);
+          set({ statusMessage: `Added "${registered.file.displayName}" from project folder` });
+          return;
+        }
+
+        // File is outside current project -> prompt whether to import into project or open directly
+        const decision = await choiceDialog<'import' | 'external'>({
+          title: 'Import SQL File into Project?',
+          message: `"${inspected.fileName}" is outside the current project ("${activeProject.name}").\n\nWould you like to import a copy into this project (with version history & tags), or open it directly from its current disk location?`,
+          choices: [
+            { value: 'external', label: 'Open Without Importing', variant: 'secondary' },
+            { value: 'import', label: 'Import into Project', variant: 'primary' },
+          ],
+        });
+
+        if (!decision) return;
+
+        if (decision === 'import') {
+          const baseDisplayName = inspected.fileName.replace(/\.[^.]+$/, '') || inspected.fileName;
+          const activeTab = get().tabs.find((t) => t.tabId === get().activeTabId);
+          const created = await api.createSqlFile(activeProject.id, {
+            displayName: baseDisplayName,
+            initialContent: inspected.content,
+            defaultConnectionId: activeTab?.connectionId,
+            defaultDatabase: activeTab?.database,
+          });
+          await get().reloadProjects();
+          await get().openFile(activeProject.id, created.file.id);
+          set({ statusMessage: `Imported "${created.file.displayName}" into ${activeProject.name}` });
+        } else {
+          get().openScratchTab({
+            title: inspected.fileName,
+            content: inspected.content,
+            externalPath: inspected.absolutePath,
+          });
+          set({ statusMessage: `Opened external file ${inspected.absolutePath}` });
+        }
+      } catch (err) {
+        set({ statusMessage: `Failed to open SQL file: ${err instanceof Error ? err.message : String(err)}` });
+      }
     },
 
     closeTab: async (tabId) => {
@@ -654,6 +834,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { activeProjectId, tabs, activeTabId } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!activeProjectId || !tab) return;
+
+      if (!tab.fileId && tab.externalPath) {
+        const contentToSave = tab.content;
+        await api.saveExternalSqlFile(tab.externalPath, contentToSave);
+        updateProjectTab(activeProjectId, tab.tabId, (t) => ({
+          ...t,
+          savedContent: contentToSave,
+          isDirty: t.content !== contentToSave,
+        }));
+        set({ statusMessage: `Saved external file "${tab.title}"` });
+        return;
+      }
 
       if (!tab.fileId) {
         const result = await promptDialog({
@@ -919,8 +1111,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     setShowProjectModal: (open) => set({ showProjectModal: open }),
     setShowSshModal: (open) => set({ showSshModal: open }),
     setShowCommandPalette: (open) => set({ showCommandPalette: open }),
+    setShowLeftSidebar: (open) => set({ showLeftSidebar: open }),
+    setShowBottomPanel: (open) => set({ showBottomPanel: open }),
     setShowAiPanel: (open) => set({ showAiPanel: open }),
-    setShowAiSettingsModal: (open) => set({ showAiSettingsModal: open }),
+    resetLayout: () => set({ showLeftSidebar: true, showBottomPanel: true, showAiPanel: true }),
+    openSettingsModal: (tab = 'general') =>
+      set({ showSettingsModal: true, settingsTab: tab, showAiSettingsModal: tab === 'ai' }),
+    closeSettingsModal: () => set({ showSettingsModal: false, showAiSettingsModal: false }),
+    setShowAiSettingsModal: (open) =>
+      set({ showSettingsModal: open, settingsTab: 'ai', showAiSettingsModal: open }),
+    setSqlFilesViewMode: (mode) => {
+      writeStoredPref('dbexplorer.sqlFilesViewMode', mode);
+      set({ sqlFilesViewMode: mode });
+    },
+    setEditorSettings: (patch) => {
+      if (patch.editorFontSize !== undefined) writeStoredPref('dbexplorer.editorFontSize', patch.editorFontSize);
+      if (patch.editorWordWrap !== undefined) writeStoredPref('dbexplorer.editorWordWrap', patch.editorWordWrap);
+      if (patch.editorMinimap !== undefined) writeStoredPref('dbexplorer.editorMinimap', patch.editorMinimap);
+      if (patch.tablesCollapsedByDefault !== undefined) {
+        writeStoredPref('dbexplorer.tablesCollapsedByDefault', patch.tablesCollapsedByDefault);
+      }
+      set(patch);
+    },
 
     openAiDiffModal: (proposedSql) => {
       const { activeProjectId, tabs, activeTabId } = get();

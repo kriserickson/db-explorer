@@ -119,4 +119,45 @@ public sealed class VaultAndHistoryTests : IDisposable
         Assert.NotNull(preRevert);
         Assert.Equal("-- UNSAVED LIVE EDIT", appDb.GetFileHistoryDetail(preRevert!.Id)?.Content);
     }
+
+    [Fact]
+    public void ProjectService_InspectAndSaveExternalSqlFilesDistinguishesProjectBoundaries()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-ext"));
+        var projects = new ProjectService(appDb);
+        var projRoot = Path.Combine(_tempDir, "proj");
+        var siblingRoot = Path.Combine(_tempDir, "proj2");
+        Directory.CreateDirectory(siblingRoot);
+
+        var proj = projects.CreateProject(new CreateProjectRequest("Ext", projRoot));
+        var tracked = projects.CreateSqlFile(proj.Id, new CreateSqlFileRequest("Tracked", InitialContent: "SELECT 1;"));
+        var trackedFullPath = Path.Combine(projRoot, tracked.File.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+
+        // 1. Tracked file inside project -> IsInProject = true, ExistingFileId populated
+        var insTracked = projects.InspectExternalSqlFile(proj.Id, trackedFullPath);
+        Assert.True(insTracked.IsInProject);
+        Assert.Equal(tracked.File.Id, insTracked.ExistingFileId);
+
+        // 2. Untracked file inside project -> IsInProject = true, can be registered without copying
+        var untrackedPath = Path.Combine(projRoot, "queries", "adhoc.sql");
+        File.WriteAllText(untrackedPath, "SELECT 2;");
+        var insUntracked = projects.InspectExternalSqlFile(proj.Id, untrackedPath);
+        Assert.True(insUntracked.IsInProject);
+        Assert.Null(insUntracked.ExistingFileId);
+        var registered = projects.RegisterExistingProjectFile(proj.Id, untrackedPath);
+        Assert.Equal("adhoc", registered.File.DisplayName);
+
+        // 3. Sibling prefix folder ("proj2") must NOT falsely match "proj" -> IsInProject = false
+        var externalPath = Path.Combine(siblingRoot, "outside.sql");
+        File.WriteAllText(externalPath, "SELECT 3;");
+        var insExternal = projects.InspectExternalSqlFile(proj.Id, externalPath);
+        Assert.False(insExternal.IsInProject);
+        Assert.Null(insExternal.ExistingFileId);
+        Assert.Equal("SELECT 3;", insExternal.Content);
+
+        // 4. SaveExternalSqlFile updates disk content directly
+        projects.SaveExternalSqlFile(externalPath, "SELECT 99;");
+        Assert.Equal("SELECT 99;", File.ReadAllText(externalPath));
+    }
 }

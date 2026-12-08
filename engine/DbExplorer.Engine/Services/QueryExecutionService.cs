@@ -82,8 +82,18 @@ public sealed partial class QueryExecutionService
         CancellationToken ct,
         string? databaseOverride = null)
     {
-        var provider = _providers.Resolve(config.Kind);
         var password = _appDb.GetSecret(config.SecretRef);
+        return await OpenConnectionWithPasswordAsync(project, config, password, ct, databaseOverride);
+    }
+
+    private async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> OpenConnectionWithPasswordAsync(
+        ProjectManifest project,
+        ConnectionConfig config,
+        string? password,
+        CancellationToken ct,
+        string? databaseOverride = null)
+    {
+        var provider = _providers.Resolve(config.Kind);
         TunnelLease? lease = null;
         string? hostOverride = null;
         int? portOverride = null;
@@ -145,6 +155,38 @@ public sealed partial class QueryExecutionService
         try
         {
             var (conn, _, tunnel) = await OpenConnectionAsync(project, config, ct);
+            using (tunnel)
+            await using (conn)
+            {
+                sw.Stop();
+                return new ConnectionTestResponse(true, "Connected successfully.", sw.ElapsedMilliseconds, conn.ServerVersion);
+            }
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return new ConnectionTestResponse(false, ex.Message, sw.ElapsedMilliseconds);
+        }
+    }
+
+    public async Task<ConnectionTestResponse> TestAdHocConnectionAsync(string projectId, UpsertConnectionRequest req, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var config = req.Connection;
+
+        string? password = req.Password;
+        if (string.IsNullOrEmpty(password))
+        {
+            var secretRef = !string.IsNullOrWhiteSpace(config.Id)
+                ? project.Connections.FirstOrDefault(c => c.Id == config.Id)?.SecretRef ?? config.SecretRef
+                : config.SecretRef;
+            password = _appDb.GetSecret(secretRef);
+        }
+
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            var (conn, _, tunnel) = await OpenConnectionWithPasswordAsync(project, config, password, ct);
             using (tunnel)
             await using (conn)
             {

@@ -282,7 +282,7 @@ public sealed record AiChatRequest(
 );
 
 public sealed record AiProviderSettings(
-    string Provider, // openai | anthropic | gemini | ollama | custom
+    string Provider, // openai | anthropic | gemini | openrouter | custom
     string? BaseUrl,
     string? Model,
     string? ApiKey
@@ -345,3 +345,19 @@ public sealed record RevertSqlFileRequest(string? CurrentBufferContent = null);
 public sealed record PruneHistoryResponse(int DeletedCount, int RemainingCount);
 
 public sealed record ConnectionTestResponse(bool Success, string Message, long LatencyMs, string? ServerVersion = null);
+
+public sealed record ExternalSqlFileInspectRequest(string FilePath);
+public sealed record ExternalSqlFileInspectResponse(
+    string AbsolutePath,
+    string FileName,
+    string Content,
+    bool IsInProject,
+    string? ExistingFileId = null,
+    string? RelativePath = null
+);
+public sealed record RegisterProjectFileRequest(string FilePath, string? DisplayName = null);
+public sealed record SaveExternalSqlFileRequest(string FilePath, string Content);
+
+public sealed record AiModelsRequest(string Provider, string? BaseUrl = null, string? ApiKey = null);
+public sealed record AiModelInfo(string Id, string? Name, string Source);
+public sealed record AiModelsResponse(string Provider, string Source, List<AiModelInfo> Models, string? Warning = null);

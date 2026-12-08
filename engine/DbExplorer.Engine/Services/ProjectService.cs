@@ -221,6 +221,133 @@ public sealed partial class ProjectService
         }
     }
 
+    public ExternalSqlFileInspectResponse InspectExternalSqlFile(string projectId, string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            throw new ArgumentException("File path is required.", nameof(filePath));
+        }
+
+        var fullPath = Path.GetFullPath(filePath.Trim());
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"SQL file not found: '{fullPath}'.", fullPath);
+        }
+
+        var info = new FileInfo(fullPath);
+        if (info.Length > 10 * 1024 * 1024)
+        {
+            throw new InvalidOperationException("SQL file exceeds the 10 MB editor limit.");
+        }
+
+        var project = GetProject(projectId);
+        var content = File.ReadAllText(fullPath);
+        var fileName = Path.GetFileName(fullPath);
+
+        var isInProject = IsPathInsideDirectory(fullPath, project.RootPath);
+        string? existingFileId = null;
+        string? relativePath = null;
+
+        if (isInProject)
+        {
+            relativePath = Path.GetRelativePath(project.RootPath, fullPath).Replace('\\', '/');
+            var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            var match = project.Files.FirstOrDefault(f =>
+            {
+                try
+                {
+                    return string.Equals(ResolveSafePath(project.RootPath, f.RelativePath), fullPath, comparison);
+                }
+                catch
+                {
+                    return false;
+                }
+            });
+            existingFileId = match?.Id;
+        }
+
+        return new ExternalSqlFileInspectResponse(fullPath, fileName, content, isInProject, existingFileId, relativePath);
+    }
+
+    public SqlFileContentResponse RegisterExistingProjectFile(string projectId, string filePath, string? displayName = null)
+    {
+        var inspected = InspectExternalSqlFile(projectId, filePath);
+        if (!inspected.IsInProject || string.IsNullOrWhiteSpace(inspected.RelativePath))
+        {
+            throw new InvalidOperationException("File is outside the current project directory.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(inspected.ExistingFileId))
+        {
+            return GetSqlFile(projectId, inspected.ExistingFileId);
+        }
+
+        var project = GetProject(projectId);
+        var relPath = inspected.RelativePath.Replace('\\', '/');
+        var parentDir = Path.GetDirectoryName(relPath)?.Replace('\\', '/').Trim('/') ?? string.Empty;
+        string? folder = null;
+        if (parentDir.StartsWith("queries/", StringComparison.OrdinalIgnoreCase))
+        {
+            folder = parentDir["queries/".Length..];
+        }
+        else if (!string.IsNullOrEmpty(parentDir) && !parentDir.Equals("queries", StringComparison.OrdinalIgnoreCase))
+        {
+            folder = parentDir;
+        }
+
+        var friendlyName = string.IsNullOrWhiteSpace(displayName)
+            ? Path.GetFileNameWithoutExtension(inspected.FileName)
+            : displayName.Trim();
+
+        var entry = new SqlFileEntry
+        {
+            Id = $"file_{Guid.NewGuid():N}",
+            DisplayName = friendlyName,
+            RelativePath = relPath,
+            Folder = string.IsNullOrWhiteSpace(folder) ? null : folder,
+            Tags = [],
+            DefaultConnectionId = project.Connections.FirstOrDefault()?.Id,
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+
+        project.Files.Add(entry);
+        SaveManifest(project);
+        _appDb.RecordFileSnapshot(project.Id, entry.Id, inspected.Content, "import", "Opened from project folder");
+        return new SqlFileContentResponse(entry, inspected.Content);
+    }
+
+    public void SaveExternalSqlFile(string filePath, string content)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            throw new ArgumentException("File path is required.", nameof(filePath));
+        }
+        var trimmed = filePath.Trim();
+        if (!Path.IsPathRooted(trimmed))
+        {
+            throw new InvalidOperationException("External file path must be an absolute path.");
+        }
+        var fullPath = Path.GetFullPath(trimmed);
+        var dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        File.WriteAllText(fullPath, content ?? string.Empty);
+    }
+
+    private static bool IsPathInsideDirectory(string fullFilePath, string rootPath)
+    {
+        var fullRoot = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return fullFilePath.StartsWith(fullRoot, comparison);
+    }
+
     public SqlFileContentResponse RevertSqlFile(string projectId, string fileId, long historyId, string? currentBufferContent = null)
     {
         var detail = _appDb.GetFileHistoryDetail(historyId)

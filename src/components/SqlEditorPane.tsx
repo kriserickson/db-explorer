@@ -1,21 +1,25 @@
 import Editor from '@monaco-editor/react';
-import { BookmarkPlus, History, Play, Save, Search, Sparkles, Square } from 'lucide-react';
+import { BookmarkPlus, History, Play, Save, Search, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
 import { EditorTabs } from './EditorTabs';
+import { FlatSelect } from './FlatSelect';
 
 interface SqlEditorPaneProps {
   height: number;
+  fillHeight?: boolean;
 }
 
-export function SqlEditorPane({ height }: SqlEditorPaneProps) {
+export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps) {
   const {
     projects,
     activeProjectId,
     tabs,
     activeTabId,
     databasesByConn,
-    showAiPanel,
+    editorFontSize,
+    editorWordWrap,
+    editorMinimap,
     setActiveTabContent,
     setActiveTabConnection,
     setActiveTabDatabase,
@@ -25,7 +29,6 @@ export function SqlEditorPane({ height }: SqlEditorPaneProps) {
     openHistoryModal,
     createManualCheckpoint,
     setShowCommandPalette,
-    setShowAiPanel,
     openScratchTab,
   } = useWorkspaceStore();
 
@@ -39,7 +42,7 @@ export function SqlEditorPane({ height }: SqlEditorPaneProps) {
     availableDbs.length > 0;
 
   return (
-    <div style={{ height }} className="flex min-h-36 shrink-0 flex-col">
+    <div style={fillHeight ? undefined : { height }} className={`flex min-h-36 flex-col ${fillHeight ? 'min-h-0 flex-1' : 'shrink-0'}`}>
       <EditorTabs />
 
       {/* Editor Toolbar */}
@@ -109,46 +112,35 @@ export function SqlEditorPane({ height }: SqlEditorPaneProps) {
         </div>
 
         <div className="flex items-center gap-2">
-          <select
-            className="max-w-48 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 outline-none focus:border-sky-500"
+          <FlatSelect
+            size="sm"
+            className="w-48"
+            buttonClassName="bg-zinc-950"
             value={activeTab?.connectionId ?? ''}
-            onChange={(e) => setActiveTabConnection(e.target.value || null)}
+            onChange={(val) => setActiveTabConnection(val || null)}
             disabled={!activeTab}
-          >
-            <option value="">No connection</option>
-            {activeProject?.connections.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.kind})
-              </option>
-            ))}
-          </select>
+            ariaLabel="Active connection"
+            options={[
+              { value: '', label: 'No connection' },
+              ...(activeProject?.connections.map((c) => ({
+                value: c.id,
+                label: `${c.name} (${c.kind})`,
+              })) ?? []),
+            ]}
+          />
 
           {showDbPicker && (
-            <select
-              className="max-w-36 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-sky-300 outline-none focus:border-sky-500"
+            <FlatSelect
+              size="sm"
+              className="w-36"
+              buttonClassName="bg-zinc-950 text-sky-300"
               value={activeTab?.database ?? activeConn.database ?? ''}
-              onChange={(e) => setActiveTabDatabase(e.target.value || null)}
+              onChange={(val) => setActiveTabDatabase(val || null)}
               title="Target database on this server"
-            >
-              {availableDbs.map((db) => (
-                <option key={db} value={db}>
-                  {db}
-                </option>
-              ))}
-            </select>
+              ariaLabel="Target database"
+              options={availableDbs.map((db) => ({ value: db, label: db }))}
+            />
           )}
-
-          <button
-            onClick={() => setShowAiPanel(!showAiPanel)}
-            className={`flex items-center gap-1.5 rounded px-2.5 py-1 font-medium ${
-              showAiPanel
-                ? 'bg-sky-600 text-white'
-                : 'border border-zinc-700 bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            AI
-          </button>
         </div>
       </div>
 
@@ -174,8 +166,9 @@ export function SqlEditorPane({ height }: SqlEditorPaneProps) {
               });
             }}
             options={{
-              minimap: { enabled: false },
-              fontSize: 13,
+              minimap: { enabled: editorMinimap },
+              fontSize: editorFontSize,
+              wordWrap: editorWordWrap ? 'on' : 'off',
               lineNumbersMinChars: 3,
               scrollBeyondLastLine: false,
               automaticLayout: true,
