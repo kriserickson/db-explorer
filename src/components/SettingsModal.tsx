@@ -129,6 +129,7 @@ export function SettingsModal() {
   const [baseUrl, setBaseUrl] = useState(AI_PROVIDER_PRESETS.openai.baseUrl);
   const [model, setModel] = useState('');
   const [hasApiKey, setHasApiKey] = useState(false);
+  const [apiKeyUnreadable, setApiKeyUnreadable] = useState(false);
   const [boundProvider, setBoundProvider] = useState('openai');
   const [boundOrigin, setBoundOrigin] = useState<string | null>(normalizeOrigin(AI_PROVIDER_PRESETS.openai.baseUrl));
   const [apiKeyInput, setApiKeyInput] = useState('');
@@ -249,6 +250,7 @@ export function SettingsModal() {
         setBaseUrl(effectiveUrl);
         setModel(effectiveModel);
         setHasApiKey(res.hasApiKey);
+        setApiKeyUnreadable(!!res.apiKeyUnreadable);
         setBoundProvider(normalizedProvider);
         setBoundOrigin(res.boundOrigin ?? normalizeOrigin(effectiveUrl));
       } catch (err) {
@@ -389,6 +391,7 @@ export function SettingsModal() {
         clearApiKey,
       });
       setHasApiKey(saved.hasApiKey);
+      setApiKeyUnreadable(!!saved.apiKeyUnreadable);
       setBoundProvider(saved.provider);
       setBoundOrigin(saved.boundOrigin ?? normalizeOrigin(saved.baseUrl ?? ''));
       setApiKeyInput('');
@@ -734,7 +737,9 @@ export function SettingsModal() {
                       <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
                       API Key {preset.needsKey ? '' : '(optional)'}
                     </span>
-                    {hasApiKey && !destinationChanged ? (
+                    {apiKeyUnreadable && !destinationChanged ? (
+                      <span className="text-[11px] text-amber-300">Saved key could not be decrypted</span>
+                    ) : hasApiKey && !destinationChanged ? (
                       <span className="flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
                         <ShieldCheck className="h-3 w-3" />
                         Encrypted for {boundOrigin ?? boundProvider}
@@ -758,7 +763,9 @@ export function SettingsModal() {
                     type="password"
                     className="w-full rounded-md border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
                     placeholder={
-                      hasApiKey && !destinationChanged
+                      apiKeyUnreadable && !destinationChanged
+                        ? 'Re-enter your API key and save…'
+                        : hasApiKey && !destinationChanged
                         ? 'Leave blank to keep existing encrypted key…'
                         : preset.needsKey
                           ? 'Paste API key…'

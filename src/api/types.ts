@@ -165,6 +165,7 @@ export interface ExecuteQueryResponse {
   sortColumn?: string | null;
   sortDirection?: 'asc' | 'desc' | null;
   canPageAndSort?: boolean;
+  unreadableCredential?: 'DatabasePassword' | 'SshPassword' | 'SshKeyPassphrase' | null;
 }
 
 export interface QueryRunItem {
@@ -226,6 +227,7 @@ export interface AiSettingsResponse {
   baseUrl?: string | null;
   model?: string | null;
   hasApiKey: boolean;
+  apiKeyUnreadable?: boolean;
   boundOrigin?: string | null;
 }
 

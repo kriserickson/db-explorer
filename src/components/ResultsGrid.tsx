@@ -89,6 +89,9 @@ export function ResultsGrid() {
     setGridPageSize,
     sortActiveResult,
     requestAiFixForError,
+    openConnectionModal,
+    setShowSshModal,
+    activeProjectId,
     setStatusMessage,
   } = useWorkspaceStore();
 
@@ -614,24 +617,41 @@ export function ResultsGrid() {
       ) : queryResult.error ? (
         <div className="flex-1 overflow-auto p-4 font-mono text-xs text-red-400">
           <div className="mb-2 flex items-center justify-between">
-            <span className="font-sans font-semibold text-red-300">Query Error</span>
-            <button
-              onClick={() => {
-                const projectId = resultTarget?.projectId ?? useWorkspaceStore.getState().activeProjectId;
-                if (!projectId) return;
-                requestAiFixForError({
-                  projectId,
-                  connectionId: resultTarget?.connectionId ?? activeTab?.connectionId ?? null,
-                  database: resultTarget?.database ?? activeTab?.database ?? null,
-                  sql: resultTarget?.sql ?? activeTab?.content ?? '',
-                  errorMessage: queryResult.error!,
-                });
-              }}
-              className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1 font-sans text-xs font-medium text-white hover:bg-sky-500"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Fix with AI
-            </button>
+            <span className="font-sans font-semibold text-red-300">
+              {queryResult.unreadableCredential ? 'Connection Credential Error' : 'Query Error'}
+            </span>
+            {queryResult.unreadableCredential ? (
+              <button
+                disabled={!boundConnection || resultTarget?.projectId !== activeProjectId}
+                onClick={() => {
+                  if (!boundConnection) return;
+                  if (queryResult.unreadableCredential === 'DatabasePassword') openConnectionModal(boundConnection);
+                  else setShowSshModal(true);
+                }}
+                className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1 font-sans text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                {queryResult.unreadableCredential === 'DatabasePassword' ? 'Edit Connection' : 'Open SSH Profiles'}
+              </button>
+            ) : (
+              <button
+                onClick={() => {
+                  const projectId = resultTarget?.projectId ?? useWorkspaceStore.getState().activeProjectId;
+                  if (!projectId) return;
+                  requestAiFixForError({
+                    projectId,
+                    connectionId: resultTarget?.connectionId ?? activeTab?.connectionId ?? null,
+                    database: resultTarget?.database ?? activeTab?.database ?? null,
+                    sql: resultTarget?.sql ?? activeTab?.content ?? '',
+                    errorMessage: queryResult.error!,
+                  });
+                }}
+                className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1 font-sans text-xs font-medium text-white hover:bg-sky-500"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Fix with AI
+              </button>
+            )}
           </div>
           <pre className="whitespace-pre-wrap rounded border border-red-900/60 bg-red-950/30 p-3">{queryResult.error}</pre>
         </div>

@@ -315,6 +315,43 @@ public sealed class AiAssistantTests : IDisposable
     }
 
     [Fact]
+    public async Task UnreadableSavedKey_CanBeTestedAndReplaced()
+    {
+        var original = new AppDatabase(new VaultService(null), _tempDir);
+        var settings = new UpdateAiSettingsRequest("openai", "https://provider.example/v1", "test-model", "original");
+        original.SaveAiSettings(settings);
+
+        var otherKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        var db = new AppDatabase(new VaultService(otherKey), _tempDir);
+        var stored = db.GetAiSettingsWithKey();
+        Assert.True(stored.Public.ApiKeyUnreadable);
+        Assert.Equal(settings.Model, stored.Public.Model);
+        Assert.Null(stored.DecryptedApiKey);
+        Assert.Equal("original", original.GetAiSettingsWithKey().DecryptedApiKey);
+
+        var projects = new ProjectService(db);
+        using var tunnels = new SshTunnelManager(db);
+        var exec = new QueryExecutionService(projects, db, new ProviderRegistry([new SqliteProvider()]), tunnels, new GridEditEngine());
+        using var handler = new FakeChatTestHttpHandler();
+        var ai = new AiAssistantService(db, projects, exec, new FakeChatTestHttpClientFactory(handler));
+        var request = new AiTestRequest(settings.Provider, settings.BaseUrl, settings.Model);
+        var chat = new AiChatRequest("test", null, null, null, AiExposureMode.SchemaOnly, [new AiChatMessage("user", "Write a query")]);
+        var chatError = await Assert.ThrowsAsync<InvalidOperationException>(() => ai.ChatAsync(chat, CancellationToken.None));
+        Assert.Contains("Save AI Settings", chatError.Message);
+        var failure = await ai.TestConnectionAsync(request, CancellationToken.None);
+        Assert.False(failure.Success);
+        Assert.Contains("re-enter", failure.Message);
+        Assert.Empty(handler.CapturedBodies);
+
+        Assert.True((await ai.TestConnectionAsync(request with { ApiKey = "replacement" }, CancellationToken.None)).Success);
+        var saved = db.SaveAiSettings(settings with { ApiKey = "replacement" });
+        Assert.False(saved.ApiKeyUnreadable);
+        Assert.Equal("replacement", db.GetAiSettingsWithKey().DecryptedApiKey);
+        Assert.True((await ai.TestConnectionAsync(request, CancellationToken.None)).Success);
+        Assert.Equal("SELECT 1;", (await ai.ChatAsync(chat, CancellationToken.None)).SuggestedSql);
+    }
+
+    [Fact]
     public async Task TestConnectionAndChatAsync_UsesOpenAiResponsesApiWithStatelessReasoningReplay()
     {
         var vault = new VaultService(null);

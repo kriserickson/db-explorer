@@ -42,11 +42,10 @@ public sealed class VaultAndHistoryTests : IDisposable
         // AI settings encrypt, bind origin, and clear API key on endpoint change
         var saved = appDb.SaveAiSettings(new UpdateAiSettingsRequest("anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-20250514", "sk-secret"));
         Assert.True(saved.HasApiKey);
-        var (pub, decrypted, boundProvider, boundOrigin) = appDb.GetAiSettingsWithKey();
+        var (pub, decrypted) = appDb.GetAiSettingsWithKey();
         Assert.Equal("anthropic", pub.Provider);
         Assert.Equal("sk-secret", decrypted);
-        Assert.Equal("anthropic", boundProvider);
-        Assert.Equal("https://api.anthropic.com", boundOrigin);
+        Assert.Equal("https://api.anthropic.com", pub.BoundOrigin);
 
         // Legacy "ollama" -> "custom" at the same origin preserves the stored API key
         var ollamaSaved = appDb.SaveAiSettings(new UpdateAiSettingsRequest("ollama", "http://localhost:11434/v1", "llama3.2", "sk-local-proxy"));

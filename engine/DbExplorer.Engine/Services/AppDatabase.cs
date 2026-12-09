@@ -7,6 +7,12 @@ using Microsoft.Data.Sqlite;
 
 namespace DbExplorer.Engine.Services;
 
+internal sealed class UnreadableCredentialException(CredentialKind kind, string message, CryptographicException cause)
+    : Exception(message, cause)
+{
+    public CredentialKind Kind { get; } = kind;
+}
+
 public sealed class AppDatabase
 {
     private readonly string _connectionString;
@@ -201,6 +207,38 @@ public sealed class AppDatabase
         return secretId;
     }
 
+    public string? GetDatabasePassword(ConnectionConfig config)
+    {
+        if (config.Kind == DatabaseKind.Sqlite || (config.Kind == DatabaseKind.SqlServer &&
+            (config.SqlServerAuthMode != SqlServerAuthMode.SqlLogin || string.IsNullOrWhiteSpace(config.Username))))
+        {
+            return null;
+        }
+
+        return ReadCredential(config.SecretRef, CredentialKind.DatabasePassword,
+            $"DB Explorer could not decrypt the saved database password for “{config.Name}”. Edit the connection, re-enter the password and save.");
+    }
+
+    public string? GetSshSecret(SshProfile profile)
+    {
+        var isKey = profile.AuthType == SshAuthType.PrivateKey;
+        var field = isKey ? "key passphrase" : "password";
+        return ReadCredential(profile.SecretRef, isKey ? CredentialKind.SshKeyPassphrase : CredentialKind.SshPassword,
+            $"DB Explorer could not decrypt the saved SSH {field} for “{profile.Name}”. Open SSH Tunnel Profiles, select that profile, re-enter the {field} and choose Update Profile.");
+    }
+
+    private string? ReadCredential(string? secretRef, CredentialKind kind, string recoveryMessage)
+    {
+        try
+        {
+            return GetSecret(secretRef);
+        }
+        catch (CryptographicException ex)
+        {
+            throw new UnreadableCredentialException(kind, recoveryMessage, ex);
+        }
+    }
+
     public string? GetSecret(string? secretRef)
     {
         if (string.IsNullOrWhiteSpace(secretRef)) return null;
@@ -360,7 +398,7 @@ public sealed class AppDatabase
         _ => "https://api.openai.com/v1"
     };
 
-    public (AiSettingsResponse Public, string? DecryptedApiKey, string? BoundProvider, string? BoundOrigin) GetAiSettingsWithKey()
+    public (AiSettingsResponse Public, string? DecryptedApiKey) GetAiSettingsWithKey()
     {
         using var conn = Open();
         using var cmd = conn.CreateCommand();
@@ -369,14 +407,14 @@ public sealed class AppDatabase
         if (string.IsNullOrWhiteSpace(json))
         {
             var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
-            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", null, false, defaultOrigin), null, "openai", defaultOrigin);
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", null, false, defaultOrigin), null);
         }
 
         var stored = JsonSerializer.Deserialize<StoredAiSettingsRecord>(json);
         if (stored is null)
         {
             var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
-            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", null, false, defaultOrigin), null, "openai", defaultOrigin);
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", null, false, defaultOrigin), null);
         }
 
         var normalizedProvider = NormalizeProvider(stored.Provider);
@@ -385,13 +423,19 @@ public sealed class AppDatabase
             ? DefaultBaseUrlForProvider("ollama")
             : stored.BaseUrl;
         var effectiveOrigin = stored.BoundOrigin ?? NormalizeOrigin(effectiveBaseUrl ?? DefaultBaseUrlForProvider(stored.Provider));
-        var key = GetSecret(stored.ApiKeySecretRef);
-        var hasKey = !string.IsNullOrWhiteSpace(key);
+        string? key = null;
+        var unreadable = false;
+        try
+        {
+            key = GetSecret(stored.ApiKeySecretRef);
+        }
+        catch (CryptographicException)
+        {
+            unreadable = true;
+        }
         return (
-            new AiSettingsResponse(normalizedProvider, effectiveBaseUrl, stored.Model, hasKey, effectiveOrigin),
-            key,
-            normalizedProvider,
-            effectiveOrigin
+            new AiSettingsResponse(normalizedProvider, effectiveBaseUrl, stored.Model, unreadable || !string.IsNullOrWhiteSpace(key), effectiveOrigin, unreadable),
+            key
         );
     }
 
@@ -472,8 +516,7 @@ public sealed class AppDatabase
         writeCmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToString("O"));
         writeCmd.ExecuteNonQuery();
 
-        var hasKey = !string.IsNullOrWhiteSpace(nextSecretRef) && !string.IsNullOrWhiteSpace(GetSecret(nextSecretRef));
-        return new AiSettingsResponse(record.Provider, record.BaseUrl, record.Model, hasKey, record.BoundOrigin);
+        return GetAiSettingsWithKey().Public;
     }
 
     public FileHistoryDetail? GetFileHistoryDetail(long historyId)

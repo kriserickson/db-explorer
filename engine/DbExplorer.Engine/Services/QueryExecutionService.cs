@@ -48,7 +48,7 @@ public sealed partial class QueryExecutionService
                 $"Database-enforced read-only sampling is not supported for {config.Kind} connections.");
         }
 
-        var password = _appDb.GetSecret(config.SecretRef);
+        var password = _appDb.GetDatabasePassword(config);
         TunnelLease? lease = null;
         string? hostOverride = null;
         int? portOverride = null;
@@ -83,7 +83,7 @@ public sealed partial class QueryExecutionService
         CancellationToken ct,
         string? databaseOverride = null)
     {
-        var password = _appDb.GetSecret(config.SecretRef);
+        var password = _appDb.GetDatabasePassword(config);
         return await OpenConnectionWithPasswordAsync(project, config, password, ct, databaseOverride);
     }
 
@@ -143,14 +143,7 @@ public sealed partial class QueryExecutionService
         var project = _projects.GetProject(projectId);
         var config = req.Connection;
 
-        string? password = req.Password;
-        if (string.IsNullOrEmpty(password))
-        {
-            var secretRef = !string.IsNullOrWhiteSpace(config.Id)
-                ? project.Connections.FirstOrDefault(c => c.Id == config.Id)?.SecretRef ?? config.SecretRef
-                : config.SecretRef;
-            password = _appDb.GetSecret(secretRef);
-        }
+        var password = ResolvePassword(project, config, req.Password);
 
         var (conn, provider, tunnel) = await OpenConnectionWithPasswordAsync(project, config, password, ct);
         using (tunnel)
@@ -175,8 +168,7 @@ public sealed partial class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
             ?? throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
 
-        var password = _appDb.GetSecret(config.SecretRef);
-        return await TestConnectionCoreAsync(project, config, password, ct);
+        return await TestConnectionCoreAsync(project, config, null, ct);
     }
 
     public async Task<ConnectionTestResponse> TestAdHocConnectionAsync(string projectId, UpsertConnectionRequest req, CancellationToken ct)
@@ -184,16 +176,14 @@ public sealed partial class QueryExecutionService
         var project = _projects.GetProject(projectId);
         var config = req.Connection;
 
-        string? password = req.Password;
-        if (string.IsNullOrEmpty(password))
-        {
-            var secretRef = !string.IsNullOrWhiteSpace(config.Id)
-                ? project.Connections.FirstOrDefault(c => c.Id == config.Id)?.SecretRef ?? config.SecretRef
-                : config.SecretRef;
-            password = _appDb.GetSecret(secretRef);
-        }
+        return await TestConnectionCoreAsync(project, config, req.Password, ct);
+    }
 
-        return await TestConnectionCoreAsync(project, config, password, ct);
+    private string? ResolvePassword(ProjectManifest project, ConnectionConfig config, string? suppliedPassword)
+    {
+        if (!string.IsNullOrEmpty(suppliedPassword)) return suppliedPassword;
+        var saved = project.Connections.FirstOrDefault(c => c.Id == config.Id);
+        return _appDb.GetDatabasePassword(config with { SecretRef = saved?.SecretRef ?? config.SecretRef });
     }
 
     private async Task<ConnectionTestResponse> TestConnectionCoreAsync(
@@ -233,7 +223,8 @@ public sealed partial class QueryExecutionService
                 return new ConnectionTestResponse(true, "Connected successfully.", sw.ElapsedMilliseconds, sqliteConn.ServerVersion);
             }
 
-            var (conn, _, tunnel) = await OpenConnectionWithPasswordAsync(project, config, password, ct);
+            var resolvedPassword = ResolvePassword(project, config, password);
+            var (conn, _, tunnel) = await OpenConnectionWithPasswordAsync(project, config, resolvedPassword, ct);
             using (tunnel)
             await using (conn)
             {
@@ -487,8 +478,7 @@ public sealed partial class QueryExecutionService
                 false,
                 new EditabilityReport(false, ex.Message, null, null, [], []),
                 ex.Message,
-                null,
-                false
+                UnreadableCredential: (ex as UnreadableCredentialException)?.Kind
             );
         }
         finally

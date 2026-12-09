@@ -241,8 +241,11 @@ public sealed record ExecuteQueryResponse(
     bool HasMore = false,
     string? SortColumn = null,
     string? SortDirection = null,
-    bool CanPageAndSort = false
+    bool CanPageAndSort = false,
+    CredentialKind? UnreadableCredential = null
 );
+
+public enum CredentialKind { DatabasePassword, SshPassword, SshKeyPassphrase }
 
 public sealed record QueryRunItem(
     string Id,
@@ -308,7 +311,8 @@ public sealed record AiSettingsResponse(
     string? BaseUrl,
     string? Model,
     bool HasApiKey,
-    string? BoundOrigin = null
+    string? BoundOrigin = null,
+    bool ApiKeyUnreadable = false
 );
 
 public sealed record UpdateAiSettingsRequest(

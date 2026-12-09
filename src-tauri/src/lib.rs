@@ -88,22 +88,19 @@ fn has_valid_updater_config(updater_cfg: Option<&serde_json::Value>) -> bool {
     has_pubkey && has_endpoints
 }
 
-fn load_or_create_vault_key() -> String {
-    let entry = Entry::new("dev.dbexplorer.app", "vault-master-key");
-    if let Ok(entry) = entry {
-        if let Ok(existing) = entry.get_password() {
-            return existing;
+fn load_or_create_vault_key() -> keyring::Result<String> {
+    let entry = Entry::new("dev.dbexplorer.app", "vault-master-key")?;
+    match entry.get_password() {
+        Ok(existing) => Ok(existing),
+        Err(keyring::Error::NoEntry) => {
+            let mut raw = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut raw);
+            let encoded = STANDARD.encode(raw);
+            entry.set_password(&encoded)?;
+            Ok(encoded)
         }
-        let mut raw = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut raw);
-        let encoded = STANDARD.encode(raw);
-        let _ = entry.set_password(&encoded);
-        return encoded;
+        Err(error) => Err(error),
     }
-
-    let mut raw = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut raw);
-    STANDARD.encode(raw)
 }
 
 fn generate_session_token() -> String {
@@ -141,7 +138,7 @@ fn build_app_menu<R: tauri::Runtime>(
         .enabled(false)
         .build(app)?;
 
-    let mut file_builder = SubmenuBuilder::new(app, "File")
+    let file_builder = SubmenuBuilder::new(app, "File")
         .item(&new_sql)
         .item(&new_scratch)
         .item(&open_sql)
@@ -153,13 +150,11 @@ fn build_app_menu<R: tauri::Runtime>(
         .item(&new_connection);
 
     #[cfg(not(target_os = "macos"))]
-    {
-        file_builder = file_builder
-            .separator()
-            .item(&open_settings)
-            .separator()
-            .item(&PredefinedMenuItem::quit(app, Some("Exit"))?);
-    }
+    let file_builder = file_builder
+        .separator()
+        .item(&open_settings)
+        .separator()
+        .item(&PredefinedMenuItem::quit(app, Some("Exit"))?);
 
     let file_menu = file_builder.build()?;
 
@@ -280,7 +275,9 @@ pub fn run() {
             app.manage(project_menu_items);
 
             let session_token = generate_session_token();
-            let vault_master_key = load_or_create_vault_key();
+            let vault_master_key = load_or_create_vault_key().map_err(|error| {
+                std::io::Error::other(format!("Could not access the DB Explorer vault key in the OS credential store: {error}"))
+            })?;
 
             let sidecar_cmd = app
                 .shell()

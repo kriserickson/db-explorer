@@ -51,7 +51,7 @@ public sealed class SshTunnelManager : IDisposable
                 DisposeTunnel(key, existing);
             }
 
-            var secret = _appDb.GetSecret(profile.SecretRef);
+            var secret = _appDb.GetSshSecret(profile);
             var authMethods = new List<AuthenticationMethod>();
 
             if (profile.AuthType == SshAuthType.PrivateKey)
@@ -108,7 +108,7 @@ public sealed class SshTunnelManager : IDisposable
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            var secret = _appDb.GetSecret(profile.SecretRef);
+            var secret = _appDb.GetSshSecret(profile);
             var authMethods = new List<AuthenticationMethod>();
 
             if (profile.AuthType == SshAuthType.PrivateKey)

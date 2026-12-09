@@ -19,6 +19,51 @@ public sealed class QueryExecutionSqlTests : IDisposable
         try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, true); } catch { }
     }
 
+    [Theory]
+    [InlineData(SshAuthType.Password, CredentialKind.SshPassword)]
+    [InlineData(SshAuthType.PrivateKey, CredentialKind.SshKeyPassphrase)]
+    public async Task QueryWithUnreadableCredentials_IdentifiesEachCredentialAndAllowsReplacement(
+        SshAuthType authType, CredentialKind sshCredential)
+    {
+        var originalDb = new AppDatabase(new VaultService(null), _tempDir);
+        var originalProjects = new ProjectService(originalDb);
+        var project = originalProjects.CreateProject(new CreateProjectRequest("Budget", Path.Combine(_tempDir, "project")));
+        var profile = originalProjects.UpsertSshProfile(project.Id, new(new SshProfile
+        {
+            Id = "", Name = "Bastion", Host = "localhost", Username = "test", AuthType = authType
+        }, "original-ssh"));
+        var connection = originalProjects.UpsertConnection(project.Id, new(new ConnectionConfig
+        {
+            Id = "", Name = "Budget MySQL", Kind = DatabaseKind.MySql, SshProfileId = profile.Id
+        }, "original-db"));
+
+        var vaultKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        var db = new AppDatabase(new VaultService(vaultKey), _tempDir);
+        var projects = new ProjectService(db);
+        using var tunnels = new SshTunnelManager(db);
+        var exec = new QueryExecutionService(projects, db, new ProviderRegistry([new MySqlProvider()]), tunnels, new GridEditEngine());
+        var request = new ExecuteQueryRequest(project.Id, connection.Id, "SELECT 1");
+        var failed = await exec.ExecuteAsync(request, CancellationToken.None);
+        Assert.Equal(CredentialKind.DatabasePassword, failed.UnreadableCredential);
+        Assert.Contains(connection.Name, failed.Error);
+        var test = await exec.TestConnectionAsync(project.Id, connection.Id, CancellationToken.None);
+        Assert.False(test.Success);
+        Assert.Equal(failed.Error, test.Message);
+
+        var trial = await exec.TestAdHocConnectionAsync(project.Id, new(connection, "replacement-db"), CancellationToken.None);
+        Assert.False(trial.Success);
+        Assert.Contains(profile.Name, trial.Message);
+        Assert.Equal("original-db", originalDb.GetDatabasePassword(connection));
+
+        projects.UpsertConnection(project.Id, new(connection, "replacement-db"));
+        var failedTunnel = await exec.ExecuteAsync(request, CancellationToken.None);
+        Assert.Equal(sshCredential, failedTunnel.UnreadableCredential);
+        Assert.Contains(profile.Name, failedTunnel.Error);
+        projects.UpsertSshProfile(project.Id, new(profile, "replacement-ssh"));
+        Assert.Equal("replacement-ssh", db.GetSshSecret(profile));
+        Assert.Equal("replacement-db", db.GetDatabasePassword(connection));
+    }
+
     [Fact]
     public void SplitSqlServerGoBatches_IgnoresGoInsideStringsIdentifiersAndComments()
     {
