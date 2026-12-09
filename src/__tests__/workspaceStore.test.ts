@@ -4,6 +4,7 @@ import type { ProjectManifest } from '../api/types';
 vi.mock('../api/client', () => ({
   api: {
     listProjects: vi.fn(),
+    getAiSettings: vi.fn().mockResolvedValue(null),
     getSqlFile: vi.fn(),
     createSqlFile: vi.fn(),
     deleteSqlFile: vi.fn(),
@@ -57,6 +58,11 @@ describe('useWorkspaceStore', () => {
       databasesByConn: {},
       schemas: {},
       queryRuns: [],
+      showProjectModal: false,
+      showConnectionModal: false,
+      showSshModal: false,
+      bootstrapCompleted: false,
+      engineError: null,
     });
   });
 
@@ -365,5 +371,49 @@ describe('useWorkspaceStore', () => {
     expect(useWorkspaceStore.getState().settingsTab).toBe('ai');
     useWorkspaceStore.getState().closeSettingsModal();
     expect(useWorkspaceStore.getState().showSettingsModal).toBe(false);
+  });
+
+  it('opens New Project modal on bootstrap when no projects exist or engine is unreachable', async () => {
+    useWorkspaceStore.setState({ projects: [], activeProjectId: null, showProjectModal: false });
+    vi.mocked(api.listProjects).mockResolvedValueOnce([]);
+    await useWorkspaceStore.getState().bootstrap();
+
+    expect(useWorkspaceStore.getState().bootstrapCompleted).toBe(true);
+    expect(useWorkspaceStore.getState().engineError).toBeNull();
+    expect(useWorkspaceStore.getState().activeProjectId).toBeNull();
+    expect(useWorkspaceStore.getState().showProjectModal).toBe(true);
+
+    // Engine failure with no loaded projects also surfaces error and opens New Project modal
+    useWorkspaceStore.setState({ projects: [], activeProjectId: null, showProjectModal: false, engineError: null });
+    vi.mocked(api.listProjects).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await useWorkspaceStore.getState().bootstrap();
+
+    expect(useWorkspaceStore.getState().engineError).toBe('Failed to fetch');
+    expect(useWorkspaceStore.getState().showProjectModal).toBe(true);
+  });
+
+  it('blocks opening connection and SSH modals when there is no active project and resets when last project is removed', async () => {
+    useWorkspaceStore.setState({ projects: [], activeProjectId: null, showConnectionModal: false, showSshModal: false });
+
+    useWorkspaceStore.getState().openConnectionModal(null);
+    expect(useWorkspaceStore.getState().showConnectionModal).toBe(false);
+
+    useWorkspaceStore.getState().setShowSshModal(true);
+    expect(useWorkspaceStore.getState().showSshModal).toBe(false);
+
+    // Once a project is active, modals open normally
+    useWorkspaceStore.setState({ projects: [projA], activeProjectId: 'proj_a' });
+    useWorkspaceStore.getState().openConnectionModal(null);
+    expect(useWorkspaceStore.getState().showConnectionModal).toBe(true);
+    useWorkspaceStore.getState().setShowSshModal(true);
+    expect(useWorkspaceStore.getState().showSshModal).toBe(true);
+
+    // Removing the last project closes connection/SSH modals and shows the New Project screen
+    vi.mocked(api.listProjects).mockResolvedValueOnce([]);
+    await useWorkspaceStore.getState().reloadProjects();
+    expect(useWorkspaceStore.getState().activeProjectId).toBeNull();
+    expect(useWorkspaceStore.getState().showConnectionModal).toBe(false);
+    expect(useWorkspaceStore.getState().showSshModal).toBe(false);
+    expect(useWorkspaceStore.getState().showProjectModal).toBe(true);
   });
 });

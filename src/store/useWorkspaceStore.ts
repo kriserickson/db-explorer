@@ -153,6 +153,8 @@ interface WorkspaceState {
   pendingAiFixPrompt: AiFixRequestSnapshot | null;
   aiEndpointScopeKey: string;
   aiExposureMode: AiExposureMode;
+  bootstrapCompleted: boolean;
+  engineError: string | null;
   statusMessage: string;
 
   bootstrap: () => Promise<void>;
@@ -381,6 +383,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     pendingAiFixPrompt: null,
     aiEndpointScopeKey: 'default',
     aiExposureMode: 'SchemaOnly',
+    bootstrapCompleted: false,
+    engineError: null,
     statusMessage: 'Connecting to C# engine...',
 
     bootstrap: async () => {
@@ -392,20 +396,61 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         const aiScope = aiSettings
           ? `${aiSettings.provider}::${aiSettings.boundOrigin ?? aiSettings.baseUrl ?? ''}`
           : 'default';
-        set({ projects, aiEndpointScopeKey: aiScope, statusMessage: 'Engine ready' });
         if (projects.length > 0) {
+          set({
+            projects,
+            aiEndpointScopeKey: aiScope,
+            bootstrapCompleted: true,
+            engineError: null,
+            statusMessage: 'Engine ready',
+          });
           const currentId = get().activeProjectId;
           const targetId = currentId && projects.some((p) => p.id === currentId) ? currentId : projects[0].id;
           await get().selectProject(targetId);
+        } else {
+          set({
+            projects: [],
+            activeProjectId: null,
+            tabs: [],
+            activeTabId: null,
+            queryRuns: [],
+            aiEndpointScopeKey: aiScope,
+            bootstrapCompleted: true,
+            engineError: null,
+            showProjectModal: true,
+            showConnectionModal: false,
+            showSshModal: false,
+            statusMessage: 'No project open — create or open a project to get started.',
+          });
         }
       } catch (err) {
-        set({ statusMessage: `Engine unreachable: ${err instanceof Error ? err.message : String(err)}` });
+        const message = err instanceof Error ? err.message : String(err);
+        set((s) => ({
+          bootstrapCompleted: true,
+          engineError: message,
+          showProjectModal: s.projects.length === 0 ? true : s.showProjectModal,
+          statusMessage: `Engine unreachable: ${message}`,
+        }));
       }
     },
 
     reloadProjects: async () => {
       const projects = await api.listProjects();
-      set({ projects });
+      if (projects.length === 0) {
+        set({
+          projects: [],
+          activeProjectId: null,
+          tabs: [],
+          activeTabId: null,
+          queryRuns: [],
+          engineError: null,
+          showProjectModal: true,
+          showConnectionModal: false,
+          showSshModal: false,
+        });
+      } else {
+        set({ projects, engineError: null });
+      }
       return projects;
     },
 
@@ -635,6 +680,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     promptNewSqlFile: async () => {
+      const { projects, activeProjectId } = get();
+      if (!activeProjectId || !projects.some((p) => p.id === activeProjectId)) {
+        set({ statusMessage: 'Create or select a project first.' });
+        return;
+      }
       const res = await promptDialog({
         title: 'New Named SQL File',
         fields: [
@@ -1159,10 +1209,33 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     openHistoryModal: (fileId) => set({ historyFileId: fileId }),
-    openConnectionModal: (editing = null) => set({ showConnectionModal: true, editingConnection: editing }),
+    openConnectionModal: (editing = null) => {
+      const { projects, activeProjectId } = get();
+      if (!activeProjectId || !projects.some((p) => p.id === activeProjectId)) {
+        set({
+          showConnectionModal: false,
+          editingConnection: null,
+          statusMessage: 'Create or select a project before adding a connection.',
+        });
+        return;
+      }
+      set({ showConnectionModal: true, editingConnection: editing });
+    },
     closeConnectionModal: () => set({ showConnectionModal: false, editingConnection: null }),
     setShowProjectModal: (open) => set({ showProjectModal: open }),
-    setShowSshModal: (open) => set({ showSshModal: open }),
+    setShowSshModal: (open) => {
+      if (open) {
+        const { projects, activeProjectId } = get();
+        if (!activeProjectId || !projects.some((p) => p.id === activeProjectId)) {
+          set({
+            showSshModal: false,
+            statusMessage: 'Create or select a project before managing SSH profiles.',
+          });
+          return;
+        }
+      }
+      set({ showSshModal: open });
+    },
     setShowCommandPalette: (open) => set({ showCommandPalette: open }),
     setShowLeftSidebar: (open) => set({ showLeftSidebar: open }),
     setShowBottomPanel: (open) => set({ showBottomPanel: open }),

@@ -376,9 +376,11 @@ export function Sidebar({ width }: SidebarProps) {
               </button>
             </div>
             <button
+              type="button"
               onClick={() => void promptNewSqlFile()}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-              title="New named SQL file (Ctrl+N)"
+              disabled={!activeProject}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-zinc-400"
+              title={activeProject ? 'New named SQL file (Ctrl+N)' : 'Create or select a project first'}
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
@@ -483,16 +485,24 @@ export function Sidebar({ width }: SidebarProps) {
               <ChevronsDownUp className="h-3.5 w-3.5" />
             </button>
             <button
+              type="button"
               onClick={() => setShowSshModal(true)}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-violet-300"
-              title={`Manage SSH Tunnel Profiles (${activeProject?.sshProfiles.length ?? 0})`}
+              disabled={!activeProject}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-violet-300 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-zinc-400"
+              title={
+                activeProject
+                  ? `Manage SSH Tunnel Profiles (${activeProject.sshProfiles.length})`
+                  : 'Create or select a project first'
+              }
             >
               <KeyRound className="h-3.5 w-3.5" />
             </button>
             <button
+              type="button"
               onClick={() => openConnectionModal(null)}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-              title="Add database connection"
+              disabled={!activeProject}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-zinc-400"
+              title={activeProject ? 'Add database connection' : 'Create or select a project first'}
             >
               <Plus className="h-3.5 w-3.5" />
             </button>

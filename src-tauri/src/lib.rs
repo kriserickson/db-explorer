@@ -32,6 +32,12 @@ struct UpdaterState {
     enabled: bool,
 }
 
+struct ProjectMenuItems<R: tauri::Runtime> {
+    new_connection: tauri::menu::MenuItem<R>,
+    new_sql: tauri::menu::MenuItem<R>,
+    open_sql: tauri::menu::MenuItem<R>,
+}
+
 #[tauri::command]
 fn get_engine_connection(state: State<EngineState>) -> EngineConnection {
     state.connection.clone()
@@ -40,6 +46,26 @@ fn get_engine_connection(state: State<EngineState>) -> EngineConnection {
 #[tauri::command]
 fn is_updater_enabled(state: State<UpdaterState>) -> bool {
     state.enabled
+}
+
+#[tauri::command]
+fn set_project_menu_items_enabled(
+    enabled: bool,
+    state: State<ProjectMenuItems<tauri::Wry>>,
+) -> Result<(), String> {
+    state
+        .new_connection
+        .set_enabled(enabled)
+        .map_err(|e| e.to_string())?;
+    state
+        .new_sql
+        .set_enabled(enabled)
+        .map_err(|e| e.to_string())?;
+    state
+        .open_sql
+        .set_enabled(enabled)
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn has_valid_updater_config(updater_cfg: Option<&serde_json::Value>) -> bool {
@@ -86,19 +112,23 @@ fn generate_session_token() -> String {
     STANDARD.encode(raw)
 }
 
-fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+fn build_app_menu<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> tauri::Result<(tauri::menu::Menu<R>, ProjectMenuItems<R>)> {
     let open_settings = MenuItemBuilder::with_id("open-settings", "Settings…")
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
 
     let new_sql = MenuItemBuilder::with_id("file-new", "New SQL File…")
         .accelerator("CmdOrCtrl+N")
+        .enabled(false)
         .build(app)?;
     let new_scratch = MenuItemBuilder::with_id("file-new-scratch", "New Scratch Console")
         .accelerator("CmdOrCtrl+Shift+N")
         .build(app)?;
     let open_sql = MenuItemBuilder::with_id("file-open", "Open SQL File…")
         .accelerator("CmdOrCtrl+O")
+        .enabled(false)
         .build(app)?;
     let save_file = MenuItemBuilder::with_id("file-save", "Save")
         .accelerator("CmdOrCtrl+S")
@@ -107,7 +137,9 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
         .accelerator("CmdOrCtrl+W")
         .build(app)?;
     let manage_projects = MenuItemBuilder::with_id("project-manage", "Manage Projects…").build(app)?;
-    let new_connection = MenuItemBuilder::with_id("connection-new", "New Connection…").build(app)?;
+    let new_connection = MenuItemBuilder::with_id("connection-new", "New Connection…")
+        .enabled(false)
+        .build(app)?;
 
     let mut file_builder = SubmenuBuilder::new(app, "File")
         .item(&new_sql)
@@ -211,7 +243,13 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
         menu_builder = menu_builder.item(&window_menu);
     }
 
-    menu_builder.build()
+    let menu = menu_builder.build()?;
+    let project_items = ProjectMenuItems {
+        new_connection,
+        new_sql,
+        open_sql,
+    };
+    Ok((menu, project_items))
 }
 
 pub fn run() {
@@ -232,8 +270,9 @@ pub fn run() {
 
     builder
         .setup(|app| {
-            let menu = build_app_menu(app.handle())?;
+            let (menu, project_menu_items) = build_app_menu(app.handle())?;
             app.set_menu(menu)?;
+            app.manage(project_menu_items);
 
             let session_token = generate_session_token();
             let vault_master_key = load_or_create_vault_key();
@@ -287,7 +326,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_connection,
-            is_updater_enabled
+            is_updater_enabled,
+            set_project_menu_items_enabled
         ])
         .build(context)
         .expect("error while building Tauri application")

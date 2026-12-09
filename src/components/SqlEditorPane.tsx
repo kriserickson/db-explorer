@@ -1,5 +1,5 @@
 import Editor from '@monaco-editor/react';
-import { BookmarkPlus, History, Play, Save, Search, Square } from 'lucide-react';
+import { BookmarkPlus, FolderPlus, History, Play, Save, Search, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
 import { EditorTabs } from './EditorTabs';
@@ -29,6 +29,7 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
     openHistoryModal,
     createManualCheckpoint,
     setShowCommandPalette,
+    setShowProjectModal,
     openScratchTab,
   } = useWorkspaceStore();
 
@@ -175,6 +176,18 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
               padding: { top: 8, bottom: 8 },
             }}
           />
+        ) : !activeProject ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2.5 text-xs text-zinc-400">
+            <div>No project open. Create or open a project to manage SQL files and connections.</div>
+            <button
+              type="button"
+              onClick={() => setShowProjectModal(true)}
+              className="flex items-center gap-1.5 rounded bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              Create / Open Project
+            </button>
+          </div>
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-zinc-500">
             <div>No open SQL tabs.</div>

@@ -48,11 +48,7 @@ builder.Services.ConfigureHttpJsonOptions(opts =>
 builder.Services.AddCors(opts =>
 {
     opts.AddDefaultPolicy(policy =>
-        policy.AllowAnyHeader().AllowAnyMethod().SetIsOriginAllowed(origin =>
-            origin.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase)
-            || origin.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase)
-            || origin.StartsWith("tauri://", StringComparison.OrdinalIgnoreCase)
-            || origin.StartsWith("https://tauri.localhost", StringComparison.OrdinalIgnoreCase)));
+        policy.AllowAnyHeader().AllowAnyMethod().SetIsOriginAllowed(CorsOriginValidator.IsAllowed));
 });
 
 builder.Services.AddSingleton(new VaultService(vaultMasterKey));
