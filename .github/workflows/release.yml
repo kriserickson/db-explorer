@@ -112,7 +112,7 @@ jobs:
             }
           }
 
-      - name: Generate Tauri CI config overlay (updater & Windows signing)
+      - name: Generate Tauri CI config overlay (version, updater & Windows signing)
         id: ci-overlay
         shell: bash
         env:
@@ -121,6 +121,8 @@ jobs:
           WIN_CERT_THUMBPRINT: ${{ steps.win-cert.outputs.thumbprint }}
           REPO: ${{ github.repository }}
           REPO_PRIVATE: ${{ github.event.repository.private }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           node -e '
             const fs = require("node:fs");
@@ -130,6 +132,17 @@ jobs:
             const thumbprint = (process.env.WIN_CERT_THUMBPRINT || "").trim();
             const repo = process.env.REPO;
             const isPrivate = process.env.REPO_PRIVATE !== "false";
+            const refType = (process.env.REF_TYPE || "").trim();
+            const refName = (process.env.REF_NAME || "").trim();
+
+            // Keep bundle version aligned with the Git tag (e.g. v0.1.1 -> 0.1.1) even if
+            // tauri.conf.json was not bumped beforehand.
+            if (refType === "tag") {
+              const match = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(refName);
+              if (match) {
+                overlay.version = match[1];
+              }
+            }
 
             // Installed desktop clients fetch latest.json without GitHub credentials.
             // Only point at GitHub Releases directly when the repo is public; private repos
@@ -182,22 +195,74 @@ jobs:
             }
           '
 
+      - name: Export optional signing environment variables
+        shell: bash
+        env:
+          # Tauri Auto-Updater signing keypair (see docs/RELEASE.md)
+          _TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          _TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS Code Signing & Apple Notarization
+          _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+
+            const envFile = process.env.GITHUB_ENV;
+            const exportEnv = (name, value) => {
+              const delimiter = `EOF_${crypto.randomBytes(16).toString("hex")}`;
+              fs.appendFileSync(envFile, `${name}<<${delimiter}\n${value}\n${delimiter}\n`);
+            };
+
+            // Only export signing/notarization variables when configured.
+            // GitHub Actions expands unset secrets to "", which causes the Tauri
+            // macOS bundler (std::env::var_os) to attempt importing an empty .p12.
+            const tauriKey = process.env._TAURI_SIGNING_PRIVATE_KEY || "";
+            if (tauriKey.trim().length > 0) {
+              exportEnv("TAURI_SIGNING_PRIVATE_KEY", tauriKey);
+              const tauriKeyPassword = process.env._TAURI_SIGNING_PRIVATE_KEY_PASSWORD || "";
+              if (tauriKeyPassword.length > 0) {
+                exportEnv("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", tauriKeyPassword);
+              }
+            }
+
+            const appleCert = process.env._APPLE_CERTIFICATE || "";
+            if (appleCert.trim().length > 0) {
+              exportEnv("APPLE_CERTIFICATE", appleCert);
+              // tauri-bundler requires APPLE_CERTIFICATE_PASSWORD to be present alongside APPLE_CERTIFICATE
+              exportEnv("APPLE_CERTIFICATE_PASSWORD", process.env._APPLE_CERTIFICATE_PASSWORD || "");
+            }
+
+            const appleIdentity = process.env._APPLE_SIGNING_IDENTITY || "";
+            if (appleIdentity.trim().length > 0) {
+              exportEnv("APPLE_SIGNING_IDENTITY", appleIdentity);
+            }
+
+            const appleId = process.env._APPLE_ID || "";
+            const applePassword = process.env._APPLE_PASSWORD || "";
+            const appleTeamId = process.env._APPLE_TEAM_ID || "";
+            if (appleId.trim().length > 0) {
+              exportEnv("APPLE_ID", appleId);
+            }
+            if (applePassword.length > 0) {
+              exportEnv("APPLE_PASSWORD", applePassword);
+            }
+            if (appleTeamId.trim().length > 0) {
+              exportEnv("APPLE_TEAM_ID", appleTeamId);
+            }
+          '
+
       - name: Build & sign Tauri app bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Tauri Auto-Updater signing keypair (see docs/RELEASE.md)
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # macOS Code Signing & Apple Notarization
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          tagName: v__VERSION__
-          releaseName: 'DB Explorer v__VERSION__'
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'v__VERSION__' }}
+          releaseName: ${{ github.ref_type == 'tag' && format('DB Explorer {0}', github.ref_name) || 'DB Explorer v__VERSION__' }}
           releaseDraft: true
           args: ${{ matrix.tauri_args }} ${{ steps.ci-overlay.outputs.extra_args }}
