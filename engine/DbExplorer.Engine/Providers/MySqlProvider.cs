@@ -44,11 +44,12 @@ public sealed class MySqlProvider : IDatabaseProvider
         while (await reader.ReadAsync(ct))
         {
             var db = reader.GetString(0);
-            if (db is not ("information_schema" or "performance_schema" or "mysql" or "sys"))
+            if (!string.IsNullOrWhiteSpace(db))
             {
                 list.Add(db);
             }
         }
+        list.Sort(StringComparer.OrdinalIgnoreCase);
         return list;
     }
 
@@ -61,9 +62,9 @@ public sealed class MySqlProvider : IDatabaseProvider
         {
             cmd.CommandText = """
                 SELECT TABLE_SCHEMA, TABLE_NAME,
-                       CASE WHEN TABLE_TYPE = 'VIEW' THEN 'VIEW' ELSE 'TABLE' END
+                       CASE WHEN TABLE_TYPE LIKE '%VIEW%' THEN 'VIEW' ELSE 'TABLE' END
                 FROM INFORMATION_SCHEMA.TABLES
-                WHERE TABLE_SCHEMA = DATABASE()
+                WHERE LOWER(TABLE_SCHEMA) = LOWER(DATABASE())
                 ORDER BY TABLE_NAME;
                 """;
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -80,7 +81,7 @@ public sealed class MySqlProvider : IDatabaseProvider
                 SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE,
                        IS_NULLABLE = 'YES', COLUMN_KEY = 'PRI', EXTRA LIKE '%auto_increment%', COLUMN_DEFAULT
                 FROM INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
+                WHERE LOWER(TABLE_SCHEMA) = LOWER(DATABASE())
                 ORDER BY TABLE_NAME, ORDINAL_POSITION;
                 """;
             await using var reader = await colCmd.ExecuteReaderAsync(ct);

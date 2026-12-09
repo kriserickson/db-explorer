@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
@@ -1156,6 +1157,247 @@ public sealed partial class AiAssistantService
         {
             if (item.CreatedAt < cutoff) _pendingApprovals.TryRemove(id, out _);
         }
+    }
+
+    public async Task<AiTestResponse> TestConnectionAsync(AiTestRequest req, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        var (storedPublic, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
+        var rawProvider = (!string.IsNullOrWhiteSpace(req.Provider) ? req.Provider : storedPublic.Provider ?? "openai")
+            .Trim().ToLowerInvariant();
+        var provider = AppDatabase.NormalizeProvider(rawProvider);
+        var model = !string.IsNullOrWhiteSpace(req.Model)
+            ? req.Model.Trim()
+            : storedPublic.Model ?? DefaultModelFor(rawProvider);
+        var baseUrl = !string.IsNullOrWhiteSpace(req.BaseUrl)
+            ? req.BaseUrl.Trim()
+            : rawProvider == "ollama"
+                ? "http://localhost:11434/v1"
+                : storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider);
+        var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
+
+        string? apiKey = null;
+        if (!string.IsNullOrWhiteSpace(req.ApiKey))
+        {
+            apiKey = req.ApiKey.Trim();
+        }
+        else if (!string.IsNullOrWhiteSpace(storedKey) &&
+                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
+                 !string.IsNullOrWhiteSpace(resolvedOrigin) &&
+                 string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
+        {
+            apiKey = storedKey;
+        }
+        else
+        {
+            apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
+        }
+
+        if (string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null)
+        {
+            sw.Stop();
+            return new AiTestResponse(false, "A valid Base URL is required to test the AI endpoint.", sw.ElapsedMilliseconds, null, provider, model);
+        }
+
+        var requiresApiKey = provider is "openai" or "anthropic" or "gemini" or "openrouter";
+        if (requiresApiKey && string.IsNullOrWhiteSpace(apiKey))
+        {
+            sw.Stop();
+            return new AiTestResponse(false, $"An API key is required for {provider}.", sw.ElapsedMilliseconds, null, provider, model);
+        }
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+            using var client = CreateHttpClient();
+            var trimmedBase = baseUrl.TrimEnd('/');
+            string? replyText;
+
+            if (provider == "anthropic")
+            {
+                using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{trimmedBase}/messages");
+                httpReq.Headers.Add("x-api-key", apiKey!);
+                httpReq.Headers.Add("anthropic-version", "2023-06-01");
+                httpReq.Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    model,
+                    max_tokens = 32,
+                    messages = new[] { new { role = "user", content = "Hi" } }
+                }), Encoding.UTF8, "application/json");
+
+                using var res = await client.SendAsync(httpReq, timeoutCts.Token);
+                var body = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+                if (!res.IsSuccessStatusCode)
+                {
+                    sw.Stop();
+                    return new AiTestResponse(false, FormatProviderError("Anthropic", (int)res.StatusCode, body), sw.ElapsedMilliseconds, null, provider, model);
+                }
+
+                replyText = ExtractAnthropicText(body);
+            }
+            else if (provider == "gemini")
+            {
+                var url = $"{trimmedBase}/models/{model}:generateContent?key={Uri.EscapeDataString(apiKey!)}";
+                using var httpReq = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        contents = new[]
+                        {
+                            new { role = "user", parts = new[] { new { text = "Hi" } } }
+                        }
+                    }), Encoding.UTF8, "application/json")
+                };
+
+                using var res = await client.SendAsync(httpReq, timeoutCts.Token);
+                var body = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+                if (!res.IsSuccessStatusCode)
+                {
+                    sw.Stop();
+                    return new AiTestResponse(false, FormatProviderError("Gemini", (int)res.StatusCode, body), sw.ElapsedMilliseconds, null, provider, model);
+                }
+
+                replyText = ExtractGeminiText(body);
+            }
+            else
+            {
+                using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{trimmedBase}/chat/completions");
+                if (!string.IsNullOrWhiteSpace(apiKey))
+                {
+                    httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                }
+                if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var endpointUri) &&
+                    endpointUri.Host.EndsWith("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+                {
+                    httpReq.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/kriserickson/db-explorer");
+                    httpReq.Headers.TryAddWithoutValidation("X-Title", "DB Explorer");
+                }
+
+                httpReq.Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    model,
+                    messages = new[] { new { role = "user", content = "Hi" } },
+                    stream = false
+                }), Encoding.UTF8, "application/json");
+
+                using var res = await client.SendAsync(httpReq, timeoutCts.Token);
+                var body = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+                if (!res.IsSuccessStatusCode)
+                {
+                    sw.Stop();
+                    return new AiTestResponse(false, FormatProviderError("AI provider", (int)res.StatusCode, body), sw.ElapsedMilliseconds, null, provider, model);
+                }
+
+                replyText = ExtractOpenAiText(body);
+            }
+
+            sw.Stop();
+            if (string.IsNullOrWhiteSpace(replyText))
+            {
+                return new AiTestResponse(false, "Endpoint responded with HTTP 200 but returned an empty or unrecognized reply.", sw.ElapsedMilliseconds, null, provider, model);
+            }
+
+            var preview = replyText.Trim().ReplaceLineEndings(" ");
+            if (preview.Length > 140) preview = preview[..137] + "...";
+
+            return new AiTestResponse(true, $"Connected successfully ({sw.ElapsedMilliseconds} ms).", sw.ElapsedMilliseconds, preview, provider, model);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            sw.Stop();
+            return new AiTestResponse(false, "AI provider test timed out after 20 seconds.", sw.ElapsedMilliseconds, null, provider, model);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return new AiTestResponse(false, ex.Message, sw.ElapsedMilliseconds, null, provider, model);
+        }
+    }
+
+    private static string FormatProviderError(string label, int statusCode, string rawBody)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(rawBody);
+            if (doc.RootElement.TryGetProperty("error", out var errProp))
+            {
+                if (errProp.ValueKind == JsonValueKind.Object &&
+                    errProp.TryGetProperty("message", out var msgProp) &&
+                    msgProp.ValueKind == JsonValueKind.String)
+                {
+                    return $"{label} returned HTTP {statusCode}: {msgProp.GetString()}";
+                }
+                if (errProp.ValueKind == JsonValueKind.String)
+                {
+                    return $"{label} returned HTTP {statusCode}: {errProp.GetString()}";
+                }
+            }
+        }
+        catch
+        {
+            // Keep raw body fallback
+        }
+
+        var snippet = rawBody.Trim();
+        if (snippet.Length > 240) snippet = snippet[..237] + "...";
+        return $"{label} returned HTTP {statusCode}: {snippet}";
+    }
+
+    private static string? ExtractOpenAiText(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
+            return null;
+        var first = choices[0];
+        if (first.TryGetProperty("message", out var msg) && msg.TryGetProperty("content", out var content))
+        {
+            if (content.ValueKind == JsonValueKind.String) return content.GetString();
+            if (content.ValueKind == JsonValueKind.Array)
+            {
+                var sb = new StringBuilder();
+                foreach (var part in content.EnumerateArray())
+                {
+                    if (part.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String) sb.Append(t.GetString());
+                }
+                return sb.ToString();
+            }
+        }
+        if (first.TryGetProperty("text", out var textProp) && textProp.ValueKind == JsonValueKind.String)
+            return textProp.GetString();
+        return null;
+    }
+
+    private static string? ExtractAnthropicText(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array)
+            return null;
+        var sb = new StringBuilder();
+        foreach (var block in content.EnumerateArray())
+        {
+            if (block.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                sb.Append(t.GetString());
+        }
+        return sb.ToString();
+    }
+
+    private static string? ExtractGeminiText(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("candidates", out var cands) || cands.ValueKind != JsonValueKind.Array || cands.GetArrayLength() == 0)
+            return null;
+        var content = cands[0].GetProperty("content");
+        if (!content.TryGetProperty("parts", out var parts) || parts.ValueKind != JsonValueKind.Array)
+            return null;
+        var sb = new StringBuilder();
+        foreach (var part in parts.EnumerateArray())
+        {
+            if (part.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                sb.Append(t.GetString());
+        }
+        return sb.ToString();
     }
 
     public async Task<AiModelsResponse> ListModelsAsync(AiModelsRequest req, CancellationToken ct)

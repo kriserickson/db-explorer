@@ -208,6 +208,8 @@ api.MapPost("/projects/{projectId}/ssh-profiles/{sshProfileId}/test", (string pr
     => qsvc.TestSshProfileAsync(projectId, sshProfileId, ct));
 api.MapPost("/projects/{projectId}/connections/test", (string projectId, UpsertConnectionRequest req, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.TestAdHocConnectionAsync(projectId, req, ct));
+api.MapPost("/projects/{projectId}/connections/databases", (string projectId, UpsertConnectionRequest req, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ListAdHocDatabasesAsync(projectId, req, ct));
 api.MapPost("/projects/{projectId}/connections/{connectionId}/test", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.TestConnectionAsync(projectId, connectionId, ct));
 api.MapGet("/projects/{projectId}/connections/{connectionId}/databases", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
@@ -234,6 +236,8 @@ api.MapGet("/ai/settings", (AppDatabase db) => Results.Ok(db.GetAiSettingsWithKe
 api.MapPut("/ai/settings", (UpdateAiSettingsRequest req, AppDatabase db) => Results.Ok(db.SaveAiSettings(req)));
 api.MapPost("/ai/models", (AiModelsRequest req, AiAssistantService ai, CancellationToken ct)
     => ai.ListModelsAsync(req, ct));
+api.MapPost("/ai/test", (AiTestRequest req, AiAssistantService ai, CancellationToken ct)
+    => ai.TestConnectionAsync(req, ct));
 api.MapPost("/ai/chat", (AiChatRequest req, AiAssistantService ai, CancellationToken ct)
     => ai.ChatAsync(req, ct));
 api.MapPost("/ai/chat/stream", async (AiChatRequest req, HttpContext ctx, AiAssistantService ai, CancellationToken ct)

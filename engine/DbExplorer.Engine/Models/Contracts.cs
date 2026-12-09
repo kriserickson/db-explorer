@@ -64,6 +64,11 @@ public sealed record ConnectionConfig
     public bool TrustServerCertificate { get; init; } = true;
     public string? SshProfileId { get; init; }
     public string? AdditionalParameters { get; init; }
+    /// <summary>
+    /// Optional list of database names to display in the explorer for multi-database servers.
+    /// Null means show all databases (default).
+    /// </summary>
+    public List<string>? VisibleDatabases { get; init; }
 }
 
 public sealed record SqlFileEntry
@@ -203,7 +208,11 @@ public sealed record ExecuteQueryRequest(
     string? FileId = null,
     int MaxRows = 1000,
     string? Database = null,
-    string? QueryId = null
+    string? QueryId = null,
+    int Page = 1,
+    int? PageSize = null,
+    string? SortColumn = null,
+    string? SortDirection = null
 );
 
 public sealed record QueryResultSet(
@@ -226,7 +235,12 @@ public sealed record ExecuteQueryResponse(
     EditabilityReport Editability,
     string? Error = null,
     List<QueryResultSet>? ResultSets = null,
-    bool SafeToRefresh = false
+    bool SafeToRefresh = false,
+    int Page = 1,
+    int PageSize = 100,
+    bool HasMore = false,
+    string? SortColumn = null,
+    string? SortDirection = null
 );
 
 public sealed record QueryRunItem(
@@ -361,3 +375,19 @@ public sealed record SaveExternalSqlFileRequest(string FilePath, string Content)
 public sealed record AiModelsRequest(string Provider, string? BaseUrl = null, string? ApiKey = null);
 public sealed record AiModelInfo(string Id, string? Name, string Source);
 public sealed record AiModelsResponse(string Provider, string Source, List<AiModelInfo> Models, string? Warning = null);
+
+public sealed record AiTestRequest(
+    string Provider,
+    string? BaseUrl = null,
+    string? Model = null,
+    string? ApiKey = null
+);
+
+public sealed record AiTestResponse(
+    bool Success,
+    string Message,
+    long LatencyMs,
+    string? ReplyPreview = null,
+    string? Provider = null,
+    string? Model = null
+);

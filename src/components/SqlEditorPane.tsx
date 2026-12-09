@@ -1,6 +1,7 @@
 import Editor from '@monaco-editor/react';
 import { BookmarkPlus, FolderPlus, History, Play, Save, Search, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { getVisibleDatabases, isMultiDatabaseKind } from '../utils/databaseVisibility';
 import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
 import { EditorTabs } from './EditorTabs';
 import { FlatSelect } from './FlatSelect';
@@ -36,11 +37,10 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
   const activeProject = projects.find((p) => p.id === activeProjectId);
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
   const activeConn = activeProject?.connections.find((c) => c.id === activeTab?.connectionId) ?? null;
-  const availableDbs = activeConn ? (databasesByConn[activeConn.id] ?? []) : [];
-  const showDbPicker =
-    activeConn &&
-    (activeConn.kind === 'SqlServer' || activeConn.kind === 'Postgres' || activeConn.kind === 'MySql') &&
-    availableDbs.length > 0;
+  const availableDbs = activeConn
+    ? getVisibleDatabases(activeConn, databasesByConn[activeConn.id], activeTab?.database)
+    : [];
+  const showDbPicker = activeConn && isMultiDatabaseKind(activeConn.kind) && availableDbs.length > 0;
 
   return (
     <div style={fillHeight ? undefined : { height }} className={`flex min-h-36 flex-col ${fillHeight ? 'min-h-0 flex-1' : 'shrink-0'}`}>

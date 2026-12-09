@@ -1,9 +1,12 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
   ArrowUp,
+  Calendar,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Code2,
   Copy,
@@ -19,15 +22,38 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { DatabaseKind, GeneratedStatement, GridChangesetRequest, QueryResultSet } from '../api/types';
+import type { DatabaseKind, GeneratedStatement, GridChangesetRequest, QueryResultSet, ResultColumnInfo } from '../api/types';
+import { confirmDialog } from '../store/useDialogStore';
 import {
   EMPTY_STAGED_CHANGES,
   stagedResultKey,
   useWorkspaceStore,
 } from '../store/useWorkspaceStore';
-import { isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
+import { getTemporalColumnKind, isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
 import { downloadTextFile, formatAsCsv, formatAsJson, formatAsSqlInserts } from '../utils/gridExport';
+import { DateTimePicker } from './DateTimePicker';
 import { QueryHistoryPanel } from './QueryHistoryPanel';
+
+const ROW_NUM_COL_WIDTH = 64;
+const MIN_COL_WIDTH = 72;
+const MAX_COL_WIDTH = 800;
+const PAGE_SIZE_OPTIONS = [50, 100, 250, 500, 1000];
+
+function computeInitialColumnWidths(columns: ResultColumnInfo[], rows: (unknown | null)[][]): Record<number, number> {
+  const sampleCount = Math.min(rows.length, 100);
+  const widths: Record<number, number> = {};
+  for (const col of columns) {
+    let maxChars = Math.max(col.name.length + 3, col.dataTypeName.length);
+    for (let r = 0; r < sampleCount; r++) {
+      const cell = rows[r]?.[col.ordinal];
+      const len = cell === null || cell === undefined ? 4 : String(cell).length;
+      if (len > maxChars) maxChars = len;
+    }
+    const estimated = Math.round(maxChars * 7.6 + 38);
+    widths[col.ordinal] = Math.max(96, Math.min(360, estimated));
+  }
+  return widths;
+}
 
 interface PopoverEditorState {
   rowIndex: number;
@@ -46,6 +72,7 @@ export function ResultsGrid() {
     tabs,
     activeTabId,
     queryRuns,
+    gridPageSize,
     setActiveResultSetIndex,
     stageCellEdit,
     addPendingInsertRow,
@@ -57,6 +84,9 @@ export function ResultsGrid() {
     clearPendingEditsForResult,
     markResultStale,
     rerunTabQuery,
+    goToResultPage,
+    setGridPageSize,
+    sortActiveResult,
     requestAiFixForError,
     setStatusMessage,
   } = useWorkspaceStore();
@@ -76,8 +106,9 @@ export function ResultsGrid() {
   const [previewStatements, setPreviewStatements] = useState<GeneratedStatement[] | null>(null);
   const [applying, setApplying] = useState(false);
   const [gridFilter, setGridFilter] = useState('');
-  const [sortState, setSortState] = useState<{ colOrdinal: number; dir: 'asc' | 'desc' } | null>(null);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [columnWidths, setColumnWidths] = useState<Record<number, number>>({});
+  const lastColSigRef = useRef<string>('');
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
@@ -125,33 +156,90 @@ export function ResultsGrid() {
 
   const boundKind: DatabaseKind = boundConnection?.kind ?? 'Sqlite';
 
+  const canServerPageAndSort = Boolean(resultTarget?.safeToRefresh && resultSets.length === 1);
+  const currentPage = queryResult?.page ?? resultTarget?.page ?? 1;
+  const currentPageSize = queryResult?.pageSize ?? resultTarget?.pageSize ?? gridPageSize;
+  const hasMoreRows = Boolean(queryResult?.hasMore);
+  const serverSortColumn = queryResult?.sortColumn ?? resultTarget?.sortColumn ?? null;
+  const serverSortDirection = queryResult?.sortDirection ?? resultTarget?.sortDirection ?? null;
+
+  // Compute deterministic fixed column widths once per column signature (never recalculated on scroll or edit!)
+  const columnSignature = useMemo(() => {
+    if (!currentSet) return '';
+    return `${activeTab?.tabId ?? ''}|${currentSet.index}|${currentSet.columns.map((c) => `${c.ordinal}:${c.name}:${c.dataTypeName}`).join(',')}`;
+  }, [activeTab?.tabId, currentSet]);
+
+  const defaultColumnWidths = useMemo(() => {
+    if (!currentSet) return {};
+    return computeInitialColumnWidths(currentSet.columns, currentSet.rows);
+    // Intentionally compute initial widths per column signature rather than recomputing on every page change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [columnSignature]);
+
+  useEffect(() => {
+    if (columnSignature !== lastColSigRef.current) {
+      lastColSigRef.current = columnSignature;
+      setColumnWidths(defaultColumnWidths);
+      setEditingCell(null);
+      setCellValidationError(null);
+    }
+  }, [columnSignature, defaultColumnWidths]);
+
+  // Reset scroll to top when a new query result (e.g. next page or server sort) arrives
+  useEffect(() => {
+    scrollContainerRef.current?.scrollTo({ top: 0 });
+  }, [queryResult?.queryId]);
+
+  const effectiveColumnWidths = useMemo(() => {
+    if (!currentSet) return {};
+    const resolved: Record<number, number> = {};
+    for (const col of currentSet.columns) {
+      resolved[col.ordinal] = columnWidths[col.ordinal] ?? defaultColumnWidths[col.ordinal] ?? 140;
+    }
+    return resolved;
+  }, [currentSet, columnWidths, defaultColumnWidths]);
+
+  const totalTableWidth = useMemo(() => {
+    if (!currentSet) return ROW_NUM_COL_WIDTH;
+    return currentSet.columns.reduce(
+      (sum, col) => sum + (effectiveColumnWidths[col.ordinal] ?? 140),
+      ROW_NUM_COL_WIDTH
+    );
+  }, [currentSet, effectiveColumnWidths]);
+
+  const startColumnResize = (colOrdinal: number, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startWidth = effectiveColumnWidths[colOrdinal] ?? 140;
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const nextWidth = Math.max(MIN_COL_WIDTH, Math.min(MAX_COL_WIDTH, startWidth + (moveEvent.clientX - startX)));
+      setColumnWidths((prev) => ({ ...prev, [colOrdinal]: nextWidth }));
+    };
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  };
+
   const displayedRows = useMemo(() => {
     if (!currentSet) return [];
     const q = gridFilter.trim().toLowerCase();
-    let indexed = currentSet.rows.map((row, originalIndex) => ({ row, originalIndex }));
+    const indexed = currentSet.rows.map((row, originalIndex) => ({ row, originalIndex }));
 
-    if (q) {
-      indexed = indexed.filter(({ row }) =>
-        row.some((cell) => cell !== null && cell !== undefined && String(cell).toLowerCase().includes(q))
-      );
-    }
-
-    if (sortState) {
-      const { colOrdinal, dir } = sortState;
-      const mult = dir === 'asc' ? 1 : -1;
-      indexed = [...indexed].sort((a, b) => {
-        const av = a.row[colOrdinal];
-        const bv = b.row[colOrdinal];
-        if (av === bv) return 0;
-        if (av === null || av === undefined) return 1;
-        if (bv === null || bv === undefined) return -1;
-        if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * mult;
-        return String(av).localeCompare(String(bv), undefined, { numeric: true }) * mult;
-      });
-    }
-
-    return indexed;
-  }, [currentSet, gridFilter, sortState]);
+    if (!q) return indexed;
+    return indexed.filter(({ row }) =>
+      row.some((cell) => cell !== null && cell !== undefined && String(cell).toLowerCase().includes(q))
+    );
+  }, [currentSet, gridFilter]);
 
   const rowVirtualizer = useVirtualizer({
     count: displayedRows.length,
@@ -343,12 +431,45 @@ export function ResultsGrid() {
     }
   };
 
-  const toggleSort = (colOrdinal: number) => {
-    setSortState((prev) => {
-      if (!prev || prev.colOrdinal !== colOrdinal) return { colOrdinal, dir: 'asc' };
-      if (prev.dir === 'asc') return { colOrdinal, dir: 'desc' };
-      return null;
+  const confirmDiscardIfPending = async (actionLabel: string): Promise<boolean> => {
+    if (totalPendingCount === 0) return true;
+    return confirmDialog({
+      title: 'Discard Pending Grid Changes?',
+      message: `You have ${totalPendingCount} unstaged/pending grid change(s). ${actionLabel} will re-query the server and discard those edits.`,
+      confirmLabel: 'Discard & Continue',
+      destructive: true,
     });
+  };
+
+  const handleServerSort = async (colName: string) => {
+    if (!canServerPageAndSort || isExecuting) return;
+    if (!(await confirmDiscardIfPending('Sorting'))) return;
+
+    setEditingCell(null);
+    setPreviewStatements(null);
+    if (serverSortColumn !== colName) {
+      await sortActiveResult(colName, 'asc');
+    } else if (serverSortDirection === 'asc') {
+      await sortActiveResult(colName, 'desc');
+    } else {
+      await sortActiveResult(null, null);
+    }
+  };
+
+  const handlePageChange = async (nextPage: number) => {
+    if (!canServerPageAndSort || isExecuting || nextPage < 1) return;
+    if (!(await confirmDiscardIfPending('Changing page'))) return;
+    setEditingCell(null);
+    setPreviewStatements(null);
+    await goToResultPage(nextPage);
+  };
+
+  const handlePageSizeChange = async (nextSize: number) => {
+    if (isExecuting) return;
+    if (canServerPageAndSort && !(await confirmDiscardIfPending('Changing page size'))) return;
+    setEditingCell(null);
+    setPreviewStatements(null);
+    await setGridPageSize(nextSize);
   };
 
   const targetDiffersFromDropdown =
@@ -377,7 +498,6 @@ export function ResultsGrid() {
                     setBottomView('results');
                     if (activeResultSetIndex !== rs.index) {
                       setActiveResultSetIndex(rs.index);
-                      setSortState(null);
                       setPreviewStatements(null);
                       setEditingCell(null);
                     }
@@ -513,14 +633,88 @@ export function ResultsGrid() {
         </div>
       ) : !currentSet ? null : (
         <>
-          {/* Editability & Staged Changeset Toolbar */}
+          {/* Editability, Pagination & Staged Changeset Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs">
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="text-zinc-300">
-                {displayedRows.length}
-                {gridFilter ? ` / ${currentSet.rows.length}` : ''} rows {currentSet.truncated ? '(truncated)' : ''} ·{' '}
-                {queryResult.durationMs} ms
+                {canServerPageAndSort && currentSet.rows.length > 0 ? (
+                  <>
+                    Rows {(currentPage - 1) * currentPageSize + 1}–
+                    {(currentPage - 1) * currentPageSize + currentSet.rows.length}
+                    {gridFilter ? ` (${displayedRows.length} shown)` : ''}
+                    {hasMoreRows ? '+' : ''} · {queryResult.durationMs} ms
+                  </>
+                ) : (
+                  <>
+                    {displayedRows.length}
+                    {gridFilter ? ` / ${currentSet.rows.length}` : ''} rows{' '}
+                    {currentSet.truncated ? '(truncated)' : ''} · {queryResult.durationMs} ms
+                  </>
+                )}
               </span>
+
+              {canServerPageAndSort && (
+                <div className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={currentPage <= 1 || isExecuting}
+                    onClick={() => void handlePageChange(currentPage - 1)}
+                    className="flex items-center rounded px-1 py-0.5 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-35"
+                    title="Previous page"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    Prev
+                  </button>
+                  <span className="px-1.5 font-mono text-zinc-400">
+                    Page <span className="text-zinc-100">{currentPage}</span>
+                    {hasMoreRows ? '+' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!hasMoreRows || isExecuting}
+                    onClick={() => void handlePageChange(currentPage + 1)}
+                    className="flex items-center rounded px-1 py-0.5 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-35"
+                    title="Next page"
+                  >
+                    Next
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="mx-0.5 h-3 w-px bg-zinc-800" />
+                  <select
+                    value={currentPageSize}
+                    disabled={isExecuting}
+                    onChange={(e) => void handlePageSizeChange(Number(e.target.value))}
+                    className="bg-transparent text-[11px] text-zinc-300 outline-none hover:text-zinc-100 disabled:opacity-40"
+                    title="Rows per page"
+                    aria-label="Rows per page"
+                  >
+                    {PAGE_SIZE_OPTIONS.map((sz) => (
+                      <option key={sz} value={sz} className="bg-zinc-950 text-zinc-100">
+                        {sz} / page
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {serverSortColumn && (
+                <span className="flex items-center gap-1 rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
+                  Sorted: {serverSortColumn} {serverSortDirection?.toUpperCase()}
+                  <button
+                    type="button"
+                    disabled={isExecuting}
+                    onClick={() => void handleServerSort(serverSortColumn)}
+                    className="ml-0.5 rounded hover:bg-sky-500/20"
+                    title="Cycle or clear server sort"
+                  >
+                    {serverSortDirection === 'asc' ? (
+                      <ArrowUp className="h-3 w-3" />
+                    ) : (
+                      <ArrowDown className="h-3 w-3" />
+                    )}
+                  </button>
+                </span>
+              )}
 
               {isExecuting ? (
                 <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
@@ -628,32 +822,54 @@ export function ResultsGrid() {
             </div>
           )}
 
-          {/* Virtualized Grid */}
+          {/* Virtualized Fixed-Layout Grid */}
           <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto">
-            <table className="w-full border-collapse text-left font-mono text-xs">
+            <table
+              className="table-fixed border-collapse text-left font-mono text-xs"
+              style={{ width: `${totalTableWidth}px` }}
+            >
+              <colgroup>
+                <col style={{ width: `${ROW_NUM_COL_WIDTH}px` }} />
+                {currentSet.columns.map((col) => (
+                  <col key={col.ordinal} style={{ width: `${effectiveColumnWidths[col.ordinal] ?? 140}px` }} />
+                ))}
+              </colgroup>
               <thead className="sticky top-0 z-10 bg-zinc-900 text-zinc-300">
                 <tr>
-                  <th className="w-16 border-b border-r border-zinc-800 px-2 py-1.5 text-right text-[10px] text-zinc-500">
+                  <th className="border-b border-r border-zinc-800 px-2 py-1.5 text-right text-[10px] text-zinc-500">
                     #
                   </th>
                   {currentSet.columns.map((col) => {
                     const canEdit = currentSet.editability.editable && editableColSet.has(col.name) && !isExecuting;
-                    const sorted = sortState?.colOrdinal === col.ordinal ? sortState.dir : null;
+                    const sorted = serverSortColumn === col.name ? serverSortDirection : null;
                     return (
                       <th
                         key={col.ordinal}
-                        onClick={() => toggleSort(col.ordinal)}
-                        className="cursor-pointer border-b border-r border-zinc-800 px-2.5 py-1.5 font-medium hover:bg-zinc-800/70"
+                        onClick={() => void handleServerSort(col.name)}
+                        title={
+                          canServerPageAndSort
+                            ? `Click to sort "${col.name}" on server`
+                            : 'Server-side sorting is available for single SELECT queries'
+                        }
+                        className={`relative select-none overflow-hidden border-b border-r border-zinc-800 px-2.5 py-1.5 font-medium ${
+                          canServerPageAndSort ? 'cursor-pointer hover:bg-zinc-800/70' : 'cursor-default'
+                        }`}
                       >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="flex items-center gap-1">
-                            <span>{col.name}</span>
-                            {!canEdit && <Lock className="h-2.5 w-2.5 text-zinc-600" />}
+                        <div className="flex items-center justify-between gap-1 pr-1.5">
+                          <span className="flex min-w-0 items-center gap-1">
+                            <span className="truncate">{col.name}</span>
+                            {!canEdit && <Lock className="h-2.5 w-2.5 shrink-0 text-zinc-600" />}
                           </span>
-                          {sorted === 'asc' && <ArrowUp className="h-3 w-3 text-sky-400" />}
-                          {sorted === 'desc' && <ArrowDown className="h-3 w-3 text-sky-400" />}
+                          {sorted === 'asc' && <ArrowUp className="h-3 w-3 shrink-0 text-sky-400" />}
+                          {sorted === 'desc' && <ArrowDown className="h-3 w-3 shrink-0 text-sky-400" />}
                         </div>
-                        <div className="text-[10px] font-normal text-zinc-500">{col.dataTypeName}</div>
+                        <div className="truncate text-[10px] font-normal text-zinc-500">{col.dataTypeName}</div>
+                        <div
+                          onMouseDown={(e) => startColumnResize(col.ordinal, e)}
+                          onClick={(e) => e.stopPropagation()}
+                          title="Drag to resize column"
+                          className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-sky-500/60"
+                        />
                       </th>
                     );
                   })}
@@ -795,7 +1011,11 @@ export function ResultsGrid() {
                               <Trash2 className="h-3 w-3" />
                             </button>
                           )}
-                          <span>{vRow.index + 1}</span>
+                          <span>
+                            {canServerPageAndSort && !gridFilter
+                              ? (currentPage - 1) * currentPageSize + vRow.index + 1
+                              : vRow.index + 1}
+                          </span>
                         </div>
                       </td>
 
@@ -810,6 +1030,20 @@ export function ResultsGrid() {
                           !isDeleted &&
                           !isExecuting;
 
+                        const temporalKind = getTemporalColumnKind(col.dataTypeName);
+                        const openPopover = () => {
+                          setPopoverEditor({
+                            rowIndex: originalIndex,
+                            colName: col.name,
+                            dataTypeName: col.dataTypeName,
+                            allowNull: col.allowDbNull,
+                            originalValue: row[col.ordinal],
+                            draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
+                            isNull: rawVal === null || rawVal === undefined,
+                            error: null,
+                          });
+                        };
+
                         return (
                           <td
                             key={col.ordinal}
@@ -823,15 +1057,15 @@ export function ResultsGrid() {
                                 draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
                               });
                             }}
-                            className={`group/cell relative max-w-xs truncate border-r border-zinc-800/60 px-2.5 py-1 ${
+                            className={`group/cell relative overflow-hidden border-r border-zinc-800/60 px-2.5 py-1 ${
                               staged && !isDeleted ? 'bg-amber-500/20 text-amber-200' : ''
                             } ${canEdit ? 'cursor-text' : 'text-zinc-400'}`}
                           >
                             {isEditing ? (
-                              <div className="flex items-center gap-1">
+                              <div className="flex w-full min-w-0 items-center gap-1">
                                 <input
                                   autoFocus
-                                  className="min-w-0 flex-1 rounded bg-zinc-950 px-1 py-0.5 text-xs text-zinc-100 ring-1 ring-sky-500 outline-none"
+                                  className="w-full min-w-0 flex-1 rounded bg-zinc-950 px-1 py-0 text-xs leading-5 text-zinc-100 ring-1 ring-sky-500 outline-none"
                                   value={editingCell.draft}
                                   onChange={(e) => setEditingCell({ ...editingCell, draft: e.target.value })}
                                   onBlur={() =>
@@ -858,6 +1092,28 @@ export function ResultsGrid() {
                                     }
                                   }}
                                 />
+                                {temporalKind && (
+                                  <button
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      setEditingCell(null);
+                                      setPopoverEditor({
+                                        rowIndex: originalIndex,
+                                        colName: col.name,
+                                        dataTypeName: col.dataTypeName,
+                                        allowNull: col.allowDbNull,
+                                        originalValue: row[col.ordinal],
+                                        draft: editingCell.draft,
+                                        isNull: false,
+                                        error: null,
+                                      });
+                                    }}
+                                    className="shrink-0 rounded bg-zinc-800 p-0.5 text-sky-300 hover:bg-zinc-700"
+                                    title="Open date/time picker"
+                                  >
+                                    <Calendar className="h-3 w-3" />
+                                  </button>
+                                )}
                                 {col.allowDbNull && (
                                   <button
                                     onMouseDown={(e) => {
@@ -866,7 +1122,7 @@ export function ResultsGrid() {
                                       stageCellEdit(originalIndex, col.name, row[col.ordinal], null);
                                       setEditingCell(null);
                                     }}
-                                    className="rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
+                                    className="shrink-0 rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
                                     title="Set cell to NULL"
                                   >
                                     NULL
@@ -874,8 +1130,8 @@ export function ResultsGrid() {
                                 )}
                               </div>
                             ) : (
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="truncate">
+                              <div className="flex w-full min-w-0 items-center justify-between gap-1">
+                                <span className="min-w-0 flex-1 truncate">
                                   {rawVal === null || rawVal === undefined ? (
                                     <span className="italic text-zinc-600">NULL</span>
                                   ) : (
@@ -886,21 +1142,16 @@ export function ResultsGrid() {
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      setPopoverEditor({
-                                        rowIndex: originalIndex,
-                                        colName: col.name,
-                                        dataTypeName: col.dataTypeName,
-                                        allowNull: col.allowDbNull,
-                                        originalValue: row[col.ordinal],
-                                        draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
-                                        isNull: rawVal === null || rawVal === undefined,
-                                        error: null,
-                                      });
+                                      openPopover();
                                     }}
                                     className="shrink-0 rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-800 hover:text-sky-300 group-hover/cell:opacity-100"
-                                    title="Open multiline / JSON cell editor"
+                                    title={temporalKind ? 'Open date/time picker' : 'Open multiline / JSON cell editor'}
                                   >
-                                    <Maximize2 className="h-2.5 w-2.5" />
+                                    {temporalKind ? (
+                                      <Calendar className="h-2.5 w-2.5" />
+                                    ) : (
+                                      <Maximize2 className="h-2.5 w-2.5" />
+                                    )}
                                   </button>
                                 )}
                               </div>
@@ -952,14 +1203,31 @@ export function ResultsGrid() {
               </button>
             </div>
             <div className="space-y-3 p-4">
-              <textarea
-                autoFocus
-                rows={8}
-                disabled={popoverEditor.isNull}
-                className="w-full rounded border border-zinc-700 bg-zinc-900 p-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500 disabled:opacity-40"
-                value={popoverEditor.draft}
-                onChange={(e) => setPopoverEditor({ ...popoverEditor, draft: e.target.value, error: null })}
-              />
+              {(() => {
+                const temporalKind = getTemporalColumnKind(popoverEditor.dataTypeName);
+                if (temporalKind) {
+                  return (
+                    <DateTimePicker
+                      kind={temporalKind}
+                      value={popoverEditor.draft}
+                      disabled={popoverEditor.isNull}
+                      onChange={(nextVal) =>
+                        setPopoverEditor({ ...popoverEditor, draft: nextVal, error: null })
+                      }
+                    />
+                  );
+                }
+                return (
+                  <textarea
+                    autoFocus
+                    rows={8}
+                    disabled={popoverEditor.isNull}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 p-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500 disabled:opacity-40"
+                    value={popoverEditor.draft}
+                    onChange={(e) => setPopoverEditor({ ...popoverEditor, draft: e.target.value, error: null })}
+                  />
+                );
+              })()}
               {popoverEditor.error && (
                 <div className="rounded border border-red-900/60 bg-red-950/30 p-2 text-red-300">
                   {popoverEditor.error}

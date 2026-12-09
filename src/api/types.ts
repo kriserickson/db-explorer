@@ -36,6 +36,7 @@ export interface ConnectionConfig {
   trustServerCertificate?: boolean;
   sshProfileId?: string | null;
   additionalParameters?: string | null;
+  visibleDatabases?: string[] | null;
 }
 
 export interface SqlFileEntry {
@@ -158,6 +159,11 @@ export interface ExecuteQueryResponse {
   error?: string | null;
   resultSets?: QueryResultSet[] | null;
   safeToRefresh?: boolean;
+  page?: number;
+  pageSize?: number;
+  hasMore?: boolean;
+  sortColumn?: string | null;
+  sortDirection?: 'asc' | 'desc' | null;
 }
 
 export interface QueryRunItem {
@@ -233,6 +239,15 @@ export interface AiModelsResponse {
   source: 'live' | 'curated' | string;
   models: AiModelInfo[];
   warning?: string | null;
+}
+
+export interface AiTestResponse {
+  success: boolean;
+  message: string;
+  latencyMs: number;
+  replyPreview?: string | null;
+  provider?: string | null;
+  model?: string | null;
 }
 
 export interface ExternalSqlFileInspectResponse {

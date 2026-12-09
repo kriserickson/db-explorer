@@ -66,6 +66,10 @@ export interface ResultTarget {
   sql: string;
   queryId: string;
   safeToRefresh: boolean;
+  page?: number;
+  pageSize?: number;
+  sortColumn?: string | null;
+  sortDirection?: 'asc' | 'desc' | null;
 }
 
 export interface AiFixRequestSnapshot {
@@ -142,6 +146,7 @@ interface WorkspaceState {
   editorWordWrap: boolean;
   editorMinimap: boolean;
   tablesCollapsedByDefault: boolean;
+  gridPageSize: number;
   pendingAiDiff: {
     projectId: string;
     tabId: string;
@@ -160,6 +165,7 @@ interface WorkspaceState {
   bootstrap: () => Promise<void>;
   reloadProjects: () => Promise<ProjectManifest[]>;
   selectProject: (projectId: string) => Promise<void>;
+  renameProject: (projectId: string, name: string) => Promise<void>;
   removeProjectState: (projectId: string) => void;
 
   // Tabs & SQL Files
@@ -190,12 +196,16 @@ interface WorkspaceState {
   // Connections, Databases & Schema
   loadDatabases: (connectionId: string) => Promise<string[]>;
   refreshSchema: (connectionId: string, force?: boolean, database?: string | null) => Promise<void>;
+  updateConnectionVisibleDatabases: (connectionId: string, visibleDatabases: string[] | null) => Promise<void>;
   deleteConnection: (connectionId: string) => Promise<void>;
   deleteSshProfile: (sshProfileId: string) => Promise<void>;
 
   // Query Execution, History & Grid Edits (scoped by queryId + resultSetIndex)
   runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
   rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
+  goToResultPage: (page: number) => Promise<void>;
+  setGridPageSize: (pageSize: number) => Promise<void>;
+  sortActiveResult: (columnName: string | null, direction: 'asc' | 'desc' | null) => Promise<void>;
   cancelActiveQuery: () => Promise<void>;
   loadQueryRuns: () => Promise<void>;
   setActiveResultSetIndex: (index: number) => void;
@@ -298,9 +308,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     fileId: string | null,
     connectionId: string,
     database: string | null,
-    sql: string
+    sql: string,
+    queryOpts?: {
+      page?: number;
+      pageSize?: number;
+      sortColumn?: string | null;
+      sortDirection?: 'asc' | 'desc' | null;
+    }
   ) => {
     const queryId = generateQueryId();
+    const page = Math.max(1, queryOpts?.page ?? 1);
+    const pageSize = queryOpts?.pageSize ?? get().gridPageSize;
+    const sortColumn = queryOpts?.sortColumn ?? null;
+    const sortDirection = sortColumn ? (queryOpts?.sortDirection ?? 'asc') : null;
+
     updateProjectTab(projectId, tabId, (t) => ({
       ...t,
       isExecuting: true,
@@ -311,7 +332,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     set({ statusMessage: 'Executing query...' });
 
     try {
-      const result = await api.executeQuery(projectId, connectionId, sql, fileId, database, queryId);
+      const result = await api.executeQuery(projectId, connectionId, sql, fileId, database, queryId, {
+        page,
+        pageSize,
+        sortColumn,
+        sortDirection,
+      });
       const setCount = result.resultSets?.length ?? 1;
       const target: ResultTarget = {
         projectId,
@@ -320,6 +346,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sql,
         queryId: result.queryId,
         safeToRefresh: Boolean(result.safeToRefresh),
+        page: result.page ?? page,
+        pageSize: result.pageSize ?? pageSize,
+        sortColumn: result.sortColumn ?? null,
+        sortDirection: result.sortDirection ?? null,
       };
       updateProjectTab(projectId, tabId, (t) =>
         t.activeQueryId === queryId
@@ -340,7 +370,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       set({
         statusMessage: result.error
           ? `Query error (${result.durationMs} ms)`
-          : `${result.rows.length} rows${setCount > 1 ? ` (${setCount} result sets)` : ''} in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
+          : `${result.rows.length} rows${result.hasMore ? '+' : ''}${setCount > 1 ? ` (${setCount} result sets)` : ''} in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
       });
     } catch (err) {
       updateProjectTab(projectId, tabId, (t) =>
@@ -379,6 +409,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     editorWordWrap: readStoredPref<boolean>('dbexplorer.editorWordWrap', false),
     editorMinimap: readStoredPref<boolean>('dbexplorer.editorMinimap', false),
     tablesCollapsedByDefault: readStoredPref<boolean>('dbexplorer.tablesCollapsedByDefault', true),
+    gridPageSize: readStoredPref<number>('dbexplorer.gridPageSize', 100),
     pendingAiDiff: null,
     pendingAiFixPrompt: null,
     aiEndpointScopeKey: 'default',
@@ -502,6 +533,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           });
         }
       }
+    },
+
+    renameProject: async (projectId, name) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const updated = await api.updateProject(projectId, trimmed);
+      await get().reloadProjects();
+      set({ statusMessage: `Renamed project to "${updated.name}"` });
     },
 
     removeProjectState: (projectId) => {
@@ -1037,6 +1076,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
     },
 
+    updateConnectionVisibleDatabases: async (connectionId, visibleDatabases) => {
+      const { activeProjectId, projects } = get();
+      if (!activeProjectId) return;
+      const project = projects.find((p) => p.id === activeProjectId);
+      const conn = project?.connections.find((c) => c.id === connectionId);
+      if (!conn) return;
+      const updatedConfig: ConnectionConfig = {
+        ...conn,
+        visibleDatabases,
+      };
+      await api.upsertConnection(activeProjectId, updatedConfig);
+      await get().reloadProjects();
+      set({
+        statusMessage:
+          visibleDatabases === null
+            ? `Showing all databases for "${conn.name}"`
+            : `Showing ${visibleDatabases.length} database(s) for "${conn.name}"`,
+      });
+    },
+
     deleteConnection: async (connectionId) => {
       const { activeProjectId } = get();
       if (!activeProjectId) return;
@@ -1087,7 +1146,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const sql = (sqlOverride ?? tab.content).trim();
       if (!sql) return;
 
-      await executeForTab(activeProjectId, tab.tabId, tab.fileId, connectionId, database, sql);
+      await executeForTab(activeProjectId, tab.tabId, tab.fileId, connectionId, database, sql, {
+        page: 1,
+        pageSize: get().gridPageSize,
+        sortColumn: null,
+        sortDirection: null,
+      });
     },
 
     rerunTabQuery: async (projectId, tabId, target) => {
@@ -1095,7 +1159,55 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const tabList = state.activeProjectId === projectId ? state.tabs : (state.tabsByProject[projectId] ?? []);
       const tab = tabList.find((t) => t.tabId === tabId);
       if (!tab) return;
-      await executeForTab(projectId, tabId, tab.fileId, target.connectionId, target.database, target.sql);
+      await executeForTab(projectId, tabId, tab.fileId, target.connectionId, target.database, target.sql, {
+        page: target.page ?? 1,
+        pageSize: target.pageSize ?? state.gridPageSize,
+        sortColumn: target.sortColumn ?? null,
+        sortDirection: target.sortDirection ?? null,
+      });
+    },
+
+    goToResultPage: async (page) => {
+      const { tabs, activeTabId, gridPageSize } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      const target = tab?.resultTarget;
+      if (!tab || !target || !target.safeToRefresh || tab.isExecuting) return;
+      const nextPage = Math.max(1, Math.floor(page));
+      await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
+        page: nextPage,
+        pageSize: target.pageSize ?? gridPageSize,
+        sortColumn: target.sortColumn ?? null,
+        sortDirection: target.sortDirection ?? null,
+      });
+    },
+
+    setGridPageSize: async (pageSize) => {
+      const clamped = Math.max(10, Math.min(10000, Math.floor(pageSize)));
+      writeStoredPref('dbexplorer.gridPageSize', clamped);
+      set({ gridPageSize: clamped });
+      const { tabs, activeTabId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      const target = tab?.resultTarget;
+      if (!tab || !target || !target.safeToRefresh || tab.isExecuting) return;
+      await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
+        page: 1,
+        pageSize: clamped,
+        sortColumn: target.sortColumn ?? null,
+        sortDirection: target.sortDirection ?? null,
+      });
+    },
+
+    sortActiveResult: async (columnName, direction) => {
+      const { tabs, activeTabId, gridPageSize } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      const target = tab?.resultTarget;
+      if (!tab || !target || !target.safeToRefresh || tab.isExecuting) return;
+      await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
+        page: 1,
+        pageSize: target.pageSize ?? gridPageSize,
+        sortColumn: columnName,
+        sortDirection: columnName ? (direction ?? 'asc') : null,
+      });
     },
 
     cancelActiveQuery: async () => {

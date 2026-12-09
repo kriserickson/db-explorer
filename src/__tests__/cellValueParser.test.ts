@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
+import {
+  formatTemporalValue,
+  getTemporalColumnKind,
+  isStringLikeType,
+  parseTemporalValue,
+  parseTypedCellValue,
+} from '../utils/cellValueParser';
 
 describe('cellValueParser', () => {
   it('parses and validates integers', () => {
@@ -26,5 +32,19 @@ describe('cellValueParser', () => {
     expect(isStringLikeType('varchar(50)')).toBe(true);
     expect(isStringLikeType('int4')).toBe(false);
     expect(isStringLikeType('boolean')).toBe(false);
+  });
+
+  it('detects, parses, and formats date, datetime, and time columns', () => {
+    expect(getTemporalColumnKind('DATE')).toBe('date');
+    expect(getTemporalColumnKind('DATETIME')).toBe('datetime');
+    expect(getTemporalColumnKind('timestamp(6) without time zone')).toBe('datetime');
+    expect(getTemporalColumnKind('TIME')).toBe('time');
+    expect(getTemporalColumnKind('VARCHAR(255)')).toBeNull();
+
+    const parsed = parseTemporalValue('2022-06-04T03:00:00.0000000');
+    expect(parsed).toMatchObject({ year: 2022, month: 6, day: 4, hours: 3, minutes: 0, seconds: 0, fraction: '' });
+    expect(formatTemporalValue(parsed!, 'datetime')).toBe('2022-06-04 03:00:00');
+    expect(formatTemporalValue(parsed!, 'date')).toBe('2022-06-04');
+    expect(formatTemporalValue(parsed!, 'time')).toBe('03:00:00');
   });
 });

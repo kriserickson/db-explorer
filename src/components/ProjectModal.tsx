@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, FolderOpen, FolderPlus, RefreshCw, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, FolderOpen, FolderPlus, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { confirmDialog } from '../store/useDialogStore';
@@ -15,6 +15,7 @@ export function ProjectModal() {
     setShowProjectModal,
     reloadProjects,
     selectProject,
+    renameProject,
     removeProjectState,
     setStatusMessage,
   } = useWorkspaceStore();
@@ -25,6 +26,9 @@ export function ProjectModal() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
 
   if (!showProjectModal) return null;
 
@@ -73,6 +77,31 @@ export function ProjectModal() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleStartRename = (projectId: string, currentName: string) => {
+    setError(null);
+    setRenamingId(projectId);
+    setRenameDraft(currentName);
+  };
+
+  const handleCommitRename = async (projectId: string) => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      setError('Project name cannot be empty.');
+      return;
+    }
+    setRenamingBusy(true);
+    setError(null);
+    try {
+      await renameProject(projectId, trimmed);
+      setRenamingId(null);
+      setRenameDraft('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenamingBusy(false);
     }
   };
 
@@ -143,34 +172,91 @@ export function ProjectModal() {
                 Registered Projects
               </div>
               <div className="max-h-40 space-y-1 overflow-y-auto">
-                {projects.map((p) => (
-                  <div
-                    key={p.id}
-                    className={`flex items-center justify-between rounded border px-2.5 py-2 ${
-                      p.id === activeProjectId
-                        ? 'border-sky-500/50 bg-sky-500/10 text-zinc-100'
-                        : 'border-zinc-800 bg-zinc-900/50 text-zinc-300'
-                    }`}
-                  >
-                    <button
-                      className="min-w-0 flex-1 text-left"
-                      onClick={() => {
-                        void selectProject(p.id);
-                        setShowProjectModal(false);
-                      }}
+                {projects.map((p) => {
+                  const isRenaming = renamingId === p.id;
+                  return (
+                    <div
+                      key={p.id}
+                      className={`flex items-center justify-between gap-2 rounded border px-2.5 py-2 ${
+                        p.id === activeProjectId
+                          ? 'border-sky-500/50 bg-sky-500/10 text-zinc-100'
+                          : 'border-zinc-800 bg-zinc-900/50 text-zinc-300'
+                      }`}
                     >
-                      <div className="truncate font-medium">{p.name}</div>
-                      <div className="truncate text-[10px] text-zinc-500">{p.rootPath}</div>
-                    </button>
-                    <button
-                      onClick={() => void handleRemove(p.id, p.name)}
-                      className="ml-2 rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-red-400"
-                      title="Unregister project (keeps files on disk)"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      {isRenaming ? (
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <input
+                            autoFocus
+                            value={renameDraft}
+                            disabled={renamingBusy}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleCommitRename(p.id);
+                              else if (e.key === 'Escape') {
+                                setRenamingId(null);
+                                setRenameDraft('');
+                              }
+                            }}
+                            className="min-w-0 flex-1 rounded border border-sky-500 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none"
+                            aria-label="New project name"
+                          />
+                          <button
+                            type="button"
+                            disabled={renamingBusy}
+                            onClick={() => void handleCommitRename(p.id)}
+                            className="rounded bg-sky-600 p-1 text-white hover:bg-sky-500 disabled:opacity-50"
+                            title="Save project name"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={renamingBusy}
+                            onClick={() => {
+                              setRenamingId(null);
+                              setRenameDraft('');
+                            }}
+                            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                            title="Cancel rename"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            className="min-w-0 flex-1 text-left"
+                            onClick={() => {
+                              void selectProject(p.id);
+                              setShowProjectModal(false);
+                            }}
+                          >
+                            <div className="truncate font-medium">{p.name}</div>
+                            <div className="truncate text-[10px] text-zinc-500">{p.rootPath}</div>
+                          </button>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => handleStartRename(p.id, p.name)}
+                              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-sky-300"
+                              title="Rename project"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRemove(p.id, p.name)}
+                              className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-red-400"
+                              title="Unregister project (keeps files on disk)"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           ) : (

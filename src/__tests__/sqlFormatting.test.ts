@@ -17,15 +17,18 @@ describe('sqlFormatting', () => {
     expect(formatQualifiedObject('Firebird', 'default', 'ORDERS')).toBe('"ORDERS"');
   });
 
-  it('builds dialect-accurate preview SQL', () => {
+  it('builds dialect-accurate preview SQL without hardcoded LIMIT so server paging works across all pages', () => {
     expect(buildPreviewTableSql('Postgres', 'reporting', 'orders')).toBe(
-      'SELECT * FROM "reporting"."orders" LIMIT 100;'
+      'SELECT * FROM "reporting"."orders";'
     );
     expect(buildPreviewTableSql('SqlServer', 'dbo', 'customers')).toBe(
-      'SELECT TOP 100 * FROM [dbo].[customers];'
+      'SELECT * FROM [dbo].[customers];'
+    );
+    expect(buildPreviewTableSql('MySql', 'budget', 'payment')).toBe(
+      'SELECT * FROM `budget`.`payment`;'
     );
     expect(buildPreviewTableSql('Firebird', 'default', 'CUSTOMERS')).toBe(
-      'SELECT FIRST 100 * FROM "CUSTOMERS";'
+      'SELECT * FROM "CUSTOMERS";'
     );
   });
 });

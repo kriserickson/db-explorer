@@ -4,6 +4,9 @@ import type { ProjectManifest } from '../api/types';
 vi.mock('../api/client', () => ({
   api: {
     listProjects: vi.fn(),
+    updateProject: vi.fn(),
+    upsertConnection: vi.fn(),
+    executeQuery: vi.fn(),
     getAiSettings: vi.fn().mockResolvedValue(null),
     getSqlFile: vi.fn(),
     createSqlFile: vi.fn(),
@@ -23,6 +26,7 @@ import { filterOutboundTurns } from '../components/AiChatPanel';
 import { buildSqlFileTree } from '../components/Sidebar';
 import { useDialogStore } from '../store/useDialogStore';
 import { stagedResultKey, useWorkspaceStore } from '../store/useWorkspaceStore';
+import { getVisibleDatabases, isSystemDatabase } from '../utils/databaseVisibility';
 
 const projA: ProjectManifest = {
   id: 'proj_a',
@@ -415,5 +419,110 @@ describe('useWorkspaceStore', () => {
     expect(useWorkspaceStore.getState().showConnectionModal).toBe(false);
     expect(useWorkspaceStore.getState().showSshModal).toBe(false);
     expect(useWorkspaceStore.getState().showProjectModal).toBe(true);
+  });
+
+  it('renames a project and reloads projects list', async () => {
+    vi.mocked(api.updateProject).mockResolvedValueOnce({ ...projA, name: 'Renamed A' });
+    vi.mocked(api.listProjects).mockResolvedValueOnce([{ ...projA, name: 'Renamed A' }, projB]);
+
+    await useWorkspaceStore.getState().renameProject('proj_a', '  Renamed A  ');
+
+    expect(api.updateProject).toHaveBeenCalledWith('proj_a', 'Renamed A');
+    expect(useWorkspaceStore.getState().projects[0].name).toBe('Renamed A');
+  });
+
+  it('pages and sorts results on the server via executeQuery', async () => {
+    const mkResponse = (page: number, pageSize: number, sortColumn: string | null, sortDirection: 'asc' | 'desc' | null) => ({
+      queryId: `q_p${page}`,
+      columns: [{ ordinal: 0, name: 'id', dataTypeName: 'INT', isKey: true, isUnique: true, isReadOnly: false, isAutoIncrement: true, allowDbNull: false }],
+      rows: [[page]],
+      rowsAffected: 0,
+      durationMs: 5,
+      truncated: true,
+      editability: { editable: true, targetTable: 'payment', keyColumns: ['id'], editableColumns: [] },
+      safeToRefresh: true,
+      page,
+      pageSize,
+      hasMore: true,
+      sortColumn,
+      sortDirection,
+    });
+
+    useWorkspaceStore.setState({
+      activeProjectId: 'proj_a',
+      activeTabId: 't1',
+      gridPageSize: 100,
+      tabs: [
+        {
+          tabId: 't1',
+          fileId: null,
+          title: 'payment',
+          content: 'SELECT * FROM payment;',
+          savedContent: 'SELECT * FROM payment;',
+          isDirty: false,
+          connectionId: 'c1',
+          database: 'budget',
+          isExecuting: false,
+          activeQueryId: 'q_p1',
+          queryResult: mkResponse(1, 100, null, null),
+          resultTarget: {
+            projectId: 'proj_a',
+            connectionId: 'c1',
+            database: 'budget',
+            sql: 'SELECT * FROM payment;',
+            queryId: 'q_p1',
+            safeToRefresh: true,
+            page: 1,
+            pageSize: 100,
+            sortColumn: null,
+            sortDirection: null,
+          },
+          resultStale: false,
+          activeResultSetIndex: 0,
+          stagedByResult: {},
+        },
+      ],
+    });
+
+    vi.mocked(api.executeQuery).mockResolvedValueOnce(mkResponse(2, 100, null, null));
+    await useWorkspaceStore.getState().goToResultPage(2);
+    expect(api.executeQuery).toHaveBeenLastCalledWith(
+      'proj_a',
+      'c1',
+      'SELECT * FROM payment;',
+      null,
+      'budget',
+      expect.any(String),
+      { page: 2, pageSize: 100, sortColumn: null, sortDirection: null }
+    );
+    expect(useWorkspaceStore.getState().tabs[0].resultTarget?.page).toBe(2);
+
+    vi.mocked(api.executeQuery).mockResolvedValueOnce(mkResponse(1, 100, 'amount', 'desc'));
+    await useWorkspaceStore.getState().sortActiveResult('amount', 'desc');
+    expect(api.executeQuery).toHaveBeenLastCalledWith(
+      'proj_a',
+      'c1',
+      'SELECT * FROM payment;',
+      null,
+      'budget',
+      expect.any(String),
+      { page: 1, pageSize: 100, sortColumn: 'amount', sortDirection: 'desc' }
+    );
+    expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortColumn).toBe('amount');
+    expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortDirection).toBe('desc');
+  });
+
+  it('filters visible databases (defaulting to all) and identifies system databases', () => {
+    const allMySqlDbs = ['budget', 'information_schema', 'mysql', 'performance_schema', 'silver', 'sys'];
+    const defaultConn = { id: 'm1', name: 'MySQL', kind: 'MySql' as const, database: 'budget' };
+    expect(getVisibleDatabases(defaultConn, allMySqlDbs)).toEqual(allMySqlDbs);
+
+    const filteredConn = { ...defaultConn, visibleDatabases: ['budget', 'information_schema'] };
+    expect(getVisibleDatabases(filteredConn, allMySqlDbs)).toEqual(['budget', 'information_schema']);
+    expect(getVisibleDatabases(filteredConn, allMySqlDbs, 'silver')).toEqual(['budget', 'information_schema', 'silver']);
+
+    expect(isSystemDatabase('MySql', 'information_schema')).toBe(true);
+    expect(isSystemDatabase('MySql', 'budget')).toBe(false);
+    expect(isSystemDatabase('SqlServer', 'master')).toBe(true);
   });
 });

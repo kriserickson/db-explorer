@@ -128,4 +128,78 @@ public sealed class QueryExecutionSqlTests : IDisposable
         Assert.NotEmpty(runs);
         Assert.Equal("test.sqlite", runs[0].DatabaseName);
     }
+
+    [Fact]
+    public async Task ExecuteAsync_ServerSidePagingAndSortingPreservesEditability()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-page"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var exec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine());
+
+        var proj = projects.CreateProject(new CreateProjectRequest("Paging", Path.Combine(_tempDir, "proj-page")));
+        var dbPath = Path.Combine(_tempDir, "paging.sqlite");
+        var conn = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig { Id = "", Name = "Local", Kind = DatabaseKind.Sqlite, FilePath = dbPath }, null));
+
+        await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id, """
+            CREATE TABLE items (id INTEGER PRIMARY KEY, score INTEGER);
+            INSERT INTO items VALUES (1, 50), (2, 10), (3, 40), (4, 20), (5, 30);
+            """), CancellationToken.None);
+        await exec.GetSchemaAsync(proj.Id, conn.Id, forceRefresh: true, CancellationToken.None);
+
+        // Page 1 (2 rows) sorted by score DESC -> scores 50, 40, hasMore = true, still editable!
+        var p1 = await exec.ExecuteAsync(new ExecuteQueryRequest(
+            proj.Id, conn.Id, "SELECT * FROM items;", Page: 1, PageSize: 2, SortColumn: "score", SortDirection: "desc"),
+            CancellationToken.None);
+        Assert.Null(p1.Error);
+        Assert.Equal(2, p1.Rows.Count);
+        Assert.True(p1.HasMore);
+        Assert.Equal(50L, Convert.ToInt64(p1.Rows[0][1]));
+        Assert.Equal(40L, Convert.ToInt64(p1.Rows[1][1]));
+        Assert.True(p1.Editability.Editable);
+
+        // Page 3 (last 1 row) -> score 10, hasMore = false
+        var p3 = await exec.ExecuteAsync(new ExecuteQueryRequest(
+            proj.Id, conn.Id, "SELECT * FROM items;", Page: 3, PageSize: 2, SortColumn: "score", SortDirection: "desc"),
+            CancellationToken.None);
+        Assert.Null(p3.Error);
+        Assert.Single(p3.Rows);
+        Assert.False(p3.HasMore);
+        Assert.Equal(10L, Convert.ToInt64(p3.Rows[0][1]));
+        Assert.True(p3.Editability.Editable);
+    }
+
+    [Fact]
+    public void BuildPagedSortedSql_FormatsPerDialectAndWrapsLimitedQueries()
+    {
+        var mysql = new MySqlProvider();
+        Assert.Equal(
+            "SELECT * FROM `budget`.`payment` ORDER BY `amount` DESC LIMIT 101 OFFSET 100",
+            QueryExecutionService.BuildPagedSortedSql("SELECT * FROM `budget`.`payment`;", DatabaseKind.MySql, mysql, 100, 101, "amount", "desc"));
+
+        // Replaces existing top-level ORDER BY cleanly
+        Assert.Equal(
+            "SELECT * FROM `budget`.`payment` ORDER BY `date` ASC LIMIT 51 OFFSET 0",
+            QueryExecutionService.BuildPagedSortedSql("SELECT * FROM `budget`.`payment` ORDER BY id DESC;", DatabaseKind.MySql, mysql, 0, 51, "date", "asc"));
+
+        // SQL Server adds ORDER BY (SELECT NULL) when unsorted
+        var sqlServer = new SqlServerProvider();
+        Assert.Equal(
+            "SELECT * FROM [dbo].[orders] ORDER BY (SELECT NULL) OFFSET 100 ROWS FETCH NEXT 101 ROWS ONLY",
+            QueryExecutionService.BuildPagedSortedSql("SELECT * FROM [dbo].[orders];", DatabaseKind.SqlServer, sqlServer, 100, 101, null, null));
+
+        // Firebird uses ROWS m TO n
+        var firebird = new FirebirdProvider();
+        Assert.Equal(
+            "SELECT * FROM \"ORDERS\" ORDER BY \"TOTAL\" ASC ROWS 101 TO 201",
+            QueryExecutionService.BuildPagedSortedSql("SELECT * FROM \"ORDERS\";", DatabaseKind.Firebird, firebird, 100, 101, "TOTAL", "asc"));
+
+        // Existing LIMIT query wraps as derived table
+        Assert.Equal(
+            "SELECT * FROM (SELECT * FROM `budget`.`payment` LIMIT 50) _dbexp_page ORDER BY `id` DESC LIMIT 26 OFFSET 25",
+            QueryExecutionService.BuildPagedSortedSql("SELECT * FROM `budget`.`payment` LIMIT 50;", DatabaseKind.MySql, mysql, 25, 26, "id", "desc"));
+    }
 }
