@@ -1,70 +1,241 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AiChatPanel } from './components/AiChatPanel';
 import { AiDiffModal } from './components/AiDiffModal';
-import { AiSettingsModal } from './components/AiSettingsModal';
 import { AppDialogHost } from './components/AppDialogHost';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionModal } from './components/ConnectionModal';
 import { FileHistoryModal } from './components/FileHistoryModal';
 import { ProjectModal } from './components/ProjectModal';
 import { ResultsGrid } from './components/ResultsGrid';
+import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { SplitHandle } from './components/SplitPane';
 import { SqlEditorPane } from './components/SqlEditorPane';
 import { SshProfileModal } from './components/SshProfileModal';
+import { TopBar } from './components/TopBar';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
+import { isTauriRuntime } from './utils/nativeDialogs';
+import { checkForAppUpdate, isAppUpdaterAvailable } from './utils/updater';
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
 export function App() {
-  const { bootstrap, showAiPanel, statusMessage } = useWorkspaceStore();
+  const {
+    projects,
+    activeProjectId,
+    bootstrap,
+    showLeftSidebar,
+    showBottomPanel,
+    showAiPanel,
+    statusMessage,
+    setStatusMessage,
+  } = useWorkspaceStore();
+
+  const hasActiveProject = Boolean(activeProjectId && projects.some((p) => p.id === activeProjectId));
 
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [aiWidth, setAiWidth] = useState(330);
   const [editorHeight, setEditorHeight] = useState(340);
+  const [updaterAvailable, setUpdaterAvailable] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+
+  const lastActionRef = useRef<{ id: string; at: number } | null>(null);
+
+  const resetPaneSizes = useCallback(() => {
+    setSidebarWidth(290);
+    setAiWidth(330);
+    setEditorHeight(340);
+  }, []);
+
+  const dispatchMenuAction = useCallback(
+    (actionId: string) => {
+      const now = Date.now();
+      if (lastActionRef.current && lastActionRef.current.id === actionId && now - lastActionRef.current.at < 120) {
+        return;
+      }
+      lastActionRef.current = { id: actionId, at: now };
+
+      const st = useWorkspaceStore.getState();
+      switch (actionId) {
+        case 'open-settings':
+          st.openSettingsModal('general');
+          break;
+        case 'file-new':
+          void st.promptNewSqlFile();
+          break;
+        case 'file-new-scratch':
+          st.openScratchTab();
+          break;
+        case 'file-open':
+          void st.openSqlFileFromDisk();
+          break;
+        case 'file-save':
+          void st.saveActiveTab('save');
+          break;
+        case 'file-close-tab':
+          if (st.activeTabId) void st.closeTab(st.activeTabId);
+          break;
+        case 'project-manage':
+          st.setShowProjectModal(true);
+          break;
+        case 'connection-new':
+          st.openConnectionModal(null);
+          break;
+        case 'view-command-palette':
+          st.setShowCommandPalette(!st.showCommandPalette);
+          break;
+        case 'view-toggle-sidebar':
+          st.setShowLeftSidebar(!st.showLeftSidebar);
+          break;
+        case 'view-toggle-results':
+          st.setShowBottomPanel(!st.showBottomPanel);
+          break;
+        case 'view-toggle-ai':
+          st.setShowAiPanel(!st.showAiPanel);
+          break;
+        case 'view-reset-layout':
+          st.resetLayout();
+          resetPaneSizes();
+          break;
+        case 'query-run':
+          void st.runActiveQuery();
+          break;
+        case 'query-cancel':
+          void st.cancelActiveQuery();
+          break;
+      }
+    },
+    [resetPaneSizes]
+  );
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
 
-  // Global IDE keyboard shortcuts (Ctrl/Cmd+K quick switcher, Ctrl/Cmd+W close tab)
+  useEffect(() => {
+    let active = true;
+    void isAppUpdaterAvailable().then((available) => {
+      if (active) setUpdaterAvailable(available);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Keep native Tauri menu items (New Connection, New/Open SQL File) enabled only when a project is active
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke('set_project_menu_items_enabled', { enabled: hasActiveProject }))
+      .catch(() => {
+        // Ignore if command is unavailable
+      });
+  }, [hasActiveProject]);
+
+  // Listen for native Tauri menu events (macOS & Windows)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    void import('@tauri-apps/api/event').then(({ listen }) => {
+      void listen<string>('menu-action', (event) => {
+        if (!disposed && typeof event.payload === 'string') {
+          dispatchMenuAction(event.payload);
+        }
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [dispatchMenuAction]);
+
+  const handleCheckUpdates = async () => {
+    if (updatingApp) return;
+    setUpdatingApp(true);
+    try {
+      await checkForAppUpdate(setStatusMessage);
+    } finally {
+      setUpdatingApp(false);
+    }
+  };
+
+  // Global IDE keyboard shortcuts (works in both browser dev mode and Tauri desktop)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'k') {
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+
+      if (key === 'k') {
         e.preventDefault();
-        const st = useWorkspaceStore.getState();
-        st.setShowCommandPalette(!st.showCommandPalette);
-      } else if (mod && e.key.toLowerCase() === 'w') {
+        dispatchMenuAction('view-command-palette');
+      } else if (key === ',') {
+        e.preventDefault();
+        dispatchMenuAction('open-settings');
+      } else if (key === 'n' && e.shiftKey) {
+        e.preventDefault();
+        dispatchMenuAction('file-new-scratch');
+      } else if (key === 'n') {
+        e.preventDefault();
+        dispatchMenuAction('file-new');
+      } else if (key === 'o') {
+        e.preventDefault();
+        dispatchMenuAction('file-open');
+      } else if (key === 'w') {
         const st = useWorkspaceStore.getState();
         if (st.activeTabId) {
           e.preventDefault();
-          st.closeTab(st.activeTabId);
+          dispatchMenuAction('file-close-tab');
         }
+      } else if (key === 'b' && !e.shiftKey) {
+        e.preventDefault();
+        dispatchMenuAction('view-toggle-sidebar');
+      } else if (key === 'j' && !e.shiftKey) {
+        e.preventDefault();
+        dispatchMenuAction('view-toggle-results');
+      } else if (key === 'i' && e.shiftKey) {
+        e.preventDefault();
+        dispatchMenuAction('view-toggle-ai');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [dispatchMenuAction]);
 
   return (
     <div className="flex h-screen w-screen flex-col bg-zinc-950 text-zinc-100">
+      <TopBar onResetSizes={resetPaneSizes} />
+
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar width={sidebarWidth} />
-        <SplitHandle
-          direction="horizontal"
-          onDrag={(d) => setSidebarWidth((w) => clamp(w + d, 210, 520))}
-          onReset={() => setSidebarWidth(290)}
-        />
+        {showLeftSidebar && (
+          <>
+            <Sidebar width={sidebarWidth} />
+            <SplitHandle
+              direction="horizontal"
+              onDrag={(d) => setSidebarWidth((w) => clamp(w + d, 210, 520))}
+              onReset={() => setSidebarWidth(290)}
+            />
+          </>
+        )}
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <SqlEditorPane height={editorHeight} />
-          <SplitHandle
-            direction="vertical"
-            onDrag={(d) => setEditorHeight((h) => clamp(h + d, 160, Math.max(220, window.innerHeight - 200)))}
-            onReset={() => setEditorHeight(340)}
-          />
-          <ResultsGrid />
+          <SqlEditorPane height={editorHeight} fillHeight={!showBottomPanel} />
+          {showBottomPanel && (
+            <>
+              <SplitHandle
+                direction="vertical"
+                onDrag={(d) => setEditorHeight((h) => clamp(h + d, 160, Math.max(220, window.innerHeight - 220)))}
+                onReset={() => setEditorHeight(340)}
+              />
+              <ResultsGrid />
+            </>
+          )}
         </main>
 
         {showAiPanel && (
@@ -80,7 +251,19 @@ export function App() {
       </div>
 
       <footer className="flex h-6 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-400">
-        <span>DB Explorer · Tauri v2 + .NET 10 Sidecar · Ctrl+K Quick Open</span>
+        <div className="flex items-center gap-3">
+          <span>DB Explorer · Tauri v2 + .NET 10 Sidecar · Ctrl+K Quick Open · Ctrl+, Settings</span>
+          {updaterAvailable && (
+            <button
+              onClick={() => void handleCheckUpdates()}
+              disabled={updatingApp}
+              className="text-zinc-500 hover:text-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              title="Check for signed desktop app updates"
+            >
+              {updatingApp ? 'Updating…' : 'Check Updates'}
+            </button>
+          )}
+        </div>
         <span className="truncate">{statusMessage}</span>
       </footer>
 
@@ -89,7 +272,7 @@ export function App() {
       <ProjectModal />
       <SshProfileModal />
       <CommandPalette />
-      <AiSettingsModal />
+      <SettingsModal />
       <AiDiffModal />
       <AppDialogHost />
     </div>

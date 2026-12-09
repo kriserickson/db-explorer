@@ -3,15 +3,18 @@ import type {
   AiChatMessage,
   AiChatResponse,
   AiExposureMode,
+  AiModelsResponse,
   AiProviderSettings,
   AiSamplingApprovalRequest,
   AiSettingsResponse,
+  AiTestResponse,
   AiToolTrace,
   ConnectionConfig,
   ConnectionTestResponse,
   DatabaseListResponse,
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
+  ExternalSqlFileInspectResponse,
   FileHistoryDetail,
   FileHistoryItem,
   GridApplyResponse,
@@ -152,6 +155,24 @@ export const api = {
       method: 'DELETE',
     }),
 
+  inspectExternalSqlFile: (projectId: string, filePath: string) =>
+    request<ExternalSqlFileInspectResponse>(`/api/projects/${projectId}/files/inspect-external`, {
+      method: 'POST',
+      body: JSON.stringify({ filePath }),
+    }),
+
+  registerExistingProjectFile: (projectId: string, filePath: string, displayName?: string) =>
+    request<SqlFileContentResponse>(`/api/projects/${projectId}/files/register-existing`, {
+      method: 'POST',
+      body: JSON.stringify({ filePath, displayName }),
+    }),
+
+  saveExternalSqlFile: (filePath: string, content: string) =>
+    request<void>('/api/files/external', {
+      method: 'PUT',
+      body: JSON.stringify({ filePath, content }),
+    }),
+
   // File History
   listFileHistory: (projectId: string, fileId: string) =>
     request<FileHistoryItem[]>(`/api/projects/${projectId}/files/${fileId}/history`),
@@ -197,6 +218,18 @@ export const api = {
   testSshProfile: (projectId: string, sshProfileId: string) =>
     request<SshTestResponse>(`/api/projects/${projectId}/ssh-profiles/${sshProfileId}/test`, { method: 'POST' }),
 
+  testConnectionConfig: (projectId: string, connection: ConnectionConfig, password?: string) =>
+    request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/test`, {
+      method: 'POST',
+      body: JSON.stringify({ connection, password }),
+    }),
+
+  listAdHocDatabases: (projectId: string, connection: ConnectionConfig, password?: string) =>
+    request<DatabaseListResponse>(`/api/projects/${projectId}/connections/databases`, {
+      method: 'POST',
+      body: JSON.stringify({ connection, password }),
+    }),
+
   testConnection: (projectId: string, connectionId: string) =>
     request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/${connectionId}/test`, {
       method: 'POST',
@@ -220,11 +253,28 @@ export const api = {
     sql: string,
     fileId?: string | null,
     database?: string | null,
-    queryId?: string
+    queryId?: string,
+    opts?: {
+      page?: number;
+      pageSize?: number;
+      sortColumn?: string | null;
+      sortDirection?: 'asc' | 'desc' | null;
+    }
   ) =>
     request<ExecuteQueryResponse>('/api/queries/execute', {
       method: 'POST',
-      body: JSON.stringify({ projectId, connectionId, sql, fileId, database, queryId }),
+      body: JSON.stringify({
+        projectId,
+        connectionId,
+        sql,
+        fileId,
+        database,
+        queryId,
+        page: opts?.page ?? 1,
+        pageSize: opts?.pageSize,
+        sortColumn: opts?.sortColumn ?? null,
+        sortDirection: opts?.sortDirection ?? null,
+      }),
     }),
 
   cancelQuery: (queryId: string) =>
@@ -251,6 +301,24 @@ export const api = {
   saveAiSettings: (payload: UpdateAiSettingsRequest) =>
     request<AiSettingsResponse>('/api/ai/settings', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  listAiModels: (payload: { provider: string; baseUrl?: string | null; apiKey?: string | null }, signal?: AbortSignal) =>
+    request<AiModelsResponse>('/api/ai/models', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  testAiConnection: (payload: {
+    provider: string;
+    baseUrl?: string | null;
+    model?: string | null;
+    apiKey?: string | null;
+  }) =>
+    request<AiTestResponse>('/api/ai/test', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 

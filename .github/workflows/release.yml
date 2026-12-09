@@ -7,7 +7,27 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build:ui
+      - run: dotnet test engine/DbExplorer.slnx --configuration Release
+
   build-tauri:
+    needs: verify
     permissions:
       contents: write
     strategy:
@@ -57,12 +77,127 @@ jobs:
           SIDECAR_TARGET: ${{ matrix.sidecar_target }}
         run: pnpm build:sidecar
 
-      - name: Build Tauri app bundle
+      - name: Import Windows Authenticode certificate
+        id: win-cert
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            "thumbprint=" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "db-explorer-signing.pfx"
+          try {
+            $bytes = [System.Convert]::FromBase64String($env:WINDOWS_CERTIFICATE)
+            [System.IO.File]::WriteAllBytes($pfxPath, $bytes)
+            if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+              $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My)
+            } else {
+              $securePassword = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+              $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $securePassword)
+            }
+            $cert = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+            if (-not $cert) { $cert = $imported | Select-Object -First 1 }
+            if (-not $cert -or [string]::IsNullOrWhiteSpace($cert.Thumbprint)) {
+              throw "Failed to import Windows Authenticode certificate."
+            }
+            Write-Host "::add-mask::$($cert.Thumbprint)"
+            "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } finally {
+            if (Test-Path $pfxPath) {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Generate Tauri CI config overlay (updater & Windows signing)
+        id: ci-overlay
+        shell: bash
+        env:
+          UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          UPDATER_ENDPOINT: ${{ secrets.TAURI_UPDATER_ENDPOINT || vars.TAURI_UPDATER_ENDPOINT }}
+          WIN_CERT_THUMBPRINT: ${{ steps.win-cert.outputs.thumbprint }}
+          REPO: ${{ github.repository }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const overlay = {};
+            const pubkey = (process.env.UPDATER_PUBKEY || "").trim();
+            const explicitEndpoint = (process.env.UPDATER_ENDPOINT || "").trim();
+            const thumbprint = (process.env.WIN_CERT_THUMBPRINT || "").trim();
+            const repo = process.env.REPO;
+            const isPrivate = process.env.REPO_PRIVATE !== "false";
+
+            // Installed desktop clients fetch latest.json without GitHub credentials.
+            // Only point at GitHub Releases directly when the repo is public; private repos
+            // must supply a publicly accessible TAURI_UPDATER_ENDPOINT (e.g. CDN/R2/public releases repo).
+            let updaterEndpoint = explicitEndpoint;
+            if (!updaterEndpoint && !isPrivate && repo) {
+              updaterEndpoint = `https://github.com/${repo}/releases/latest/download/latest.json`;
+            }
+
+            if (pubkey && updaterEndpoint) {
+              let parsed;
+              try {
+                parsed = new URL(updaterEndpoint);
+              } catch {
+                throw new Error(`Invalid TAURI_UPDATER_ENDPOINT URL: ${updaterEndpoint}`);
+              }
+              if (parsed.protocol !== "https:") {
+                throw new Error("TAURI_UPDATER_ENDPOINT must use https://");
+              }
+              overlay.bundle = { ...(overlay.bundle || {}), createUpdaterArtifacts: true };
+              overlay.plugins = {
+                updater: {
+                  pubkey,
+                  endpoints: [updaterEndpoint],
+                },
+              };
+            } else if (pubkey && isPrivate) {
+              console.log(
+                "::notice::TAURI_UPDATER_PUBKEY is set on a private repository without TAURI_UPDATER_ENDPOINT. " +
+                "Leaving updater disabled so clients are not pointed at an inaccessible private GitHub Releases URL (see docs/RELEASE.md)."
+              );
+            }
+
+            if (thumbprint) {
+              overlay.bundle = {
+                ...(overlay.bundle || {}),
+                windows: {
+                  certificateThumbprint: thumbprint,
+                  digestAlgorithm: "sha256",
+                  timestampUrl: "http://timestamp.digicert.com",
+                },
+              };
+            }
+
+            if (Object.keys(overlay).length > 0) {
+              fs.writeFileSync("tauri.ci.overlay.json", JSON.stringify(overlay, null, 2));
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "extra_args=--config tauri.ci.overlay.json\n");
+            } else {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "extra_args=\n");
+            }
+          '
+
+      - name: Build & sign Tauri app bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Tauri Auto-Updater signing keypair (see docs/RELEASE.md)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS Code Signing & Apple Notarization
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: v__VERSION__
           releaseName: 'DB Explorer v__VERSION__'
           releaseDraft: true
-          args: ${{ matrix.tauri_args }}
+          args: ${{ matrix.tauri_args }} ${{ steps.ci-overlay.outputs.extra_args }}

@@ -7,6 +7,9 @@
     "dev": "concurrently -n ENGINE,UI -c cyan,green \"pnpm dev:engine\" \"pnpm dev:ui\"",
     "dev:engine": "dotnet run --project engine/DbExplorer.Engine/DbExplorer.Engine.csproj -- --dev",
     "dev:ui": "vite",
+    "test": "vitest run",
+    "test:engine": "dotnet test engine/DbExplorer.slnx",
+    "test:all": "pnpm test && pnpm test:engine",
     "build:ui": "tsc --noEmit && vite build",
     "build:sidecar": "node scripts/build-sidecar.mjs",
     "tauri": "tauri",
@@ -18,6 +21,8 @@
     "@tanstack/react-virtual": "^3.14.32",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "lucide-react": "^0.511.0",
     "monaco-editor": "^0.52.2",
     "react": "^19.1.0",
@@ -34,6 +39,7 @@
     "concurrently": "^9.1.2",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   }
 }

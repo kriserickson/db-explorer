@@ -48,11 +48,7 @@ builder.Services.ConfigureHttpJsonOptions(opts =>
 builder.Services.AddCors(opts =>
 {
     opts.AddDefaultPolicy(policy =>
-        policy.AllowAnyHeader().AllowAnyMethod().SetIsOriginAllowed(origin =>
-            origin.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase)
-            || origin.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase)
-            || origin.StartsWith("tauri://", StringComparison.OrdinalIgnoreCase)
-            || origin.StartsWith("https://tauri.localhost", StringComparison.OrdinalIgnoreCase)));
+        policy.AllowAnyHeader().AllowAnyMethod().SetIsOriginAllowed(CorsOriginValidator.IsAllowed));
 });
 
 builder.Services.AddSingleton(new VaultService(vaultMasterKey));
@@ -128,6 +124,44 @@ api.MapDelete("/projects/{projectId}/files/{fileId}", (string projectId, string 
     svc.DeleteSqlFile(projectId, fileId, deleteFromDisk == true);
     return Results.NoContent();
 });
+api.MapPost("/projects/{projectId}/files/inspect-external", (string projectId, ExternalSqlFileInspectRequest req, ProjectService svc) =>
+{
+    try
+    {
+        return Results.Ok(svc.InspectExternalSqlFile(projectId, req.FilePath));
+    }
+    catch (FileNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+api.MapPost("/projects/{projectId}/files/register-existing", (string projectId, RegisterProjectFileRequest req, ProjectService svc) =>
+{
+    try
+    {
+        return Results.Ok(svc.RegisterExistingProjectFile(projectId, req.FilePath, req.DisplayName));
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+api.MapPut("/files/external", (SaveExternalSqlFileRequest req, ProjectService svc) =>
+{
+    try
+    {
+        svc.SaveExternalSqlFile(req.FilePath, req.Content);
+        return Results.NoContent();
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
 
 // File History (Right-click -> History -> Diff -> Revert -> Checkpoints -> Prune)
 api.MapGet("/projects/{projectId}/files/{fileId}/history", (string projectId, string fileId, AppDatabase db)
@@ -172,6 +206,10 @@ api.MapDelete("/projects/{projectId}/ssh-profiles/{sshProfileId}", (string proje
 });
 api.MapPost("/projects/{projectId}/ssh-profiles/{sshProfileId}/test", (string projectId, string sshProfileId, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.TestSshProfileAsync(projectId, sshProfileId, ct));
+api.MapPost("/projects/{projectId}/connections/test", (string projectId, UpsertConnectionRequest req, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.TestAdHocConnectionAsync(projectId, req, ct));
+api.MapPost("/projects/{projectId}/connections/databases", (string projectId, UpsertConnectionRequest req, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ListAdHocDatabasesAsync(projectId, req, ct));
 api.MapPost("/projects/{projectId}/connections/{connectionId}/test", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.TestConnectionAsync(projectId, connectionId, ct));
 api.MapGet("/projects/{projectId}/connections/{connectionId}/databases", (string projectId, string connectionId, QueryExecutionService qsvc, CancellationToken ct)
@@ -193,9 +231,13 @@ api.MapPost("/grid/preview", (GridChangesetRequest req, QueryExecutionService qs
 api.MapPost("/grid/apply", (GridChangesetRequest req, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.ApplyGridChangesAsync(req, dryRun: false, ct));
 
-// Database-Aware AI Assistant (Settings, Streaming SSE, Approval Gate)
+// Database-Aware AI Assistant (Settings, Models, Streaming SSE, Approval Gate)
 api.MapGet("/ai/settings", (AppDatabase db) => Results.Ok(db.GetAiSettingsWithKey().Public));
 api.MapPut("/ai/settings", (UpdateAiSettingsRequest req, AppDatabase db) => Results.Ok(db.SaveAiSettings(req)));
+api.MapPost("/ai/models", (AiModelsRequest req, AiAssistantService ai, CancellationToken ct)
+    => ai.ListModelsAsync(req, ct));
+api.MapPost("/ai/test", (AiTestRequest req, AiAssistantService ai, CancellationToken ct)
+    => ai.TestConnectionAsync(req, ct));
 api.MapPost("/ai/chat", (AiChatRequest req, AiAssistantService ai, CancellationToken ct)
     => ai.ChatAsync(req, ct));
 api.MapPost("/ai/chat/stream", async (AiChatRequest req, HttpContext ctx, AiAssistantService ai, CancellationToken ct)

@@ -1,4 +1,4 @@
-import { FileCode2, Plus, Terminal, X } from 'lucide-react';
+import { FileCode2, FileText, Plus, Terminal, X } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 export function EditorTabs() {
@@ -23,10 +23,15 @@ export function EditorTabs() {
                 ? 'border-t-2 border-t-sky-500 bg-zinc-900 text-zinc-100'
                 : 'bg-zinc-950 text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-200'
             }`}
-            title={tab.relativePath ?? 'Scratch SQL Console (Ctrl+S to save as project file)'}
+            title={
+              tab.relativePath ??
+              (tab.externalPath ? `External file: ${tab.externalPath}` : 'Scratch SQL Console (Ctrl+S to save as project file)')
+            }
           >
             {tab.fileId ? (
               <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            ) : tab.externalPath ? (
+              <FileText className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
             ) : (
               <Terminal className="h-3.5 w-3.5 shrink-0 text-amber-400" />
             )}
