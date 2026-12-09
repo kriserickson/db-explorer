@@ -45,6 +45,10 @@ export function ConnectionModal() {
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const editingConnId = editingConnection?.id ?? null;
+  const cachedDatabasesForEditing = editingConnId ? databasesByConn[editingConnId] : undefined;
+
+  // Initialize form draft ONLY when opening the modal or switching which connection is edited
   useEffect(() => {
     if (!showConnectionModal) return;
     setFeedback(null);
@@ -66,9 +70,8 @@ export function ConnectionModal() {
       const vis = editingConnection.visibleDatabases;
       setShowAllDatabases(vis === null || vis === undefined);
       setSelectedDatabases(vis ? [...vis] : []);
-      const cached = databasesByConn[editingConnection.id] ?? [];
-      const merged = Array.from(new Set([...cached, ...(vis ?? [])]));
-      setAvailableDatabases(merged);
+      const cached = useWorkspaceStore.getState().databasesByConn[editingConnection.id] ?? [];
+      setAvailableDatabases(Array.from(new Set([...cached, ...(vis ?? [])])));
     } else {
       setName('LocalDB (SQL Server)');
       setKind('SqlServer');
@@ -85,7 +88,15 @@ export function ConnectionModal() {
       setSelectedDatabases([]);
       setAvailableDatabases([]);
     }
-  }, [showConnectionModal, editingConnection, databasesByConn]);
+  }, [showConnectionModal, editingConnection]);
+
+  // Merge newly loaded server databases independently so background sidebar loads never wipe form edits or password
+  useEffect(() => {
+    if (!showConnectionModal || !editingConnId || !cachedDatabasesForEditing || cachedDatabasesForEditing.length === 0) {
+      return;
+    }
+    setAvailableDatabases((prev) => Array.from(new Set([...prev, ...cachedDatabasesForEditing])));
+  }, [showConnectionModal, editingConnId, cachedDatabasesForEditing]);
 
   const filteredAvailableDbs = useMemo(() => {
     const q = dbFilter.trim().toLowerCase();

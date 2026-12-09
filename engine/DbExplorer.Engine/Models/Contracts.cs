@@ -240,7 +240,8 @@ public sealed record ExecuteQueryResponse(
     int PageSize = 100,
     bool HasMore = false,
     string? SortColumn = null,
-    string? SortDirection = null
+    string? SortDirection = null,
+    bool CanPageAndSort = false
 );
 
 public sealed record QueryRunItem(

@@ -70,6 +70,7 @@ export interface ResultTarget {
   pageSize?: number;
   sortColumn?: string | null;
   sortDirection?: 'asc' | 'desc' | null;
+  canPageAndSort?: boolean;
 }
 
 export interface AiFixRequestSnapshot {
@@ -350,6 +351,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         pageSize: result.pageSize ?? pageSize,
         sortColumn: result.sortColumn ?? null,
         sortDirection: result.sortDirection ?? null,
+        canPageAndSort: Boolean(result.canPageAndSort),
       };
       updateProjectTab(projectId, tabId, (t) =>
         t.activeQueryId === queryId
@@ -1171,7 +1173,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { tabs, activeTabId, gridPageSize } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       const target = tab?.resultTarget;
-      if (!tab || !target || !target.safeToRefresh || tab.isExecuting) return;
+      if (!tab || !target || !target.canPageAndSort || tab.isExecuting) return;
       const nextPage = Math.max(1, Math.floor(page));
       await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: nextPage,
@@ -1188,7 +1190,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { tabs, activeTabId } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       const target = tab?.resultTarget;
-      if (!tab || !target || !target.safeToRefresh || tab.isExecuting) return;
+      if (!tab || !target || !target.canPageAndSort || tab.isExecuting) return;
       await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: 1,
         pageSize: clamped,
@@ -1201,7 +1203,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { tabs, activeTabId, gridPageSize } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       const target = tab?.resultTarget;
-      if (!tab || !target || !target.safeToRefresh || tab.isExecuting) return;
+      if (!tab || !target || !target.canPageAndSort || tab.isExecuting) return;
       await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: 1,
         pageSize: target.pageSize ?? gridPageSize,

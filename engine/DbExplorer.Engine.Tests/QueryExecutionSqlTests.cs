@@ -201,5 +201,91 @@ public sealed class QueryExecutionSqlTests : IDisposable
         Assert.Equal(
             "SELECT * FROM (SELECT * FROM `budget`.`payment` LIMIT 50) _dbexp_page ORDER BY `id` DESC LIMIT 26 OFFSET 25",
             QueryExecutionService.BuildPagedSortedSql("SELECT * FROM `budget`.`payment` LIMIT 50;", DatabaseKind.MySql, mysql, 25, 26, "id", "desc"));
+
+        // P1: SQL Server must NOT wrap queries with unnamed columns like `SELECT 1 UNION ALL SELECT 2`
+        var unnamedUnion = QueryExecutionService.TryBuildPagedSortedSql(
+            "SELECT 1 UNION ALL SELECT 2;", DatabaseKind.SqlServer, sqlServer, 0, 101, null, null);
+        Assert.False(unnamedUnion.Applied);
+        Assert.Equal("SELECT 1 UNION ALL SELECT 2", unnamedUnion.Sql);
+
+        // Named UNION on SQL Server can wrap safely
+        var namedUnion = QueryExecutionService.TryBuildPagedSortedSql(
+            "SELECT id FROM a UNION ALL SELECT id FROM b;", DatabaseKind.SqlServer, sqlServer, 0, 101, null, null);
+        Assert.True(namedUnion.Applied);
+        Assert.Contains("SELECT * FROM (SELECT id FROM a UNION ALL SELECT id FROM b) _dbexp_page", namedUnion.Sql);
+
+        // P2: SQL Server CTE with TOP cannot be rewritten and must report Applied = false
+        var cteTop = QueryExecutionService.TryBuildPagedSortedSql(
+            "WITH cte AS (SELECT 1 AS id) SELECT TOP 10 id FROM cte;", DatabaseKind.SqlServer, sqlServer, 10, 11, "id", "asc");
+        Assert.False(cteTop.Applied);
+        Assert.Equal("WITH cte AS (SELECT 1 AS id) SELECT TOP 10 id FROM cte", cteTop.Sql);
+
+        // P2: SQL Server table preview uses PK tie-breaker instead of ORDER BY (SELECT NULL)
+        var pkPreview = QueryExecutionService.TryBuildPagedSortedSql(
+            "SELECT * FROM [dbo].[orders];", DatabaseKind.SqlServer, sqlServer, 0, 101, null, null, ["id"]);
+        Assert.True(pkPreview.Applied);
+        Assert.Equal(
+            "SELECT * FROM [dbo].[orders] ORDER BY [id] ASC OFFSET 0 ROWS FETCH NEXT 101 ROWS ONLY",
+            pkPreview.Sql);
+
+        // P2: Sorting by non-unique column appends PK tie-breaker
+        var sortedWithTieBreaker = QueryExecutionService.TryBuildPagedSortedSql(
+            "SELECT * FROM `budget`.`payment`;", DatabaseKind.MySql, mysql, 100, 101, "category_id", "desc", ["id"]);
+        Assert.True(sortedWithTieBreaker.Applied);
+        Assert.Equal(
+            "SELECT * FROM `budget`.`payment` ORDER BY `category_id` DESC, `id` ASC LIMIT 101 OFFSET 100",
+            sortedWithTieBreaker.Sql);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TrailingLineCommentAndDuplicateSortValuesPageDeterministically()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-comment-page"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var exec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine());
+
+        var proj = projects.CreateProject(new CreateProjectRequest("CommentPaging", Path.Combine(_tempDir, "proj-comment-page")));
+        var dbPath = Path.Combine(_tempDir, "comment-paging.sqlite");
+        var conn = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig { Id = "", Name = "Local", Kind = DatabaseKind.Sqlite, FilePath = dbPath }, null));
+
+        await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id, """
+            CREATE TABLE items (id INTEGER PRIMARY KEY, bucket INTEGER);
+            INSERT INTO items VALUES (1, 10), (2, 10), (3, 10), (4, 20);
+            """), CancellationToken.None);
+        await exec.GetSchemaAsync(proj.Id, conn.Id, forceRefresh: true, CancellationToken.None);
+
+        // Regression test: trailing `-- ascending` line comment must not swallow LIMIT/OFFSET
+        var commentSql = "SELECT id FROM items ORDER BY id -- ascending";
+        var cp1 = await exec.ExecuteAsync(
+            new ExecuteQueryRequest(proj.Id, conn.Id, commentSql, Page: 1, PageSize: 1),
+            CancellationToken.None);
+        Assert.Null(cp1.Error);
+        Assert.True(cp1.CanPageAndSort);
+        Assert.True(cp1.HasMore);
+        Assert.Single(cp1.Rows);
+        Assert.Equal(1L, Convert.ToInt64(cp1.Rows[0][0]));
+
+        var cp2 = await exec.ExecuteAsync(
+            new ExecuteQueryRequest(proj.Id, conn.Id, commentSql, Page: 2, PageSize: 1),
+            CancellationToken.None);
+        Assert.Null(cp2.Error);
+        Assert.True(cp2.CanPageAndSort);
+        Assert.True(cp2.HasMore);
+        Assert.Single(cp2.Rows);
+        Assert.Equal(2L, Convert.ToInt64(cp2.Rows[0][0]));
+
+        // Duplicate sort column values break ties deterministically via PK (`id ASC`) across pages
+        var dupP1 = await exec.ExecuteAsync(
+            new ExecuteQueryRequest(proj.Id, conn.Id, "SELECT * FROM items;", Page: 1, PageSize: 2, SortColumn: "bucket", SortDirection: "asc"),
+            CancellationToken.None);
+        var dupP2 = await exec.ExecuteAsync(
+            new ExecuteQueryRequest(proj.Id, conn.Id, "SELECT * FROM items;", Page: 2, PageSize: 2, SortColumn: "bucket", SortDirection: "asc"),
+            CancellationToken.None);
+        Assert.Equal([1L, 2L], dupP1.Rows.Select(r => Convert.ToInt64(r[0])).ToArray());
+        Assert.Equal([3L, 4L], dupP2.Rows.Select(r => Convert.ToInt64(r[0])).ToArray());
     }
 }

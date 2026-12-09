@@ -164,6 +164,7 @@ export interface ExecuteQueryResponse {
   hasMore?: boolean;
   sortColumn?: string | null;
   sortDirection?: 'asc' | 'desc' | null;
+  canPageAndSort?: boolean;
 }
 
 export interface QueryRunItem {

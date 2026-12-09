@@ -446,6 +446,7 @@ describe('useWorkspaceStore', () => {
       hasMore: true,
       sortColumn,
       sortDirection,
+      canPageAndSort: true,
     });
 
     useWorkspaceStore.setState({
@@ -476,6 +477,7 @@ describe('useWorkspaceStore', () => {
             pageSize: 100,
             sortColumn: null,
             sortDirection: null,
+            canPageAndSort: true,
           },
           resultStale: false,
           activeResultSetIndex: 0,
@@ -510,6 +512,18 @@ describe('useWorkspaceStore', () => {
     );
     expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortColumn).toBe('amount');
     expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortDirection).toBe('desc');
+
+    // When backend reports canPageAndSort: false (e.g. SQL Server CTE with TOP), paging & sorting are blocked
+    vi.mocked(api.executeQuery).mockClear();
+    useWorkspaceStore.setState((s) => ({
+      tabs: s.tabs.map((t) => ({
+        ...t,
+        resultTarget: t.resultTarget ? { ...t.resultTarget, canPageAndSort: false } : null,
+      })),
+    }));
+    await useWorkspaceStore.getState().goToResultPage(2);
+    await useWorkspaceStore.getState().sortActiveResult('id', 'asc');
+    expect(api.executeQuery).not.toHaveBeenCalled();
   });
 
   it('filters visible databases (defaulting to all) and identifies system databases', () => {

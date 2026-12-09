@@ -156,7 +156,9 @@ export function ResultsGrid() {
 
   const boundKind: DatabaseKind = boundConnection?.kind ?? 'Sqlite';
 
-  const canServerPageAndSort = Boolean(resultTarget?.safeToRefresh && resultSets.length === 1);
+  const canServerPageAndSort = Boolean(
+    (queryResult?.canPageAndSort ?? resultTarget?.canPageAndSort) && resultSets.length === 1
+  );
   const currentPage = queryResult?.page ?? resultTarget?.page ?? 1;
   const currentPageSize = queryResult?.pageSize ?? resultTarget?.pageSize ?? gridPageSize;
   const hasMoreRows = Boolean(queryResult?.hasMore);
