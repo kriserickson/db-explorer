@@ -148,6 +148,25 @@ export interface QueryResultSet {
   editability: EditabilityReport;
 }
 
+export interface SessionStatus {
+  sessionId: string;
+  projectId: string;
+  connectionId: string;
+  kind: DatabaseKind;
+  database?: string | null;
+  isOpen: boolean;
+  inTransaction: boolean;
+  transactionAborted: boolean;
+  autoCommit: boolean;
+  transactionDepth: number;
+  serverVersion?: string | null;
+}
+
+export interface SessionTransactionResponse {
+  session: SessionStatus;
+  error?: string | null;
+}
+
 export interface ExecuteQueryResponse {
   queryId: string;
   columns: ResultColumnInfo[];
@@ -166,6 +185,7 @@ export interface ExecuteQueryResponse {
   sortDirection?: 'asc' | 'desc' | null;
   canPageAndSort?: boolean;
   unreadableCredential?: 'DatabasePassword' | 'SshPassword' | 'SshKeyPassphrase' | null;
+  session?: SessionStatus | null;
 }
 
 export interface QueryRunItem {

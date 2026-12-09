@@ -44,6 +44,13 @@ export function detectUnsupportedFormatConstruct(sql: string, kind?: DatabaseKin
       continue;
     }
 
+    // MySQL `#` line comment
+    if (kind === 'MySql' && ch === '#') {
+      i++;
+      while (i < n && sql[i] !== '\n') i++;
+      continue;
+    }
+
     // Block comment (nested-aware)
     if (ch === '/' && next === '*') {
       let depth = 1;
@@ -141,6 +148,9 @@ export function detectUnsupportedFormatConstruct(sql: string, kind?: DatabaseKin
           j++;
         } else if (c === '-' && cNext === '-') {
           j += 2;
+          while (j < n && sql[j] !== '\n') j++;
+        } else if (kind === 'MySql' && c === '#') {
+          j++;
           while (j < n && sql[j] !== '\n') j++;
         } else if (c === '/' && cNext === '*') {
           let depth = 1;

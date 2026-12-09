@@ -2,6 +2,7 @@ import type { Monaco } from '@monaco-editor/react';
 import type * as monacoNs from 'monaco-editor';
 import type { DatabaseKind, DatabaseSchemaResponse, SchemaTableInfo } from '../api/types';
 import { schemaCacheKey, useWorkspaceStore } from '../store/useWorkspaceStore';
+import { SQL_DIALECT_LANGUAGE_IDS } from './sqlDialectLanguages';
 import { formatQualifiedObject } from './sqlFormatting';
 
 const COMMON_KEYWORDS = [
@@ -124,7 +125,7 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
   if (registered) return;
   registered = true;
 
-  monaco.languages.registerCompletionItemProvider('sql', {
+  const provider: monacoNs.languages.CompletionItemProvider = {
     triggerCharacters: ['.', ' '],
     provideCompletionItems(model: monacoNs.editor.ITextModel, position: monacoNs.Position) {
       const { schema, kind } = getActiveSchema();
@@ -282,5 +283,9 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
 
       return { suggestions };
     },
-  });
+  };
+
+  for (const langId of SQL_DIALECT_LANGUAGE_IDS) {
+    monaco.languages.registerCompletionItemProvider(langId, provider);
+  }
 }

@@ -300,6 +300,7 @@ export function FileHistoryModal() {
                   original={loadedLeft.content}
                   modified={loadedRight.content}
                   options={{
+                    contextmenu: false,
                     readOnly: true,
                     renderSideBySide: true,
                     minimap: { enabled: false },

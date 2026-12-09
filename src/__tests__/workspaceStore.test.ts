@@ -7,6 +7,8 @@ vi.mock('../api/client', () => ({
     updateProject: vi.fn(),
     upsertConnection: vi.fn(),
     executeQuery: vi.fn(),
+    sessionTransaction: vi.fn(),
+    closeSession: vi.fn().mockResolvedValue({ closed: true }),
     getAiSettings: vi.fn().mockResolvedValue(null),
     getSqlFile: vi.fn(),
     createSqlFile: vi.fn(),
@@ -27,6 +29,7 @@ import { buildSqlFileTree } from '../components/Sidebar';
 import { useDialogStore } from '../store/useDialogStore';
 import { stagedResultKey, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { getVisibleDatabases, isSystemDatabase } from '../utils/databaseVisibility';
+import { runEditorQuery } from '../utils/runEditorQuery';
 
 const projA: ProjectManifest = {
   id: 'proj_a',
@@ -68,6 +71,119 @@ describe('useWorkspaceStore', () => {
       bootstrapCompleted: false,
       engineError: null,
     });
+  });
+
+  it('runs gutter-selected statements directly and prompts for complete statement vs all when none selected', async () => {
+    const sql = [
+      'CREATE TEMPORARY TABLE tmp_example (',
+      '  id INT PRIMARY KEY,',
+      '  label VARCHAR(50)',
+      ');',
+      '',
+      'INSERT INTO tmp_example (id, label)',
+      "VALUES (1, 'Example');",
+      '',
+      'SELECT id, label',
+      'FROM tmp_example;',
+    ].join('\n');
+
+    useWorkspaceStore.setState({ activeProjectId: 'proj_a' });
+    useWorkspaceStore.getState().openScratchTab({ content: sql, connectionId: 'c1' });
+    const { activeTabId } = useWorkspaceStore.getState();
+    if (!activeTabId) throw new Error('Expected an active scratch tab');
+
+    const model = { getValue: () => sql };
+    const editor = {
+      getModel: () => model,
+      getPosition: () => ({ lineNumber: 7 }), // Second line of the multi-line INSERT statement
+      focus: vi.fn(),
+    } as unknown as Parameters<typeof runEditorQuery>[0];
+
+    vi.mocked(api.executeQuery).mockResolvedValue({
+      queryId: 'q1',
+      columns: [],
+      rows: [],
+      rowsAffected: 0,
+      durationMs: 1,
+      truncated: false,
+      editability: { editable: false, keyColumns: [], editableColumns: [] },
+    });
+
+    // 1. With NO gutter selection, prompts Run Current Statement (complete multi-line INSERT) vs Run All Statements (3)
+    const runPrompt = runEditorQuery(editor, activeTabId);
+    const dialog = useDialogStore.getState().active;
+    expect(api.executeQuery).not.toHaveBeenCalled();
+    if (dialog?.kind !== 'choice') throw new Error('Expected a statement scope choice dialog');
+    expect(dialog.options.choices.map((o) => o.label)).toEqual([
+      'Run All Statements (3)',
+      'Run Current Statement',
+    ]);
+    useDialogStore.getState().close();
+    dialog.resolve('current');
+    await runPrompt;
+
+    expect(api.executeQuery).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.executeQuery).mock.calls[0][2]).toBe(
+      "INSERT INTO tmp_example (id, label)\nVALUES (1, 'Example');"
+    );
+
+    // 2. Cancel runs nothing
+    vi.mocked(api.executeQuery).mockClear();
+    const runCancel = runEditorQuery(editor, activeTabId);
+    const cancelDlg = useDialogStore.getState().active;
+    if (cancelDlg?.kind !== 'choice') throw new Error('Expected choice dialog');
+    useDialogStore.getState().close();
+    cancelDlg.resolve(null);
+    await runCancel;
+    expect(api.executeQuery).not.toHaveBeenCalled();
+
+    // 3. Selecting statements 0 and 2 in the gutter runs them directly with NO dialog
+    useWorkspaceStore.getState().toggleTabStatementSelection(activeTabId, 0);
+    useWorkspaceStore.getState().toggleTabStatementSelection(activeTabId, 2);
+    await runEditorQuery(editor, activeTabId);
+    expect(useDialogStore.getState().active).toBeNull();
+    expect(api.executeQuery).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.executeQuery).mock.calls[0][2]).toBe(
+      'CREATE TEMPORARY TABLE tmp_example (\n  id INT PRIMARY KEY,\n  label VARCHAR(50)\n);\n\nSELECT id, label\nFROM tmp_example;'
+    );
+  });
+
+  it('tracks persistent session transactions, syncs live database, and warns before closing uncommitted tab', async () => {
+    useWorkspaceStore.setState({ activeProjectId: 'proj_a' });
+    useWorkspaceStore.getState().openScratchTab({ content: 'SELECT 1;', connectionId: 'c1', database: 'budget' });
+    const tab = useWorkspaceStore.getState().tabs[0];
+    expect(tab.sessionId).toBeTruthy();
+
+    vi.mocked(api.sessionTransaction).mockResolvedValueOnce({
+      session: {
+        sessionId: tab.sessionId!,
+        projectId: 'proj_a',
+        connectionId: 'c1',
+        kind: 'Sqlite',
+        database: 'budget',
+        isOpen: true,
+        inTransaction: true,
+        transactionAborted: false,
+        autoCommit: true,
+        transactionDepth: 1,
+      },
+    });
+
+    await useWorkspaceStore.getState().executeTabTransactionAction('begin');
+    expect(useWorkspaceStore.getState().tabs[0].sessionStatus?.inTransaction).toBe(true);
+
+    // Closing a tab with an active transaction asks confirmation and closes backend session on confirm
+    const closePromise = useWorkspaceStore.getState().closeTab(tab.tabId);
+    const confirmDlg = useDialogStore.getState().active;
+    expect(confirmDlg?.kind).toBe('confirm');
+    if (confirmDlg?.kind === 'confirm') {
+      expect(confirmDlg.options.title).toMatch(/Uncommitted Transaction/i);
+      useDialogStore.getState().close();
+      confirmDlg.resolve(true);
+    }
+    await closePromise;
+    expect(api.closeSession).toHaveBeenCalledWith(tab.sessionId);
+    expect(useWorkspaceStore.getState().tabs).toHaveLength(0);
   });
 
   it('preserves unsaved scratch consoles across project switches', async () => {
@@ -495,7 +611,7 @@ describe('useWorkspaceStore', () => {
       null,
       'budget',
       expect.any(String),
-      { page: 2, pageSize: 100, sortColumn: null, sortDirection: null }
+      { page: 2, pageSize: 100, sortColumn: null, sortDirection: null, sessionId: 't1' }
     );
     expect(useWorkspaceStore.getState().tabs[0].resultTarget?.page).toBe(2);
 
@@ -508,7 +624,7 @@ describe('useWorkspaceStore', () => {
       null,
       'budget',
       expect.any(String),
-      { page: 1, pageSize: 100, sortColumn: 'amount', sortDirection: 'desc' }
+      { page: 1, pageSize: 100, sortColumn: 'amount', sortDirection: 'desc', sessionId: 't1' }
     );
     expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortColumn).toBe('amount');
     expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortDirection).toBe('desc');

@@ -201,6 +201,33 @@ public sealed record EditabilityReport(
     List<string> EditableColumns
 );
 
+public sealed record SessionStatus(
+    string SessionId,
+    string ProjectId,
+    string ConnectionId,
+    DatabaseKind Kind,
+    string? Database,
+    bool IsOpen,
+    bool InTransaction,
+    bool TransactionAborted,
+    bool AutoCommit,
+    int TransactionDepth,
+    string? ServerVersion = null
+);
+
+public sealed record SessionTransactionRequest(
+    string ProjectId,
+    string ConnectionId,
+    string Action, // begin | commit | rollback | set_autocommit
+    string? Database = null,
+    bool? AutoCommit = null
+);
+
+public sealed record SessionTransactionResponse(
+    SessionStatus Session,
+    string? Error = null
+);
+
 public sealed record ExecuteQueryRequest(
     string ProjectId,
     string ConnectionId,
@@ -212,7 +239,8 @@ public sealed record ExecuteQueryRequest(
     int Page = 1,
     int? PageSize = null,
     string? SortColumn = null,
-    string? SortDirection = null
+    string? SortDirection = null,
+    string? SessionId = null
 );
 
 public sealed record QueryResultSet(
@@ -242,7 +270,8 @@ public sealed record ExecuteQueryResponse(
     string? SortColumn = null,
     string? SortDirection = null,
     bool CanPageAndSort = false,
-    CredentialKind? UnreadableCredential = null
+    CredentialKind? UnreadableCredential = null,
+    SessionStatus? Session = null
 );
 
 public enum CredentialKind { DatabasePassword, SshPassword, SshKeyPassphrase, AiApiKey }

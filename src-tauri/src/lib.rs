@@ -192,8 +192,17 @@ fn build_app_menu<R: tauri::Runtime>(
         .separator()
         .item(&reset_layout)
         .separator()
-        .fullscreen()
-        .build()?;
+        .fullscreen();
+    #[cfg(debug_assertions)]
+    let view_menu = if tauri::is_dev() {
+        let devtools = MenuItemBuilder::with_id("view-devtools", "Open Developer Tools")
+            .accelerator("F12")
+            .build(app)?;
+        view_menu.separator().item(&devtools)
+    } else {
+        view_menu
+    };
+    let view_menu = view_menu.build()?;
 
     let run_query = MenuItemBuilder::with_id("query-run", "Run Query").build(app)?;
     let cancel_query = MenuItemBuilder::with_id("query-cancel", "Cancel Running Query").build(app)?;
@@ -254,7 +263,10 @@ fn build_app_menu<R: tauri::Runtime>(
 }
 
 pub fn run() {
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    for window in &mut context.config_mut().app.windows {
+        window.devtools = Some(cfg!(debug_assertions) && tauri::is_dev());
+    }
     let updater_enabled = has_valid_updater_config(context.config().plugins.0.get("updater"));
 
     let mut builder = tauri::Builder::default()
@@ -333,6 +345,13 @@ pub fn run() {
             Ok(())
         })
         .on_menu_event(|app, event| {
+            #[cfg(debug_assertions)]
+            if tauri::is_dev() && event.id().as_ref() == "view-devtools" {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.open_devtools();
+                }
+                return;
+            }
             let _ = app.emit("menu-action", event.id().as_ref());
         })
         .invoke_handler(tauri::generate_handler![

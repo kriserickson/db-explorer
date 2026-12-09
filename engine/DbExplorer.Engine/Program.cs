@@ -62,6 +62,7 @@ builder.Services.AddSingleton<IDatabaseProvider, PostgresProvider>();
 builder.Services.AddSingleton<IDatabaseProvider, MySqlProvider>();
 builder.Services.AddSingleton<IDatabaseProvider, FirebirdProvider>();
 builder.Services.AddSingleton<ProviderRegistry>();
+builder.Services.AddSingleton<DatabaseSessionManager>();
 builder.Services.AddSingleton<QueryExecutionService>();
 builder.Services.AddHttpClient("ai");
 builder.Services.AddSingleton<AiAssistantService>();
@@ -228,11 +229,23 @@ api.MapGet("/projects/{projectId}/connections/{connectionId}/databases", (string
 api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, string? database, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct, database));
 
-// Query Execution, Cancellation & History
+// Query Execution, Persistent Sessions, Cancellation & History
 api.MapPost("/queries/execute", (ExecuteQueryRequest req, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.ExecuteAsync(req, ct));
 api.MapPost("/queries/{queryId}/cancel", (string queryId, QueryExecutionService qsvc)
     => Results.Ok(new { cancelled = qsvc.CancelQuery(queryId) }));
+api.MapGet("/sessions/{sessionId}", (string sessionId, QueryExecutionService qsvc) =>
+{
+    var status = qsvc.GetSessionStatus(sessionId);
+    return status is null ? Results.NotFound() : Results.Ok(status);
+});
+api.MapPost("/sessions/{sessionId}/transaction", (string sessionId, SessionTransactionRequest req, QueryExecutionService qsvc, CancellationToken ct)
+    => qsvc.ExecuteSessionTransactionAsync(sessionId, req, ct));
+api.MapDelete("/sessions/{sessionId}", async (string sessionId, QueryExecutionService qsvc) =>
+{
+    var closed = await qsvc.CloseSessionAsync(sessionId);
+    return Results.Ok(new { closed });
+});
 api.MapGet("/projects/{projectId}/query-runs", (string projectId, int? limit, AppDatabase db)
     => Results.Ok(db.ListQueryRuns(projectId, limit ?? 100)));
 

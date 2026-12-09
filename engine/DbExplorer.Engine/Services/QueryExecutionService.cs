@@ -16,6 +16,7 @@ public sealed partial class QueryExecutionService
     private readonly ProviderRegistry _providers;
     private readonly SshTunnelManager _tunnels;
     private readonly GridEditEngine _gridEdit;
+    private readonly DatabaseSessionManager _sessions;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeQueries = new();
 
     public QueryExecutionService(
@@ -23,13 +24,47 @@ public sealed partial class QueryExecutionService
         AppDatabase appDb,
         ProviderRegistry providers,
         SshTunnelManager tunnels,
-        GridEditEngine gridEdit)
+        GridEditEngine gridEdit,
+        DatabaseSessionManager? sessions = null)
     {
         _projects = projects;
         _appDb = appDb;
         _providers = providers;
         _tunnels = tunnels;
         _gridEdit = gridEdit;
+        _sessions = sessions ?? new DatabaseSessionManager();
+    }
+
+    public SessionStatus? GetSessionStatus(string sessionId) => _sessions.TryGetStatus(sessionId);
+
+    public Task<bool> CloseSessionAsync(string sessionId) => _sessions.CloseSessionAsync(sessionId);
+
+    public async Task<SessionTransactionResponse> ExecuteSessionTransactionAsync(
+        string sessionId,
+        SessionTransactionRequest req,
+        CancellationToken ct)
+    {
+        var project = _projects.GetProject(req.ProjectId);
+        var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
+            ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
+
+        var session = await _sessions.GetOrOpenAsync(sessionId, project, config, req.Database, OpenConnectionAsync, ct);
+        await session.Gate.WaitAsync(ct);
+        try
+        {
+            var status = await _sessions.ExecuteTransactionActionAsync(session, req.Action, req.AutoCommit, ct);
+            return new SessionTransactionResponse(status);
+        }
+        catch (Exception ex)
+        {
+            await _sessions.InvalidateBrokenSessionAsync(session);
+            var fallbackStatus = await _sessions.InspectStateAsync(session, CancellationToken.None);
+            return new SessionTransactionResponse(fallbackStatus, ex.Message);
+        }
+        finally
+        {
+            session.Gate.Release();
+        }
     }
 
     public bool SupportsDatabaseEnforcedReadOnly(DatabaseKind kind)
@@ -304,60 +339,94 @@ public sealed partial class QueryExecutionService
         _activeQueries[queryId] = linkedCts;
         var sw = Stopwatch.StartNew();
 
+        DatabaseSession? persistentSession = null;
+        var sessionLockHeld = false;
+        DbConnection? ephemeralConn = null;
+        TunnelLease? ephemeralTunnel = null;
+
         try
         {
             var cachedSchema = _appDb.GetCachedSchema(config.Id, effectiveDb);
-            var (conn, provider, tunnel) = await OpenConnectionAsync(project, config, linkedCts.Token, req.Database);
-            using (tunnel)
-            await using (conn)
+            DbConnection conn;
+            IDatabaseProvider provider;
+
+            if (!string.IsNullOrWhiteSpace(req.SessionId))
             {
-                if (cachedSchema is null)
+                persistentSession = await _sessions.GetOrOpenAsync(
+                    req.SessionId,
+                    project,
+                    config,
+                    req.Database,
+                    OpenConnectionAsync,
+                    linkedCts.Token);
+                await persistentSession.Gate.WaitAsync(linkedCts.Token);
+                sessionLockHeld = true;
+                conn = persistentSession.Connection;
+                provider = persistentSession.Provider;
+            }
+            else
+            {
+                var opened = await OpenConnectionAsync(project, config, linkedCts.Token, req.Database);
+                ephemeralConn = opened.Connection;
+                ephemeralTunnel = opened.Tunnel;
+                conn = opened.Connection;
+                provider = opened.Provider;
+            }
+
+            if (cachedSchema is null && persistentSession?.InTransaction != true)
+            {
+                try
                 {
-                    try
-                    {
-                        cachedSchema = await provider.IntrospectSchemaAsync(conn, config, linkedCts.Token);
-                        _appDb.SaveSchemaCache(cachedSchema, effectiveDb ?? cachedSchema.DatabaseName);
-                    }
-                    catch { /* Schema cache warm-up is best-effort */ }
+                    cachedSchema = await provider.IntrospectSchemaAsync(conn, config, linkedCts.Token);
+                    _appDb.SaveSchemaCache(cachedSchema, effectiveDb ?? cachedSchema.DatabaseName);
                 }
+                catch { /* Schema cache warm-up is best-effort */ }
+            }
 
-                var batches = config.Kind == DatabaseKind.SqlServer
-                    ? SplitSqlServerGoBatches(req.Sql)
-                    : [req.Sql];
+            var batches = config.Kind == DatabaseKind.SqlServer
+                ? SplitSqlServerGoBatches(req.Sql)
+                : [req.Sql];
 
-                var nonEmptyBatches = batches.Select(b => b.Trim()).Where(b => !string.IsNullOrEmpty(b)).ToList();
-                var resultSets = new List<QueryResultSet>();
-                var totalRows = 0;
-                var totalAffected = 0;
+            var nonEmptyBatches = batches.Select(b => b.Trim()).Where(b => !string.IsNullOrEmpty(b)).ToList();
+            var resultSets = new List<QueryResultSet>();
+            var totalRows = 0;
+            var totalAffected = 0;
 
-                var normalizedSortCol = string.IsNullOrWhiteSpace(req.SortColumn) ? null : req.SortColumn.Trim();
-                var normalizedSortDir = normalizedSortCol is null
-                    ? null
-                    : string.Equals(req.SortDirection, "desc", StringComparison.OrdinalIgnoreCase) ? "desc" : "asc";
-                var serverPagingRequested =
-                    req.PageSize.HasValue || req.Page > 1 || normalizedSortCol is not null;
-                var isSingleReadOnlySelect =
-                    nonEmptyBatches.Count == 1 && IsSingleReadOnlySelect(nonEmptyBatches[0]);
-                var applyServerPaging = serverPagingRequested && isSingleReadOnlySelect;
+            var normalizedSortCol = string.IsNullOrWhiteSpace(req.SortColumn) ? null : req.SortColumn.Trim();
+            var normalizedSortDir = normalizedSortCol is null
+                ? null
+                : string.Equals(req.SortDirection, "desc", StringComparison.OrdinalIgnoreCase) ? "desc" : "asc";
+            var serverPagingRequested =
+                req.PageSize.HasValue || req.Page > 1 || normalizedSortCol is not null;
+            var isSingleReadOnlySelect =
+                nonEmptyBatches.Count == 1 && IsSingleReadOnlySelect(nonEmptyBatches[0], config.Kind);
+            var applyServerPaging = serverPagingRequested && isSingleReadOnlySelect;
 
-                var effectivePage = applyServerPaging ? Math.Max(1, req.Page) : 1;
-                var effectivePageSize = applyServerPaging
-                    ? Math.Clamp(req.PageSize ?? 100, 1, 10_000)
-                    : Math.Clamp(req.MaxRows, 1, 50_000);
-                var serverPagingApplied = false;
+            var effectivePage = applyServerPaging ? Math.Max(1, req.Page) : 1;
+            var effectivePageSize = applyServerPaging
+                ? Math.Clamp(req.PageSize ?? 100, 1, 10_000)
+                : Math.Clamp(req.MaxRows, 1, 50_000);
+            var serverPagingApplied = false;
 
-                foreach (var trimmedBatch in nonEmptyBatches)
+            foreach (var trimmedBatch in nonEmptyBatches)
+            {
+                var batchStatements = SplitTopLevelStatements(trimmedBatch, config.Kind);
+                var commandsToRun = config.Kind == DatabaseKind.Firebird && batchStatements.Count > 1
+                    ? batchStatements
+                    : [trimmedBatch];
+
+                foreach (var commandSql in commandsToRun)
                 {
-                    var batchStatements = SplitTopLevelStatements(trimmedBatch);
-                    var isSingleStatement = batchStatements.Count == 1;
-                    var sqlToExecute = trimmedBatch;
+                    var cmdStatements = commandsToRun.Count > 1 ? [commandSql] : batchStatements;
+                    var isSingleStatement = cmdStatements.Count == 1;
+                    var sqlToExecute = commandSql;
                     var batchMaxRows = Math.Clamp(req.MaxRows, 1, 50_000);
 
                     if (applyServerPaging && isSingleStatement)
                     {
-                        var tieBreakers = ResolveStableOrderColumns(batchStatements[0], cachedSchema);
+                        var tieBreakers = ResolveStableOrderColumns(cmdStatements[0], cachedSchema, config.Kind);
                         var rewrite = TryBuildPagedSortedSql(
-                            batchStatements[0],
+                            cmdStatements[0],
                             config.Kind,
                             provider,
                             (long)(effectivePage - 1) * effectivePageSize,
@@ -375,6 +444,10 @@ public sealed partial class QueryExecutionService
                     }
 
                     await using var cmd = conn.CreateCommand();
+                    if (persistentSession?.ManagedTransaction is not null)
+                    {
+                        cmd.Transaction = persistentSession.ManagedTransaction;
+                    }
                     cmd.CommandText = sqlToExecute;
                     cmd.CommandTimeout = 60;
 
@@ -406,7 +479,7 @@ public sealed partial class QueryExecutionService
 
                         var idx = resultSets.Count;
                         var editability = _gridEdit.AnalyzeEditability(
-                            isSingleStatement ? batchStatements[0] : trimmedBatch,
+                            isSingleStatement ? cmdStatements[0] : commandSql,
                             columns,
                             cachedSchema,
                             config.Kind,
@@ -425,54 +498,77 @@ public sealed partial class QueryExecutionService
                     }
                     while (await reader.NextResultAsync(linkedCts.Token));
 
-                    // Read RecordsAffected once per batch after draining all result sets (avoids double-counting cumulative counts)
+                    // Read RecordsAffected once per command after draining all result sets (avoids double-counting cumulative counts)
                     if (reader.RecordsAffected > 0)
                     {
                         totalAffected += reader.RecordsAffected;
                     }
                 }
-
-                sw.Stop();
-                var safeToRefresh = isSingleReadOnlySelect && resultSets.Count == 1;
-
-                var primary = resultSets.FirstOrDefault() ?? new QueryResultSet(
-                    0,
-                    "Result 1",
-                    [],
-                    [],
-                    totalAffected,
-                    false,
-                    new EditabilityReport(false, "Statement executed with no result set.", null, null, [], [])
-                );
-
-                _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, effectiveDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, totalRows, null);
-
-                var canPageAndSort = serverPagingApplied && resultSets.Count == 1;
-
-                return new ExecuteQueryResponse(
-                    queryId,
-                    primary.Columns,
-                    primary.Rows,
-                    totalAffected,
-                    sw.ElapsedMilliseconds,
-                    primary.Truncated,
-                    primary.Editability,
-                    null,
-                    resultSets,
-                    safeToRefresh,
-                    canPageAndSort ? effectivePage : 1,
-                    effectivePageSize,
-                    canPageAndSort && primary.Truncated,
-                    canPageAndSort ? normalizedSortCol : null,
-                    canPageAndSort ? normalizedSortDir : null,
-                    canPageAndSort
-                );
             }
+
+            SessionStatus? sessionStatus = null;
+            if (persistentSession is not null)
+            {
+                persistentSession.TrackedInTransaction = SqlDialectLexer.UpdateTrackedTransactionState(
+                    req.Sql,
+                    config.Kind,
+                    persistentSession.TrackedInTransaction,
+                    persistentSession.AutoCommit);
+                sessionStatus = await _sessions.InspectStateAsync(persistentSession, CancellationToken.None);
+            }
+
+            sw.Stop();
+            var safeToRefresh = isSingleReadOnlySelect && resultSets.Count == 1;
+
+            var primary = resultSets.FirstOrDefault() ?? new QueryResultSet(
+                0,
+                "Result 1",
+                [],
+                [],
+                totalAffected,
+                false,
+                new EditabilityReport(false, "Statement executed with no result set.", null, null, [], [])
+            );
+
+            var recordedDb = sessionStatus?.Database ?? effectiveDb;
+            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, recordedDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, totalRows, null);
+
+            var canPageAndSort = serverPagingApplied && resultSets.Count == 1;
+
+            return new ExecuteQueryResponse(
+                queryId,
+                primary.Columns,
+                primary.Rows,
+                totalAffected,
+                sw.ElapsedMilliseconds,
+                primary.Truncated,
+                primary.Editability,
+                null,
+                resultSets,
+                safeToRefresh,
+                canPageAndSort ? effectivePage : 1,
+                effectivePageSize,
+                canPageAndSort && primary.Truncated,
+                canPageAndSort ? normalizedSortCol : null,
+                canPageAndSort ? normalizedSortDir : null,
+                canPageAndSort,
+                Session: sessionStatus
+            );
         }
         catch (Exception ex)
         {
             sw.Stop();
-            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, effectiveDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, 0, ex.Message);
+            SessionStatus? errorSessionStatus = null;
+            if (persistentSession is not null && sessionLockHeld)
+            {
+                try
+                {
+                    errorSessionStatus = await _sessions.InspectStateAsync(persistentSession, CancellationToken.None);
+                }
+                catch { }
+            }
+            var recordedDb = errorSessionStatus?.Database ?? effectiveDb;
+            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, recordedDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, 0, ex.Message);
             return new ExecuteQueryResponse(
                 queryId,
                 [],
@@ -482,12 +578,32 @@ public sealed partial class QueryExecutionService
                 false,
                 new EditabilityReport(false, ex.Message, null, null, [], []),
                 ex.Message,
-                UnreadableCredential: (ex as UnreadableCredentialException)?.Kind
+                null,
+                false,
+                UnreadableCredential: (ex as UnreadableCredentialException)?.Kind,
+                Session: errorSessionStatus
             );
         }
         finally
         {
             _activeQueries.TryRemove(queryId, out _);
+            var brokenSession = persistentSession is not null &&
+                persistentSession.Connection.State != System.Data.ConnectionState.Open
+                ? persistentSession
+                : null;
+            if (sessionLockHeld && persistentSession is not null)
+            {
+                persistentSession.Gate.Release();
+            }
+            if (brokenSession is not null)
+            {
+                await _sessions.InvalidateBrokenSessionAsync(brokenSession);
+            }
+            if (ephemeralConn is not null)
+            {
+                await ephemeralConn.DisposeAsync();
+            }
+            ephemeralTunnel?.Dispose();
         }
     }
 
@@ -669,105 +785,15 @@ public sealed partial class QueryExecutionService
         return false;
     }
 
-    public static List<string> SplitTopLevelStatements(string sql)
+    public static List<string> SplitTopLevelStatements(string sql, DatabaseKind kind = DatabaseKind.Sqlite)
+        => SqlDialectLexer.SplitTopLevelStatements(sql, kind);
+
+    public static bool IsSingleReadOnlySelect(string batchSql, DatabaseKind kind = DatabaseKind.Sqlite)
     {
-        var statements = new List<string>();
-        var current = new StringBuilder();
-        var inSingleQuote = false;
-        var inDoubleQuote = false;
-        var inBracket = false;
-        var inBacktick = false;
-        var inLineComment = false;
-        var blockCommentDepth = 0;
-
-        for (var i = 0; i < sql.Length; i++)
-        {
-            var ch = sql[i];
-            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
-
-            if (inLineComment)
-            {
-                current.Append(ch);
-                if (ch == '\n') inLineComment = false;
-                continue;
-            }
-
-            if (blockCommentDepth > 0)
-            {
-                current.Append(ch);
-                if (ch == '/' && next == '*') { current.Append(next); blockCommentDepth++; i++; }
-                else if (ch == '*' && next == '/') { current.Append(next); blockCommentDepth--; i++; }
-                continue;
-            }
-
-            if (inSingleQuote)
-            {
-                current.Append(ch);
-                if (ch == '\'' && next == '\'') { current.Append(next); i++; }
-                else if (ch == '\'') inSingleQuote = false;
-                continue;
-            }
-
-            if (inDoubleQuote)
-            {
-                current.Append(ch);
-                if (ch == '"' && next == '"') { current.Append(next); i++; }
-                else if (ch == '"') inDoubleQuote = false;
-                continue;
-            }
-
-            if (inBracket)
-            {
-                current.Append(ch);
-                if (ch == ']' && next == ']') { current.Append(next); i++; }
-                else if (ch == ']') inBracket = false;
-                continue;
-            }
-
-            if (inBacktick)
-            {
-                current.Append(ch);
-                if (ch == '`' && next == '`') { current.Append(next); i++; }
-                else if (ch == '`') inBacktick = false;
-                continue;
-            }
-
-            if (ch == '-' && next == '-') { inLineComment = true; current.Append(ch); continue; }
-            if (ch == '/' && next == '*') { blockCommentDepth++; current.Append(ch); current.Append(next); i++; continue; }
-            if (ch == '\'') { inSingleQuote = true; current.Append(ch); continue; }
-            if (ch == '"') { inDoubleQuote = true; current.Append(ch); continue; }
-            if (ch == '[') { inBracket = true; current.Append(ch); continue; }
-            if (ch == '`') { inBacktick = true; current.Append(ch); continue; }
-
-            if (ch == ';')
-            {
-                var trimmed = current.ToString().Trim();
-                if (!string.IsNullOrEmpty(trimmed) && !IsCommentsOnly(trimmed))
-                {
-                    statements.Add(trimmed);
-                }
-                current.Clear();
-                continue;
-            }
-
-            current.Append(ch);
-        }
-
-        var tail = current.ToString().Trim();
-        if (!string.IsNullOrEmpty(tail) && !IsCommentsOnly(tail))
-        {
-            statements.Add(tail);
-        }
-
-        return statements;
-    }
-
-    public static bool IsSingleReadOnlySelect(string batchSql)
-    {
-        var statements = SplitTopLevelStatements(batchSql);
+        var statements = SplitTopLevelStatements(batchSql, kind);
         if (statements.Count != 1) return false;
 
-        var stripped = StripCommentsAndLiterals(statements[0]).TrimStart();
+        var stripped = SqlDialectLexer.StripCommentsAndLiterals(statements[0], kind).TrimStart();
         var startsWithSelect = stripped.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) &&
             (stripped.Length == 6 || !char.IsLetterOrDigit(stripped[6]) && stripped[6] != '_');
         var startsWithCte = stripped.StartsWith("WITH", StringComparison.OrdinalIgnoreCase) &&
@@ -777,8 +803,6 @@ public sealed partial class QueryExecutionService
 
         return !WriteOrDdlKeywordRegex().IsMatch(stripped);
     }
-
-    private sealed record TopLevelSqlToken(string Text, int StartIndex, int EndIndex);
 
     public sealed record PagedSqlRewriteResult(string Sql, bool Applied);
 
@@ -809,7 +833,7 @@ public sealed partial class QueryExecutionService
         IReadOnlyList<string>? tieBreakerColumns = null)
     {
         var clean = sql.Trim().TrimEnd(';').Trim();
-        var tokens = TokenizeTopLevelWords(clean);
+        var tokens = SqlDialectLexer.TokenizeTopLevelWords(clean, kind);
 
         var hasSort = !string.IsNullOrWhiteSpace(sortColumn);
         var dir = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";
@@ -870,7 +894,7 @@ public sealed partial class QueryExecutionService
             {
                 var withoutOrder = lastOrderByIndex >= 0 ? clean[..lastOrderByIndex].TrimEnd() : clean;
                 var orderExpr = BuildOrderByExpression(provider, quotedSortCol!, dir, extraTieBreakers);
-                baseSql = AppendClause(withoutOrder, $"ORDER BY {orderExpr}");
+                baseSql = AppendClause(withoutOrder, $"ORDER BY {orderExpr}", kind);
                 hasOrderBy = true;
             }
             else if (lastOrderByIndex >= 0)
@@ -878,7 +902,7 @@ public sealed partial class QueryExecutionService
                 baseSql = clean;
                 if (extraTieBreakers.Count > 0)
                 {
-                    var orderTailTokens = TokenizeTopLevelWords(clean[lastOrderByIndex..])
+                    var orderTailTokens = SqlDialectLexer.TokenizeTopLevelWords(clean[lastOrderByIndex..], kind)
                         .Select(tok => tok.Text)
                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var missingTieBreakers = extraTieBreakers
@@ -887,7 +911,7 @@ public sealed partial class QueryExecutionService
                     if (missingTieBreakers.Count > 0)
                     {
                         var extraExpr = string.Join(", ", missingTieBreakers.Select(tb => $"{provider.QuoteIdentifier(tb)} ASC"));
-                        baseSql = AppendClause(baseSql, $", {extraExpr}");
+                        baseSql = AppendClause(baseSql, $", {extraExpr}", kind);
                     }
                 }
                 hasOrderBy = true;
@@ -895,7 +919,7 @@ public sealed partial class QueryExecutionService
             else if (extraTieBreakers.Count > 0)
             {
                 var orderExpr = string.Join(", ", extraTieBreakers.Select(tb => $"{provider.QuoteIdentifier(tb)} ASC"));
-                baseSql = AppendClause(clean, $"ORDER BY {orderExpr}");
+                baseSql = AppendClause(clean, $"ORDER BY {orderExpr}", kind);
                 hasOrderBy = true;
             }
             else
@@ -919,7 +943,7 @@ public sealed partial class QueryExecutionService
                 if (hasSort)
                 {
                     var withoutOrder = lastOrderByIndex >= 0 ? clean[..lastOrderByIndex].TrimEnd() : clean;
-                    baseSql = AppendClause(withoutOrder, $"ORDER BY {quotedSortCol} {dir}");
+                    baseSql = AppendClause(withoutOrder, $"ORDER BY {quotedSortCol} {dir}", kind);
                 }
                 else
                 {
@@ -934,7 +958,7 @@ public sealed partial class QueryExecutionService
             if (hasSort || lastOrderByIndex >= 0)
             {
                 var baseSql = hasSort
-                    ? AppendClause(lastOrderByIndex >= 0 ? clean[..lastOrderByIndex].TrimEnd() : clean, $"ORDER BY {quotedSortCol} {dir}")
+                    ? AppendClause(lastOrderByIndex >= 0 ? clean[..lastOrderByIndex].TrimEnd() : clean, $"ORDER BY {quotedSortCol} {dir}", kind)
                     : clean;
                 return new PagedSqlRewriteResult(
                     AppendDialectPaging(baseSql, kind, offset, fetchCount, hasOrderBy: true),
@@ -962,14 +986,14 @@ public sealed partial class QueryExecutionService
             return new PagedSqlRewriteResult(clean, Applied: false);
         }
 
-        var wrapped = EndsInLineComment(innerSql)
+        var wrapped = SqlDialectLexer.EndsInLineComment(innerSql, kind)
             ? $"SELECT * FROM ({innerSql}\n) _dbexp_page"
             : $"SELECT * FROM ({innerSql}) _dbexp_page";
 
         if (hasSort)
         {
             var orderExpr = BuildOrderByExpression(provider, quotedSortCol!, dir, extraTieBreakers);
-            wrapped = AppendClause(wrapped, $"ORDER BY {orderExpr}");
+            wrapped = AppendClause(wrapped, $"ORDER BY {orderExpr}", kind);
             return new PagedSqlRewriteResult(
                 AppendDialectPaging(wrapped, kind, offset, fetchCount, hasOrderBy: true),
                 Applied: true);
@@ -978,7 +1002,7 @@ public sealed partial class QueryExecutionService
         if (extraTieBreakers.Count > 0)
         {
             var orderExpr = string.Join(", ", extraTieBreakers.Select(tb => $"{provider.QuoteIdentifier(tb)} ASC"));
-            wrapped = AppendClause(wrapped, $"ORDER BY {orderExpr}");
+            wrapped = AppendClause(wrapped, $"ORDER BY {orderExpr}", kind);
             return new PagedSqlRewriteResult(
                 AppendDialectPaging(wrapped, kind, offset, fetchCount, hasOrderBy: true),
                 Applied: true);
@@ -1003,8 +1027,8 @@ public sealed partial class QueryExecutionService
         return $"{quotedPrimaryColumn} {direction}, {extra}";
     }
 
-    private static string AppendClause(string sql, string clause)
-        => EndsInLineComment(sql) ? $"{sql}\n{clause}" : $"{sql} {clause}";
+    private static string AppendClause(string sql, string clause, DatabaseKind kind = DatabaseKind.Sqlite)
+        => SqlDialectLexer.EndsInLineComment(sql, kind) ? $"{sql}\n{clause}" : $"{sql} {clause}";
 
     private static string AppendDialectPaging(string sql, DatabaseKind kind, long offset, int fetchCount, bool hasOrderBy)
     {
@@ -1016,44 +1040,7 @@ public sealed partial class QueryExecutionService
             DatabaseKind.Firebird => $"ROWS {offset + 1} TO {offset + fetchCount}",
             _ => $"LIMIT {fetchCount} OFFSET {offset}"
         };
-        return AppendClause(sql, pagingClause);
-    }
-
-    private static bool EndsInLineComment(string sql)
-    {
-        var inSingle = false;
-        var inDouble = false;
-        var inBacktick = false;
-        var inBracket = false;
-        var inLineComment = false;
-        var blockDepth = 0;
-
-        for (var i = 0; i < sql.Length; i++)
-        {
-            var ch = sql[i];
-            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
-
-            if (inLineComment) { if (ch == '\n') inLineComment = false; continue; }
-            if (blockDepth > 0)
-            {
-                if (ch == '/' && next == '*') { blockDepth++; i++; }
-                else if (ch == '*' && next == '/') { blockDepth--; i++; }
-                continue;
-            }
-            if (inSingle) { if (ch == '\'' && next == '\'') { i++; } else if (ch == '\'') inSingle = false; continue; }
-            if (inDouble) { if (ch == '"' && next == '"') { i++; } else if (ch == '"') inDouble = false; continue; }
-            if (inBacktick) { if (ch == '`' && next == '`') { i++; } else if (ch == '`') inBacktick = false; continue; }
-            if (inBracket) { if (ch == ']' && next == ']') { i++; } else if (ch == ']') inBracket = false; continue; }
-
-            if (ch == '-' && next == '-') { inLineComment = true; i++; continue; }
-            if (ch == '/' && next == '*') { blockDepth++; i++; continue; }
-            if (ch == '\'') { inSingle = true; continue; }
-            if (ch == '"') { inDouble = true; continue; }
-            if (ch == '`') { inBacktick = true; continue; }
-            if (ch == '[') { inBracket = true; continue; }
-        }
-
-        return inLineComment;
+        return AppendClause(sql, pagingClause, kind);
     }
 
     /// <summary>
@@ -1064,7 +1051,7 @@ public sealed partial class QueryExecutionService
     public static bool CanWrapInSqlServerDerivedTable(string sql)
     {
         var clean = sql.Trim().TrimEnd(';').Trim();
-        var tokens = TokenizeTopLevelWords(clean);
+        var tokens = SqlDialectLexer.TokenizeTopLevelWords(clean, DatabaseKind.SqlServer);
         if (tokens.Count == 0 || !tokens[0].Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -1080,7 +1067,7 @@ public sealed partial class QueryExecutionService
         var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var rawItem in items)
         {
-            var item = StripComments(rawItem).Trim();
+            var item = StripComments(rawItem, DatabaseKind.SqlServer).Trim();
             if (string.IsNullOrEmpty(item)) return false;
 
             if (item == "*" || item.EndsWith(".*", StringComparison.Ordinal))
@@ -1101,12 +1088,12 @@ public sealed partial class QueryExecutionService
     /// Resolves primary key column(s) from the cached schema for a simple single-table SELECT
     /// so offset pagination uses a deterministic order and breaks ties on duplicate sort values.
     /// </summary>
-    public static List<string> ResolveStableOrderColumns(string sql, DatabaseSchemaResponse? cachedSchema)
+    public static List<string> ResolveStableOrderColumns(string sql, DatabaseSchemaResponse? cachedSchema, DatabaseKind kind = DatabaseKind.Sqlite)
     {
         if (cachedSchema is null || cachedSchema.Objects.Count == 0) return [];
 
         var clean = sql.Trim().TrimEnd(';').Trim();
-        var tokens = TokenizeTopLevelWords(clean);
+        var tokens = SqlDialectLexer.TokenizeTopLevelWords(clean, kind);
         if (tokens.Count == 0 || !tokens[0].Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
         {
             return [];
@@ -1142,7 +1129,7 @@ public sealed partial class QueryExecutionService
             return [];
         }
 
-        var (targetSchema, targetTable) = ExtractSingleFromTable(clean, tokens[fromTokenIdx].EndIndex);
+        var (targetSchema, targetTable) = ExtractSingleFromTable(clean, tokens[fromTokenIdx].EndIndex, kind);
         if (string.IsNullOrWhiteSpace(targetTable)) return [];
 
         var schemaTable = cachedSchema.Objects.FirstOrDefault(o =>
@@ -1168,7 +1155,7 @@ public sealed partial class QueryExecutionService
         var projectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var rawItem in items)
         {
-            var item = StripComments(rawItem).Trim();
+            var item = StripComments(rawItem, kind).Trim();
             if (item == "*" || item.EndsWith(".*", StringComparison.Ordinal))
             {
                 hasWildcard = true;
@@ -1378,9 +1365,9 @@ public sealed partial class QueryExecutionService
         return SplitTopLevelCommaItems(sql[fromEnd..clauseEnd]).Count > 1;
     }
 
-    private static (string? Schema, string? Table) ExtractSingleFromTable(string sql, int afterFromPos)
+    private static (string? Schema, string? Table) ExtractSingleFromTable(string sql, int afterFromPos, DatabaseKind kind = DatabaseKind.Sqlite)
     {
-        var rest = StripComments(sql[afterFromPos..]).TrimStart();
+        var rest = StripComments(sql[afterFromPos..], kind).TrimStart();
         if (string.IsNullOrEmpty(rest) || rest[0] == '(') return (null, null);
 
         var match = FromTableIdentifierRegex().Match(rest);
@@ -1416,111 +1403,8 @@ public sealed partial class QueryExecutionService
         return s;
     }
 
-    private static string StripComments(string sql)
-    {
-        var withoutBlock = BlockCommentRegex().Replace(sql, " ");
-        return LineCommentRegex().Replace(withoutBlock, " ");
-    }
-
-    private static List<TopLevelSqlToken> TokenizeTopLevelWords(string sql)
-    {
-        var tokens = new List<TopLevelSqlToken>();
-        var depth = 0;
-        var inSingle = false;
-        var inDouble = false;
-        var inBacktick = false;
-        var inBracket = false;
-        var inLineComment = false;
-        var blockDepth = 0;
-
-        for (var i = 0; i < sql.Length; i++)
-        {
-            var ch = sql[i];
-            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
-
-            if (inLineComment) { if (ch == '\n') inLineComment = false; continue; }
-            if (blockDepth > 0)
-            {
-                if (ch == '/' && next == '*') { blockDepth++; i++; }
-                else if (ch == '*' && next == '/') { blockDepth--; i++; }
-                continue;
-            }
-            if (inSingle) { if (ch == '\'' && next == '\'') { i++; } else if (ch == '\'') inSingle = false; continue; }
-            if (inDouble) { if (ch == '"' && next == '"') { i++; } else if (ch == '"') inDouble = false; continue; }
-            if (inBacktick) { if (ch == '`' && next == '`') { i++; } else if (ch == '`') inBacktick = false; continue; }
-            if (inBracket) { if (ch == ']' && next == ']') { i++; } else if (ch == ']') inBracket = false; continue; }
-
-            if (ch == '-' && next == '-') { inLineComment = true; i++; continue; }
-            if (ch == '/' && next == '*') { blockDepth++; i++; continue; }
-            if (ch == '\'') { inSingle = true; continue; }
-            if (ch == '"') { inDouble = true; continue; }
-            if (ch == '`') { inBacktick = true; continue; }
-            if (ch == '[') { inBracket = true; continue; }
-
-            if (ch == '(') { depth++; continue; }
-            if (ch == ')') { depth = Math.Max(0, depth - 1); continue; }
-
-            if (depth == 0 && (char.IsLetter(ch) || ch == '_'))
-            {
-                var start = i;
-                while (i + 1 < sql.Length && (char.IsLetterOrDigit(sql[i + 1]) || sql[i + 1] == '_'))
-                {
-                    i++;
-                }
-                tokens.Add(new TopLevelSqlToken(sql[start..(i + 1)], start, i + 1));
-            }
-        }
-
-        return tokens;
-    }
-
-    private static bool IsCommentsOnly(string sql)
-    {
-        var withoutBlock = BlockCommentRegex().Replace(sql, " ");
-        var withoutLine = LineCommentRegex().Replace(withoutBlock, " ");
-        return string.IsNullOrWhiteSpace(withoutLine);
-    }
-
-    private static string StripCommentsAndLiterals(string sql)
-    {
-        var sb = new StringBuilder(sql.Length);
-        var inSingle = false;
-        var inLine = false;
-        var blockDepth = 0;
-
-        for (var i = 0; i < sql.Length; i++)
-        {
-            var ch = sql[i];
-            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
-
-            if (inLine) { if (ch == '\n') { inLine = false; sb.Append(' '); } continue; }
-            if (blockDepth > 0)
-            {
-                if (ch == '/' && next == '*') { blockDepth++; i++; }
-                else if (ch == '*' && next == '/') { blockDepth--; i++; sb.Append(' '); }
-                continue;
-            }
-            if (inSingle)
-            {
-                if (ch == '\'' && next == '\'') { i++; continue; }
-                if (ch == '\'') { inSingle = false; sb.Append(' '); }
-                continue;
-            }
-
-            if (ch == '-' && next == '-') { inLine = true; i++; continue; }
-            if (ch == '/' && next == '*') { blockDepth++; i++; continue; }
-            if (ch == '\'') { inSingle = true; continue; }
-            sb.Append(ch);
-        }
-
-        return sb.ToString();
-    }
-
-    [GeneratedRegex(@"/\*[\s\S]*?\*/")]
-    private static partial Regex BlockCommentRegex();
-
-    [GeneratedRegex(@"--[^\r\n]*")]
-    private static partial Regex LineCommentRegex();
+    private static string StripComments(string sql, DatabaseKind kind = DatabaseKind.Sqlite)
+        => SqlDialectLexer.StripComments(sql, kind);
 
     [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|EXEC|EXECUTE|CALL|INTO)\b", RegexOptions.IgnoreCase)]
     private static partial Regex WriteOrDdlKeywordRegex();

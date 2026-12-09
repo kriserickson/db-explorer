@@ -10,7 +10,7 @@ import { ResultsGrid } from './components/ResultsGrid';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { SplitHandle } from './components/SplitPane';
-import { SqlEditorPane } from './components/SqlEditorPane';
+import { SqlEditorPane, type SqlEditorPaneHandle } from './components/SqlEditorPane';
 import { SshProfileModal } from './components/SshProfileModal';
 import { TopBar } from './components/TopBar';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
@@ -40,6 +40,7 @@ export function App() {
   const [updatingApp, setUpdatingApp] = useState(false);
 
   const lastActionRef = useRef<{ id: string; at: number } | null>(null);
+  const sqlEditorRef = useRef<SqlEditorPaneHandle>(null);
 
   const resetPaneSizes = useCallback(() => {
     setSidebarWidth(290);
@@ -98,7 +99,7 @@ export function App() {
           resetPaneSizes();
           break;
         case 'query-run':
-          void st.runActiveQuery();
+          sqlEditorRef.current?.runQuery();
           break;
         case 'query-cancel':
           void st.cancelActiveQuery();
@@ -234,7 +235,7 @@ export function App() {
         )}
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <SqlEditorPane height={editorHeight} fillHeight={!showBottomPanel} />
+          <SqlEditorPane ref={sqlEditorRef} height={editorHeight} fillHeight={!showBottomPanel} />
           {showBottomPanel && (
             <>
               <SplitHandle

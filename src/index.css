@@ -24,3 +24,83 @@ select {
   background-image: none;
   border-radius: 0.375rem;
 }
+
+/* Monaco SQL statement selection gutter */
+.monaco-editor .sql-stmt-gutter-check {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.monaco-editor .sql-stmt-gutter-unselected::before {
+  content: '';
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 1.5px solid rgba(161, 161, 170, 0.55);
+  background-color: rgba(24, 24, 27, 0.7);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.monaco-editor .sql-stmt-gutter-unselected:hover::before {
+  border-color: rgba(52, 211, 153, 0.9);
+  background-color: rgba(16, 185, 129, 0.16);
+}
+
+.monaco-editor .sql-stmt-gutter-selected::before {
+  content: '';
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 1.5px solid rgb(16, 185, 129);
+  background-color: rgb(16, 185, 129);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 9px 9px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='2 6.5 4.8 9.2 10 3'/%3E%3C/svg%3E");
+}
+
+.monaco-editor .sql-stmt-gutter-span {
+  cursor: pointer;
+  position: relative;
+}
+
+.monaco-editor .sql-stmt-gutter-span::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 1px;
+}
+
+.monaco-editor .sql-stmt-gutter-span-unselected::before {
+  background-color: rgba(113, 113, 122, 0.35);
+}
+
+.monaco-editor .sql-stmt-gutter-span-unselected:hover::before {
+  background-color: rgba(52, 211, 153, 0.75);
+}
+
+.monaco-editor .sql-stmt-gutter-span-selected::before {
+  background-color: rgba(16, 185, 129, 0.85);
+}
+
+.monaco-editor .sql-stmt-line-selected {
+  background-color: rgba(16, 185, 129, 0.09);
+}
+
+.monaco-editor .sql-stmt-margin-selected {
+  border-left: 2px solid rgb(16, 185, 129);
+  margin-left: 2px;
+}
+
+.monaco-editor .sql-stmt-margin-active {
+  border-left: 2px solid rgba(56, 189, 248, 0.5);
+  margin-left: 2px;
+}

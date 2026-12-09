@@ -24,7 +24,7 @@ public sealed partial class GridEditEngine
         // for multi-statement batches, rely strictly on per-column ADO.NET metadata.
         if (isSingleStatement)
         {
-            var normalized = StripComments(sql);
+            var normalized = SqlDialectLexer.StripComments(sql, kind);
             if (DisallowedClauseRegex().IsMatch(normalized))
             {
                 return new EditabilityReport(
@@ -116,7 +116,7 @@ public sealed partial class GridEditEngine
                 .Select(c => c.Name)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            var selectList = ExtractTopLevelSelectItems(StripComments(sql));
+            var selectList = ExtractTopLevelSelectItems(SqlDialectLexer.StripComments(sql, kind));
             var candidate = columns.FirstOrDefault(c =>
             {
                 var colName = c.Name;

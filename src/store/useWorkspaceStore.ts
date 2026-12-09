@@ -7,6 +7,7 @@ import type {
   ExecuteQueryResponse,
   ProjectManifest,
   QueryRunItem,
+  SessionStatus,
 } from '../api/types';
 import { choiceDialog, confirmDialog, promptDialog } from './useDialogStore';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
@@ -86,6 +87,9 @@ export interface AiFixRequestSnapshot {
 
 export interface EditorTab {
   tabId: string;
+  sessionId?: string;
+  sessionStatus?: SessionStatus | null;
+  selectedStatementIndices?: number[];
   fileId: string | null; // null = scratch console or external SQL file
   externalPath?: string | null; // non-null when opened directly from disk outside project
   title: string;
@@ -102,6 +106,13 @@ export interface EditorTab {
   resultStale: boolean;
   activeResultSetIndex: number;
   stagedByResult: Record<string, StagedResultChanges>; // key: `${queryId}::${resultSetIndex}`
+}
+
+export function generateSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `sess_${crypto.randomUUID().replace(/-/g, '')}`;
+  }
+  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function schemaCacheKey(connectionId: string, database?: string | null): string {
@@ -204,13 +215,21 @@ interface WorkspaceState {
   deleteConnection: (connectionId: string) => Promise<void>;
   deleteSshProfile: (sshProfileId: string) => Promise<void>;
 
-  // Query Execution, History & Grid Edits (scoped by queryId + resultSetIndex)
+  // Query Execution, Sessions, Transactions, History & Grid Edits (scoped by queryId + resultSetIndex)
   runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
   rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
   goToResultPage: (page: number) => Promise<void>;
   setGridPageSize: (pageSize: number) => Promise<void>;
   sortActiveResult: (columnName: string | null, direction: 'asc' | 'desc' | null) => Promise<void>;
   cancelActiveQuery: () => Promise<void>;
+  executeTabTransactionAction: (
+    action: 'begin' | 'commit' | 'rollback' | 'set_autocommit',
+    autoCommit?: boolean
+  ) => Promise<void>;
+  resetActiveTabSession: () => Promise<void>;
+  toggleTabStatementSelection: (tabId: string, statementIndex: number, rangeAnchorIndex?: number | null) => void;
+  setTabSelectedStatements: (tabId: string, indices: number[]) => void;
+  clearTabSelectedStatements: (tabId: string) => void;
   loadQueryRuns: () => Promise<void>;
   setActiveResultSetIndex: (index: number) => void;
   stageCellEdit: (rowIndex: number, columnName: string, originalValue: unknown, newValue: unknown) => void;
@@ -326,8 +345,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     const sortColumn = queryOpts?.sortColumn ?? null;
     const sortDirection = sortColumn ? (queryOpts?.sortDirection ?? 'asc') : null;
 
+    const currentTabs = get().activeProjectId === projectId ? get().tabs : (get().tabsByProject[projectId] ?? []);
+    const targetTab = currentTabs.find((t) => t.tabId === tabId);
+    const sessionId = targetTab?.sessionId ?? tabId;
+
     updateProjectTab(projectId, tabId, (t) => ({
       ...t,
+      sessionId: t.sessionId ?? sessionId,
       isExecuting: true,
       activeQueryId: queryId,
       resultStale: false,
@@ -341,12 +365,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         pageSize,
         sortColumn,
         sortDirection,
+        sessionId,
       });
       const setCount = result.resultSets?.length ?? 1;
+      const liveDatabase = result.session?.database ?? database;
       const target: ResultTarget = {
         projectId,
         connectionId,
-        database,
+        database: liveDatabase,
         sql,
         queryId: result.queryId,
         safeToRefresh: Boolean(result.safeToRefresh),
@@ -361,6 +387,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           ? {
               ...t,
               isExecuting: false,
+              database: result.session?.database ? result.session.database : t.database,
+              sessionStatus: result.session ?? t.sessionStatus ?? null,
               queryResult: result,
               resultTarget: target,
               resultStale: false,
@@ -369,13 +397,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             }
           : t
       );
+      if (result.session?.database && result.session.database !== database) {
+        if (!get().schemas[schemaCacheKey(connectionId, result.session.database)]) {
+          void get().refreshSchema(connectionId, false, result.session.database);
+        }
+      }
       if (get().activeProjectId === projectId) {
         void get().loadQueryRuns();
       }
+      const txSuffix = result.session?.transactionAborted
+        ? ' · TX ABORTED (ROLLBACK required)'
+        : result.session?.inTransaction
+          ? ' · IN TRANSACTION'
+          : '';
       set({
         statusMessage: result.error
-          ? `Query error (${result.durationMs} ms)`
-          : `${result.rows.length} rows${result.hasMore ? '+' : ''}${setCount > 1 ? ` (${setCount} result sets)` : ''} in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}`,
+          ? `Query error (${result.durationMs} ms)${txSuffix}`
+          : `${result.rows.length} rows${result.hasMore ? '+' : ''}${setCount > 1 ? ` (${setCount} result sets)` : ''} in ${result.durationMs} ms${result.editability.editable ? ' · Grid Editable' : ''}${txSuffix}`,
       });
     } catch (err) {
       updateProjectTab(projectId, tabId, (t) =>
@@ -577,6 +615,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
       const tab: EditorTab = {
         tabId: `tab_${fileId}`,
+        sessionId: generateSessionId(),
+        sessionStatus: null,
+        selectedStatementIndices: [],
         fileId: res.file.id,
         title: res.file.displayName,
         relativePath: res.file.relativePath,
@@ -657,6 +698,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         tabId: opts?.externalPath
           ? `ext_${opts.externalPath}`
           : `scratch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sessionId: generateSessionId(),
+        sessionStatus: null,
+        selectedStatementIndices: [],
         fileId: null,
         externalPath: opts?.externalPath ?? null,
         title,
@@ -845,7 +889,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     closeTab: async (tabId) => {
       const target = get().tabs.find((t) => t.tabId === tabId);
       if (!target) return;
-      if (target.isDirty) {
+      if (target.sessionStatus?.inTransaction) {
+        const ok = await confirmDialog({
+          title: 'Close Tab with Uncommitted Transaction?',
+          message: `"${target.title}" has an open database transaction. Closing it will roll back the transaction and close its session${target.isDirty ? ' (and discard unsaved editor changes)' : ''}.`,
+          confirmLabel: 'Rollback & Close',
+          destructive: true,
+        });
+        if (!ok) return;
+      } else if (target.isDirty) {
         const ok = await confirmDialog({
           title: 'Close Unsaved Tab?',
           message: `"${target.title}" has unsaved changes. Closing it will discard those changes.`,
@@ -853,6 +905,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           destructive: true,
         });
         if (!ok) return;
+      }
+
+      if (target.sessionId && typeof api.closeSession === 'function') {
+        void api.closeSession(target.sessionId).catch(() => {});
       }
 
       set((s) => {
@@ -951,13 +1007,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     setActiveTabConnection: (connectionId, database) => {
-      const { activeTabId, projects, activeProjectId } = get();
+      const { activeTabId, tabs, projects, activeProjectId } = get();
       if (!activeTabId) return;
+      const currentTab = tabs.find((t) => t.tabId === activeTabId);
       const project = projects.find((p) => p.id === activeProjectId);
       const conn = project?.connections.find((c) => c.id === connectionId);
       const nextDb = database !== undefined ? database : (conn?.database ?? null);
 
-      updateTab(activeTabId, (t) => ({ ...t, connectionId, database: nextDb }));
+      const changed = currentTab && (currentTab.connectionId !== connectionId || currentTab.database !== nextDb);
+      if (changed && currentTab.sessionId && typeof api.closeSession === 'function') {
+        void api.closeSession(currentTab.sessionId).catch(() => {});
+      }
+
+      updateTab(activeTabId, (t) => ({
+        ...t,
+        connectionId,
+        database: nextDb,
+        sessionId: changed ? generateSessionId() : t.sessionId,
+        sessionStatus: changed ? null : t.sessionStatus,
+      }));
       if (connectionId) {
         if (!get().databasesByConn[connectionId]) {
           void get().loadDatabases(connectionId);
@@ -972,7 +1040,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { activeTabId, tabs } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!tab) return;
-      updateTab(tab.tabId, (t) => ({ ...t, database }));
+      const changed = tab.database !== database;
+      if (changed && tab.sessionId && typeof api.closeSession === 'function') {
+        void api.closeSession(tab.sessionId).catch(() => {});
+      }
+      updateTab(tab.tabId, (t) => ({
+        ...t,
+        database,
+        sessionId: changed ? generateSessionId() : t.sessionId,
+        sessionStatus: changed ? null : t.sessionStatus,
+      }));
       if (tab.connectionId && !get().schemas[schemaCacheKey(tab.connectionId, database)]) {
         void get().refreshSchema(tab.connectionId, false, database);
       }
@@ -1126,13 +1203,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     deleteConnection: async (connectionId) => {
-      const { activeProjectId } = get();
+      const { activeProjectId, tabs } = get();
       if (!activeProjectId) return;
+      for (const tab of tabs) {
+        if (tab.connectionId === connectionId && tab.sessionId && typeof api.closeSession === 'function') {
+          void api.closeSession(tab.sessionId).catch(() => {});
+        }
+      }
       await api.deleteConnection(activeProjectId, connectionId);
       await get().reloadProjects();
       set((s) => {
         const nextTabs = s.tabs.map((t) =>
-          t.connectionId === connectionId ? { ...t, connectionId: null, database: null } : t
+          t.connectionId === connectionId
+            ? { ...t, connectionId: null, database: null, sessionId: generateSessionId(), sessionStatus: null }
+            : t
         );
         return {
           tabs: nextTabs,
@@ -1244,6 +1328,119 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!tab?.activeQueryId || !tab.isExecuting) return;
       set({ statusMessage: 'Cancelling query…' });
       await api.cancelQuery(tab.activeQueryId);
+    },
+
+    executeTabTransactionAction: async (action, autoCommit) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!activeProjectId || !tab || !tab.connectionId || tab.isExecuting) return;
+
+      const sessionId = tab.sessionId ?? tab.tabId;
+      updateProjectTab(activeProjectId, tab.tabId, (t) => ({
+        ...t,
+        sessionId: t.sessionId ?? sessionId,
+        isExecuting: true,
+      }));
+
+      try {
+        const res = await api.sessionTransaction(sessionId, {
+          projectId: activeProjectId,
+          connectionId: tab.connectionId,
+          database: tab.database,
+          action,
+          autoCommit,
+        });
+        updateProjectTab(activeProjectId, tab.tabId, (t) => ({
+          ...t,
+          isExecuting: false,
+          database: res.session.database ? res.session.database : t.database,
+          sessionStatus: res.session,
+        }));
+        if (res.error) {
+          set({ statusMessage: `Transaction ${action} failed: ${res.error}` });
+        } else {
+          const msg =
+            action === 'begin'
+              ? 'Transaction started (uncommitted)'
+              : action === 'commit'
+                ? 'Transaction committed'
+                : action === 'rollback'
+                  ? 'Transaction rolled back'
+                  : `Auto-commit ${res.session.autoCommit ? 'ON' : 'OFF'}`;
+          set({ statusMessage: msg });
+        }
+      } catch (err) {
+        updateProjectTab(activeProjectId, tab.tabId, (t) => ({ ...t, isExecuting: false }));
+        set({
+          statusMessage: `Transaction ${action} failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    },
+
+    resetActiveTabSession: async () => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!activeProjectId || !tab || tab.isExecuting) return;
+
+      if (tab.sessionStatus?.inTransaction) {
+        const ok = await confirmDialog({
+          title: 'Reset Session with Uncommitted Transaction?',
+          message: 'Resetting this session will roll back the active transaction and drop any temporary tables or session variables.',
+          confirmLabel: 'Rollback & Reset',
+          destructive: true,
+        });
+        if (!ok) return;
+      }
+
+      const oldSessionId = tab.sessionId ?? tab.tabId;
+      if (typeof api.closeSession === 'function') {
+        try {
+          await api.closeSession(oldSessionId);
+        } catch {
+          // Best-effort close
+        }
+      }
+
+      updateProjectTab(activeProjectId, tab.tabId, (t) => ({
+        ...t,
+        sessionId: generateSessionId(),
+        sessionStatus: null,
+      }));
+      set({ statusMessage: 'Database session reset (temporary tables & session state cleared)' });
+    },
+
+    toggleTabStatementSelection: (tabId, statementIndex, rangeAnchorIndex = null) => {
+      updateTab(tabId, (t) => {
+        const current = new Set(t.selectedStatementIndices ?? []);
+        if (rangeAnchorIndex !== null && rangeAnchorIndex !== undefined && rangeAnchorIndex >= 0) {
+          const lo = Math.min(rangeAnchorIndex, statementIndex);
+          const hi = Math.max(rangeAnchorIndex, statementIndex);
+          const shouldSelect = !current.has(statementIndex);
+          for (let idx = lo; idx <= hi; idx++) {
+            if (shouldSelect) current.add(idx);
+            else current.delete(idx);
+          }
+        } else if (current.has(statementIndex)) {
+          current.delete(statementIndex);
+        } else {
+          current.add(statementIndex);
+        }
+        return {
+          ...t,
+          selectedStatementIndices: Array.from(current).sort((a, b) => a - b),
+        };
+      });
+    },
+
+    setTabSelectedStatements: (tabId, indices) => {
+      const normalized = Array.from(new Set(indices.filter((i) => i >= 0))).sort((a, b) => a - b);
+      updateTab(tabId, (t) => ({ ...t, selectedStatementIndices: normalized }));
+    },
+
+    clearTabSelectedStatements: (tabId) => {
+      updateTab(tabId, (t) =>
+        (t.selectedStatementIndices?.length ?? 0) === 0 ? t : { ...t, selectedStatementIndices: [] }
+      );
     },
 
     loadQueryRuns: async () => {

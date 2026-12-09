@@ -22,6 +22,8 @@ import type {
   ProjectManifest,
   PruneHistoryResponse,
   QueryRunItem,
+  SessionStatus,
+  SessionTransactionResponse,
   SqlFileContentResponse,
   SqlFileEntry,
   SshProfile,
@@ -259,6 +261,7 @@ export const api = {
       pageSize?: number;
       sortColumn?: string | null;
       sortDirection?: 'asc' | 'desc' | null;
+      sessionId?: string | null;
     }
   ) =>
     request<ExecuteQueryResponse>('/api/queries/execute', {
@@ -274,7 +277,31 @@ export const api = {
         pageSize: opts?.pageSize,
         sortColumn: opts?.sortColumn ?? null,
         sortDirection: opts?.sortDirection ?? null,
+        sessionId: opts?.sessionId ?? null,
       }),
+    }),
+
+  getSessionStatus: (sessionId: string) =>
+    request<SessionStatus>(`/api/sessions/${encodeURIComponent(sessionId)}`),
+
+  sessionTransaction: (
+    sessionId: string,
+    payload: {
+      projectId: string;
+      connectionId: string;
+      database?: string | null;
+      action: 'begin' | 'commit' | 'rollback' | 'set_autocommit';
+      autoCommit?: boolean;
+    }
+  ) =>
+    request<SessionTransactionResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/transaction`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  closeSession: (sessionId: string) =>
+    request<{ closed: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
     }),
 
   cancelQuery: (queryId: string) =>
