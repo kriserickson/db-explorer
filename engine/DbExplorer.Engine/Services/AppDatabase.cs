@@ -369,14 +369,14 @@ public sealed class AppDatabase
         if (string.IsNullOrWhiteSpace(json))
         {
             var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
-            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false, defaultOrigin), null, "openai", defaultOrigin);
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", null, false, defaultOrigin), null, "openai", defaultOrigin);
         }
 
         var stored = JsonSerializer.Deserialize<StoredAiSettingsRecord>(json);
         if (stored is null)
         {
             var defaultOrigin = NormalizeOrigin(DefaultBaseUrlForProvider("openai"));
-            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", "gpt-4o-mini", false, defaultOrigin), null, "openai", defaultOrigin);
+            return (new AiSettingsResponse("openai", "https://api.openai.com/v1", null, false, defaultOrigin), null, "openai", defaultOrigin);
         }
 
         var normalizedProvider = NormalizeProvider(stored.Provider);

@@ -165,9 +165,9 @@ export function ModelCombobox({
           <Sparkles className="h-2.5 w-2.5 text-sky-400/80" />
           {loading
             ? 'Fetching models from provider…'
-            : source === 'live'
+            : source === 'live' && models.length > 0
               ? `Live catalog · ${models.length} model${models.length === 1 ? '' : 's'} (or type any custom ID)`
-              : `Suggested models · ${models.length} listed (or type any custom ID)`}
+              : 'Click Refresh to load models from this provider (or type a model ID)'}
         </span>
         {warning && <span className="text-amber-400/90">{warning}</span>}
       </div>
@@ -187,7 +187,23 @@ export function ModelCombobox({
             }}
             className="z-[200] max-h-64 overflow-y-auto rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
           >
-            {filteredModels.length === 0 ? (
+            {models.length === 0 ? (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] text-zinc-400">
+                <span>No models loaded yet. Click Refresh to fetch live models from this provider.</span>
+                {onRefresh && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => onRefresh()}
+                    className="flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-sky-300 hover:bg-zinc-700 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                )}
+              </div>
+            ) : filteredModels.length === 0 ? (
               <div className="px-3 py-2 text-[11px] text-zinc-400">
                 No catalog match — press Enter or keep typing to use custom model{' '}
                 <code className="rounded bg-zinc-800 px-1 py-0.5 text-sky-300">{value || '…'}</code>

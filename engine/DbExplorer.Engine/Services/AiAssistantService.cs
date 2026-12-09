@@ -401,10 +401,312 @@ public sealed partial class AiAssistantService
             case "gemini":
                 await RunGeminiStreamAsync(req, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
                 break;
+            case "openai":
+                await RunOpenAiResponsesWithToolsAsync(req, conn, effectiveDb, schema, samplingSupported, systemPrompt.ToString(), baseUrl, model, apiKey!, onEvent, ct);
+                break;
             default:
                 await RunOpenAiCompatibleWithToolsAsync(req, conn, effectiveDb, schema, samplingSupported, systemPrompt.ToString(), baseUrl, model, apiKey, onEvent, ct);
                 break;
         }
+    }
+
+    private static bool IsReasoningStyleModel(string model)
+    {
+        var normalized = model.Trim().ToLowerInvariant();
+        var slashIdx = normalized.LastIndexOf('/');
+        if (slashIdx >= 0 && slashIdx < normalized.Length - 1)
+        {
+            normalized = normalized[(slashIdx + 1)..];
+        }
+        return normalized.StartsWith("o1", StringComparison.Ordinal) ||
+               normalized.StartsWith("o3", StringComparison.Ordinal) ||
+               normalized.StartsWith("o4", StringComparison.Ordinal) ||
+               normalized.StartsWith("gpt-5", StringComparison.Ordinal) ||
+               normalized.StartsWith("gpt-6", StringComparison.Ordinal);
+    }
+
+    private async Task RunOpenAiResponsesWithToolsAsync(
+        AiChatRequest req,
+        ConnectionConfig? conn,
+        string? effectiveDb,
+        DatabaseSchemaResponse? schema,
+        bool samplingSupported,
+        string systemPrompt,
+        string baseUrl,
+        string model,
+        string apiKey,
+        Func<string, object, Task> onEvent,
+        CancellationToken ct)
+    {
+        var input = req.Messages
+            .Select(m => (object)new { role = m.Role, content = m.Content })
+            .ToList();
+        var tools = BuildOpenAiResponsesToolDefinitions(req.ExposureMode, schema is not null, conn is not null, samplingSupported);
+
+        for (var round = 0; round < 4; round++)
+        {
+            var allowToolsThisRound = tools.Count > 0 && round < 3;
+            using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/responses");
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            }
+
+            var bodyObj = allowToolsThisRound
+                ? (object)new
+                {
+                    model,
+                    instructions = systemPrompt,
+                    input,
+                    tools,
+                    store = false,
+                    include = new[] { "reasoning.encrypted_content" },
+                    stream = true
+                }
+                : new
+                {
+                    model,
+                    instructions = systemPrompt,
+                    input,
+                    store = false,
+                    include = new[] { "reasoning.encrypted_content" },
+                    stream = true
+                };
+
+            httpReq.Content = new StringContent(JsonSerializer.Serialize(bodyObj), Encoding.UTF8, "application/json");
+
+            using var res = await CreateHttpClient().SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (res.StatusCode == System.Net.HttpStatusCode.NotFound && round == 0)
+            {
+                // Proxy or older OpenAI-compatible gateway without /v1/responses -> fall back to /v1/chat/completions
+                await RunOpenAiCompatibleWithToolsAsync(req, conn, effectiveDb, schema, samplingSupported, systemPrompt, baseUrl, model, apiKey, onEvent, ct);
+                return;
+            }
+
+            if (!res.IsSuccessStatusCode)
+            {
+                var errBody = await res.Content.ReadAsStringAsync(ct);
+                await onEvent("delta", FormatProviderError("OpenAI", (int)res.StatusCode, errBody));
+                return;
+            }
+
+            var pendingCallsByItemId = new Dictionary<string, (string CallId, string Name, StringBuilder Args)>(StringComparer.Ordinal);
+            var completedOutputItems = new List<(int Order, JsonElement Item)>();
+            var completedCalls = new List<(string CallId, string Name, string Arguments)>();
+            var completedCallIds = new HashSet<string>(StringComparer.Ordinal);
+            var responseCompleted = false;
+            var emittedAnyText = false;
+            var fallbackOrder = 0;
+
+            await using var stream = await res.Content.ReadAsStreamAsync(ct);
+            using var reader = new StreamReader(stream);
+            string? line;
+            while ((line = await reader.ReadLineAsync(ct)) is not null)
+            {
+                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                var data = line[5..].Trim();
+                if (string.IsNullOrEmpty(data) || data == "[DONE]") break;
+
+                using var doc = JsonDocument.Parse(data);
+                var root = doc.RootElement;
+                var type = root.TryGetProperty("type", out var typeProp) && typeProp.ValueKind == JsonValueKind.String
+                    ? typeProp.GetString()
+                    : null;
+
+                if (type == "response.output_text.delta")
+                {
+                    if (root.TryGetProperty("delta", out var deltaProp) && deltaProp.ValueKind == JsonValueKind.String)
+                    {
+                        var chunk = deltaProp.GetString();
+                        if (!string.IsNullOrEmpty(chunk))
+                        {
+                            emittedAnyText = true;
+                            await onEvent("delta", chunk);
+                        }
+                    }
+                }
+                else if (type == "response.output_item.added" && root.TryGetProperty("item", out var addedItem))
+                {
+                    if (addedItem.TryGetProperty("type", out var itemType) && itemType.GetString() == "function_call")
+                    {
+                        var itemId = addedItem.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
+                        var callId = addedItem.TryGetProperty("call_id", out var cidP) ? cidP.GetString() ?? itemId : itemId;
+                        var name = addedItem.TryGetProperty("name", out var nP) ? nP.GetString() ?? "" : "";
+                        var initialArgs = addedItem.TryGetProperty("arguments", out var aP) && aP.ValueKind == JsonValueKind.String
+                            ? aP.GetString() ?? ""
+                            : "";
+                        if (!string.IsNullOrEmpty(itemId))
+                        {
+                            pendingCallsByItemId[itemId] = (callId, name, new StringBuilder(initialArgs));
+                        }
+                    }
+                }
+                else if (type == "response.function_call_arguments.delta")
+                {
+                    var itemId = root.TryGetProperty("item_id", out var idP) ? idP.GetString() ?? "" : "";
+                    var deltaArgs = root.TryGetProperty("delta", out var dP) && dP.ValueKind == JsonValueKind.String
+                        ? dP.GetString() ?? ""
+                        : "";
+                    if (!string.IsNullOrEmpty(itemId) && pendingCallsByItemId.TryGetValue(itemId, out var entry))
+                    {
+                        entry.Args.Append(deltaArgs);
+                    }
+                }
+                else if (type == "response.output_item.done" && root.TryGetProperty("item", out var doneItem))
+                {
+                    var order = root.TryGetProperty("output_index", out var oiProp) && oiProp.TryGetInt32(out var oi)
+                        ? oi
+                        : fallbackOrder++;
+                    completedOutputItems.Add((order, doneItem.Clone()));
+
+                    if (doneItem.TryGetProperty("type", out var itemType) && itemType.GetString() == "function_call")
+                    {
+                        var itemId = doneItem.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
+                        var callId = doneItem.TryGetProperty("call_id", out var cidP) ? cidP.GetString() ?? itemId : itemId;
+                        var name = doneItem.TryGetProperty("name", out var nP) ? nP.GetString() ?? "" : "";
+                        var args = doneItem.TryGetProperty("arguments", out var aP) && aP.ValueKind == JsonValueKind.String
+                            ? aP.GetString() ?? "{}"
+                            : (pendingCallsByItemId.TryGetValue(itemId, out var buffered) ? buffered.Args.ToString() : "{}");
+
+                        if (!string.IsNullOrEmpty(callId) && completedCallIds.Add(callId))
+                        {
+                            completedCalls.Add((callId, name, string.IsNullOrWhiteSpace(args) ? "{}" : args));
+                        }
+                        if (!string.IsNullOrEmpty(itemId)) pendingCallsByItemId.Remove(itemId);
+                    }
+                }
+                else if (type == "response.completed")
+                {
+                    responseCompleted = true;
+                    if (root.TryGetProperty("response", out var respObj) &&
+                        respObj.ValueKind == JsonValueKind.Object &&
+                        respObj.TryGetProperty("output", out var outputArr) &&
+                        outputArr.ValueKind == JsonValueKind.Array &&
+                        outputArr.GetArrayLength() > 0)
+                    {
+                        // Authoritative ordered output items from response.completed (preserves reasoning + function_call order)
+                        completedOutputItems.Clear();
+                        completedCalls.Clear();
+                        completedCallIds.Clear();
+                        var idx = 0;
+                        foreach (var outItem in outputArr.EnumerateArray())
+                        {
+                            var cloned = outItem.Clone();
+                            completedOutputItems.Add((idx++, cloned));
+                            if (cloned.TryGetProperty("type", out var itemType) && itemType.GetString() == "function_call")
+                            {
+                                var itemId = cloned.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
+                                var callId = cloned.TryGetProperty("call_id", out var cidP) ? cidP.GetString() ?? itemId : itemId;
+                                var name = cloned.TryGetProperty("name", out var nP) ? nP.GetString() ?? "" : "";
+                                var args = cloned.TryGetProperty("arguments", out var aP) && aP.ValueKind == JsonValueKind.String
+                                    ? aP.GetString() ?? "{}"
+                                    : "{}";
+                                if (!string.IsNullOrEmpty(callId) && completedCallIds.Add(callId))
+                                {
+                                    completedCalls.Add((callId, name, string.IsNullOrWhiteSpace(args) ? "{}" : args));
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (type == "response.incomplete")
+                {
+                    var reason = ExtractResponsesIncompleteReason(root);
+                    var prefix = emittedAnyText ? "\n\n" : string.Empty;
+                    await onEvent("delta", $"{prefix}OpenAI response ended incomplete ({reason}). Pending tool calls were not executed.");
+                    return;
+                }
+                else if (type == "error" || type == "response.failed")
+                {
+                    var msg = ExtractResponsesStreamError(root);
+                    if (!string.IsNullOrWhiteSpace(msg))
+                    {
+                        var prefix = emittedAnyText ? "\n\n" : string.Empty;
+                        await onEvent("delta", $"{prefix}OpenAI error: {msg}");
+                    }
+                    return;
+                }
+            }
+
+            // Never dispatch unfinalized or interrupted tool calls when the stream ended before response.completed
+            if (!responseCompleted)
+            {
+                if (pendingCallsByItemId.Count > 0 || completedCalls.Count > 0 || !emittedAnyText)
+                {
+                    var prefix = emittedAnyText ? "\n\n" : string.Empty;
+                    await onEvent("delta", $"{prefix}OpenAI response stream was interrupted before completion. Pending tool calls were not executed.");
+                }
+                return;
+            }
+
+            if (completedCalls.Count == 0)
+            {
+                return;
+            }
+
+            // Replay all completed response output items (including reasoning items and function_calls) in exact order
+            foreach (var (_, outItem) in completedOutputItems.OrderBy(x => x.Order))
+            {
+                input.Add(outItem);
+            }
+
+            var approvalsIssued = 0;
+            foreach (var call in completedCalls)
+            {
+                var (toolOutput, trace, approvalReq) = await ExecuteToolAsync(
+                    call.Name, call.Arguments, req, conn, effectiveDb, schema, samplingSupported, ct);
+                await onEvent("tool", trace);
+                if (approvalReq is not null)
+                {
+                    await onEvent("approval_required", approvalReq);
+                    approvalsIssued++;
+                }
+
+                input.Add(new
+                {
+                    type = "function_call_output",
+                    call_id = call.CallId,
+                    output = toolOutput
+                });
+            }
+
+            if (approvalsIssued > 0)
+            {
+                await onEvent("delta", $"\n\nPlease approve or deny the {approvalsIssued} read-only sampling request(s) below.");
+                return;
+            }
+        }
+    }
+
+    private static string ExtractResponsesIncompleteReason(JsonElement root)
+    {
+        if (root.TryGetProperty("response", out var resp) && resp.ValueKind == JsonValueKind.Object &&
+            resp.TryGetProperty("incomplete_details", out var details) && details.ValueKind == JsonValueKind.Object &&
+            details.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String)
+        {
+            return reason.GetString() ?? "unknown";
+        }
+        return "stream incomplete";
+    }
+
+    private static string? ExtractResponsesStreamError(JsonElement root)
+    {
+        if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.Object &&
+            err.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.String)
+        {
+            return msg.GetString();
+        }
+        if (root.TryGetProperty("response", out var resp) && resp.ValueKind == JsonValueKind.Object &&
+            resp.TryGetProperty("error", out var respErr) && respErr.ValueKind == JsonValueKind.Object &&
+            respErr.TryGetProperty("message", out var respMsg) && respMsg.ValueKind == JsonValueKind.String)
+        {
+            return respMsg.GetString();
+        }
+        if (root.TryGetProperty("message", out var topMsg) && topMsg.ValueKind == JsonValueKind.String)
+        {
+            return topMsg.GetString();
+        }
+        return null;
     }
 
     private async Task RunOpenAiCompatibleWithToolsAsync(
@@ -428,39 +730,78 @@ public sealed partial class AiAssistantService
 
         var tools = BuildOpenAiToolDefinitions(req.ExposureMode, schema is not null, conn is not null, samplingSupported);
 
+        var forceReasoningNone = false;
+        var omitTemperature = IsReasoningStyleModel(model);
+
         for (var round = 0; round < 4; round++)
         {
             var allowToolsThisRound = tools.Count > 0 && round < 3;
-            using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/chat/completions");
-            if (!string.IsNullOrWhiteSpace(apiKey))
+            HttpResponseMessage? res = null;
+            string? errBody = null;
+
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/chat/completions");
+                if (!string.IsNullOrWhiteSpace(apiKey))
+                {
+                    httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                }
+                if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var endpointUri) &&
+                    endpointUri.Host.EndsWith("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+                {
+                    httpReq.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/kriserickson/db-explorer");
+                    httpReq.Headers.TryAddWithoutValidation("X-Title", "DB Explorer");
+                }
+
+                var payload = new Dictionary<string, object?>
+                {
+                    ["model"] = model,
+                    ["messages"] = messages,
+                    ["stream"] = true
+                };
+                if (!omitTemperature)
+                {
+                    payload["temperature"] = 0.2;
+                }
+                if (allowToolsThisRound)
+                {
+                    payload["tools"] = tools;
+                }
+                if (forceReasoningNone)
+                {
+                    payload["reasoning_effort"] = "none";
+                }
+
+                httpReq.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                res = await CreateHttpClient().SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (res.IsSuccessStatusCode) break;
+
+                errBody = await res.Content.ReadAsStringAsync(ct);
+                var canRetryReasoning = attempt == 0 && (int)res.StatusCode == 400 &&
+                    (errBody.Contains("reasoning_effort", StringComparison.OrdinalIgnoreCase) ||
+                     errBody.Contains("temperature", StringComparison.OrdinalIgnoreCase));
+                if (canRetryReasoning)
+                {
+                    if (errBody.Contains("reasoning_effort", StringComparison.OrdinalIgnoreCase)) forceReasoningNone = true;
+                    if (errBody.Contains("temperature", StringComparison.OrdinalIgnoreCase)) omitTemperature = true;
+                    res.Dispose();
+                    res = null;
+                    continue;
+                }
+                break;
             }
-            if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var endpointUri) &&
-                endpointUri.Host.EndsWith("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+
+            using var finalRes = res!;
+            if (!finalRes.IsSuccessStatusCode)
             {
-                httpReq.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/kriserickson/db-explorer");
-                httpReq.Headers.TryAddWithoutValidation("X-Title", "DB Explorer");
-            }
-
-            var bodyObj = allowToolsThisRound
-                ? (object)new { model, messages, tools, temperature = 0.2, stream = true }
-                : new { model, messages, temperature = 0.2, stream = true };
-
-            httpReq.Content = new StringContent(JsonSerializer.Serialize(bodyObj), Encoding.UTF8, "application/json");
-
-            using var res = await CreateHttpClient().SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!res.IsSuccessStatusCode)
-            {
-                var errBody = await res.Content.ReadAsStringAsync(ct);
-                await onEvent("delta", $"AI provider returned {(int)res.StatusCode}: {errBody}");
+                await onEvent("delta", FormatProviderError("AI provider", (int)finalRes.StatusCode, errBody ?? string.Empty));
                 return;
             }
 
             var toolCallsByIndex = new Dictionary<int, (string Id, string Name, StringBuilder Args)>();
             var assistantText = new StringBuilder();
 
-            await using var stream = await res.Content.ReadAsStreamAsync(ct);
+            await using var stream = await finalRes.Content.ReadAsStreamAsync(ct);
             using var reader = new StreamReader(stream);
             string? line;
             while ((line = await reader.ReadLineAsync(ct)) is not null)
@@ -914,8 +1255,16 @@ public sealed partial class AiAssistantService
 
         var firstTable = SelectRelevantTables(tableList, lastPrompt, 1).FirstOrDefault()
                          ?? tableList.FirstOrDefault(o => o.ObjectType == "TABLE");
+        var quotedFirstTable = firstTable is null
+            ? null
+            : QuoteDialectIdentifier(conn?.Kind ?? DatabaseKind.Sqlite, firstTable.Name);
         var sampleSql = firstTable is not null
-            ? $"SELECT {string.Join(", ", firstTable.Columns.Select(c => c.Name))}\nFROM {firstTable.Name}\nLIMIT 50;"
+            ? conn?.Kind switch
+            {
+                DatabaseKind.SqlServer => $"SELECT TOP 50 {string.Join(", ", firstTable.Columns.Select(c => QuoteDialectIdentifier(DatabaseKind.SqlServer, c.Name)))}\nFROM {quotedFirstTable};",
+                DatabaseKind.Firebird => $"SELECT FIRST 50 {string.Join(", ", firstTable.Columns.Select(c => QuoteDialectIdentifier(DatabaseKind.Firebird, c.Name)))}\nFROM {quotedFirstTable};",
+                _ => $"SELECT {string.Join(", ", firstTable.Columns.Select(c => QuoteDialectIdentifier(conn?.Kind ?? DatabaseKind.Sqlite, c.Name)))}\nFROM {quotedFirstTable}\nLIMIT 50;"
+            }
             : "SELECT 1;";
 
         var samplingBlockedNote = string.Empty;
@@ -926,7 +1275,11 @@ public sealed partial class AiAssistantService
         {
             if (_queryExec.SupportsDatabaseEnforcedReadOnly(conn.Kind))
             {
-                var probeSql = $"SELECT * FROM \"{firstTable.Name}\" LIMIT 5;";
+                var probeSql = conn.Kind switch
+                {
+                    DatabaseKind.Firebird => $"SELECT FIRST 5 * FROM {quotedFirstTable};",
+                    _ => $"SELECT * FROM {quotedFirstTable} LIMIT 5;"
+                };
                 var approvalReq = RegisterSamplingApproval(
                     req.ProjectId, conn, effectiveDb, probeSql, $"Inspect up to 5 sample rows from {firstTable.Name}");
                 await onEvent("approval_required", approvalReq);
@@ -992,6 +1345,86 @@ public sealed partial class AiAssistantService
         var hostPart = conn.Port is > 0 ? $"{conn.Host}:{conn.Port}" : (conn.Host ?? "localhost");
         var dbPart = string.IsNullOrWhiteSpace(effectiveDb) ? string.Empty : $" / {effectiveDb}";
         return $"{conn.Name} ({conn.Kind} · {hostPart}{dbPart})";
+    }
+
+    private static string QuoteDialectIdentifier(DatabaseKind kind, string ident) => kind switch
+    {
+        DatabaseKind.MySql => $"`{ident.Replace("`", "``")}`",
+        DatabaseKind.SqlServer => $"[{ident.Replace("]", "]]")}]",
+        _ => $"\"{ident.Replace("\"", "\"\"")}\""
+    };
+
+    private static List<object> BuildOpenAiResponsesToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn, bool samplingSupported)
+    {
+        var list = new List<object>();
+        if (hasSchema)
+        {
+            list.Add(new
+            {
+                type = "function",
+                name = "list_tables",
+                description = "Search tables and views in the cached database schema (zero row data).",
+                parameters = new { type = "object", properties = new { search = new { type = "string" } } }
+            });
+            list.Add(new
+            {
+                type = "function",
+                name = "describe_table",
+                description = "Get columns, data types, PKs, nullability, and FKs for a table.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { table = new { type = "string" }, schema = new { type = "string" } },
+                    required = new[] { "table" }
+                }
+            });
+            list.Add(new
+            {
+                type = "function",
+                name = "find_relationships",
+                description = "Find inbound and outbound foreign key relationships for a table.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { table = new { type = "string" } },
+                    required = new[] { "table" }
+                }
+            });
+        }
+
+        if (hasConn && mode >= AiExposureMode.SchemaAndDiagnostics)
+        {
+            list.Add(new
+            {
+                type = "function",
+                name = "explain_query",
+                description = "Run read-only EXPLAIN on a single SELECT statement.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { sql = new { type = "string" } },
+                    required = new[] { "sql" }
+                }
+            });
+        }
+
+        if (hasConn && samplingSupported && mode == AiExposureMode.ReadOnlySampling)
+        {
+            list.Add(new
+            {
+                type = "function",
+                name = "sample_query",
+                description = "Request user approval to run a capped 5-row database-enforced read-only SELECT sample query.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { sql = new { type = "string" }, reason = new { type = "string" } },
+                    required = new[] { "sql", "reason" }
+                }
+            });
+        }
+
+        return list;
     }
 
     private static List<object> BuildOpenAiToolDefinitions(AiExposureMode mode, bool hasSchema, bool hasConn, bool samplingSupported)
@@ -1166,15 +1599,23 @@ public sealed partial class AiAssistantService
         var rawProvider = (!string.IsNullOrWhiteSpace(req.Provider) ? req.Provider : storedPublic.Provider ?? "openai")
             .Trim().ToLowerInvariant();
         var provider = AppDatabase.NormalizeProvider(rawProvider);
-        var model = !string.IsNullOrWhiteSpace(req.Model)
-            ? req.Model.Trim()
-            : storedPublic.Model ?? DefaultModelFor(rawProvider);
+        var sameStoredProvider = string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase);
+        // Always test the model explicitly supplied in the request (never silently fall back to a saved model when blank/null)
+        var model = (req.Model ?? string.Empty).Trim();
         var baseUrl = !string.IsNullOrWhiteSpace(req.BaseUrl)
             ? req.BaseUrl.Trim()
             : rawProvider == "ollama"
                 ? "http://localhost:11434/v1"
-                : storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider);
+                : sameStoredProvider
+                    ? (storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider))
+                    : AppDatabase.DefaultBaseUrlForProvider(rawProvider);
         var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
+
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            sw.Stop();
+            return new AiTestResponse(false, "Select or enter a model first (click Refresh to load available models).", sw.ElapsedMilliseconds, null, provider, null);
+        }
 
         string? apiKey = null;
         if (!string.IsNullOrWhiteSpace(req.ApiKey))
@@ -1261,6 +1702,50 @@ public sealed partial class AiAssistantService
 
                 replyText = ExtractGeminiText(body);
             }
+            else if (provider == "openai")
+            {
+                using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{trimmedBase}/responses");
+                httpReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey!);
+                httpReq.Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    model,
+                    input = "Hi",
+                    store = false
+                }), Encoding.UTF8, "application/json");
+
+                using var res = await client.SendAsync(httpReq, timeoutCts.Token);
+                if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    // Fallback to /chat/completions if a custom gateway does not expose /responses
+                    using var fallbackReq = new HttpRequestMessage(HttpMethod.Post, $"{trimmedBase}/chat/completions");
+                    fallbackReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey!);
+                    fallbackReq.Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        model,
+                        messages = new[] { new { role = "user", content = "Hi" } },
+                        stream = false
+                    }), Encoding.UTF8, "application/json");
+
+                    using var fallbackRes = await client.SendAsync(fallbackReq, timeoutCts.Token);
+                    var fallbackBody = await fallbackRes.Content.ReadAsStringAsync(timeoutCts.Token);
+                    if (!fallbackRes.IsSuccessStatusCode)
+                    {
+                        sw.Stop();
+                        return new AiTestResponse(false, FormatProviderError("OpenAI", (int)fallbackRes.StatusCode, fallbackBody), sw.ElapsedMilliseconds, null, provider, model);
+                    }
+                    replyText = ExtractOpenAiText(fallbackBody);
+                }
+                else
+                {
+                    var body = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+                    if (!res.IsSuccessStatusCode)
+                    {
+                        sw.Stop();
+                        return new AiTestResponse(false, FormatProviderError("OpenAI", (int)res.StatusCode, body), sw.ElapsedMilliseconds, null, provider, model);
+                    }
+                    replyText = ExtractOpenAiResponsesText(body);
+                }
+            }
             else
             {
                 using var httpReq = new HttpRequestMessage(HttpMethod.Post, $"{trimmedBase}/chat/completions");
@@ -1343,6 +1828,33 @@ public sealed partial class AiAssistantService
         var snippet = rawBody.Trim();
         if (snippet.Length > 240) snippet = snippet[..237] + "...";
         return $"{label} returned HTTP {statusCode}: {snippet}";
+    }
+
+    private static string? ExtractOpenAiResponsesText(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.TryGetProperty("output_text", out var topText) && topText.ValueKind == JsonValueKind.String)
+        {
+            var s = topText.GetString();
+            if (!string.IsNullOrWhiteSpace(s)) return s;
+        }
+        if (!doc.RootElement.TryGetProperty("output", out var output) || output.ValueKind != JsonValueKind.Array)
+            return null;
+        var sb = new StringBuilder();
+        foreach (var item in output.EnumerateArray())
+        {
+            if (item.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var part in content.EnumerateArray())
+                {
+                    if (part.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                    {
+                        sb.Append(t.GetString());
+                    }
+                }
+            }
+        }
+        return sb.Length > 0 ? sb.ToString() : null;
     }
 
     private static string? ExtractOpenAiText(string json)
@@ -1430,17 +1942,15 @@ public sealed partial class AiAssistantService
             apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
         }
 
-        var curated = GetCuratedModels(provider);
-
         if (string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null)
         {
-            return new AiModelsResponse(provider, "curated", curated, "Enter a Base URL to fetch live models from this endpoint.");
+            return new AiModelsResponse(provider, "none", [], "Enter a Base URL, then click Refresh to load available models.");
         }
 
         var needsKeyForListing = provider is "openai" or "anthropic" or "gemini";
         if (needsKeyForListing && string.IsNullOrWhiteSpace(apiKey))
         {
-            return new AiModelsResponse(provider, "curated", curated, "Showing curated models. Enter an API key and refresh to load live models.");
+            return new AiModelsResponse(provider, "none", [], "Enter an API key, then click Refresh to load available models.");
         }
 
         try
@@ -1452,11 +1962,11 @@ public sealed partial class AiAssistantService
             {
                 return new AiModelsResponse(provider, "live", liveModels);
             }
-            return new AiModelsResponse(provider, "curated", curated, "Endpoint returned no chat models; showing suggested models.");
+            return new AiModelsResponse(provider, "none", [], "Endpoint returned no chat models. Verify your settings or type a model ID manually.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            return new AiModelsResponse(provider, "curated", curated, $"Could not fetch live models ({ex.Message}); showing suggested models.");
+            return new AiModelsResponse(provider, "none", [], $"Could not fetch models ({ex.Message}). Click Refresh to retry.");
         }
     }
 

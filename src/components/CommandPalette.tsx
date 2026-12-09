@@ -25,6 +25,7 @@ export function CommandPalette() {
     openSqlFileFromDisk,
     setActiveTabConnection,
     runActiveQuery,
+    formatActiveSql,
     openConnectionModal,
     openSettingsModal,
     setShowProjectModal,
@@ -89,6 +90,15 @@ export function CommandPalette() {
         });
       }
     }
+
+    list.push({
+      id: 'act:format-sql',
+      group: 'Actions',
+      label: 'Format SQL',
+      subtitle: 'Cleanly format the active SQL editor query (Shift+Alt+F)',
+      icon: 'action',
+      run: () => formatActiveSql(),
+    });
 
     list.push({
       id: 'act:console',
@@ -178,6 +188,7 @@ export function CommandPalette() {
     openSqlFileFromDisk,
     setActiveTabConnection,
     runActiveQuery,
+    formatActiveSql,
     openConnectionModal,
     openSettingsModal,
     setShowProjectModal,
