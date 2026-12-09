@@ -19,6 +19,105 @@ public sealed class QueryExecutionSqlTests : IDisposable
         try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, true); } catch { }
     }
 
+    [Theory]
+    [InlineData(SshAuthType.Password, CredentialKind.SshPassword)]
+    [InlineData(SshAuthType.PrivateKey, CredentialKind.SshKeyPassphrase)]
+    public async Task QueryWithUnreadableCredentials_IdentifiesEachCredentialAndAllowsReplacement(
+        SshAuthType authType, CredentialKind sshCredential)
+    {
+        var originalDb = new AppDatabase(new VaultService(null), _tempDir);
+        var originalProjects = new ProjectService(originalDb);
+        var project = originalProjects.CreateProject(new CreateProjectRequest("Budget", Path.Combine(_tempDir, "project")));
+        var profile = originalProjects.UpsertSshProfile(project.Id, new(new SshProfile
+        {
+            Id = "", Name = "Bastion", Host = "localhost", Username = "test", AuthType = authType
+        }, "original-ssh"));
+        var connection = originalProjects.UpsertConnection(project.Id, new(new ConnectionConfig
+        {
+            Id = "", Name = "Budget MySQL", Kind = DatabaseKind.MySql, SshProfileId = profile.Id
+        }, "original-db"));
+
+        var vaultKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        var db = new AppDatabase(new VaultService(vaultKey), _tempDir);
+        var projects = new ProjectService(db);
+        using var tunnels = new SshTunnelManager(db);
+        var exec = new QueryExecutionService(projects, db, new ProviderRegistry([new MySqlProvider()]), tunnels, new GridEditEngine());
+        var request = new ExecuteQueryRequest(project.Id, connection.Id, "SELECT 1");
+        var failed = await exec.ExecuteAsync(request, CancellationToken.None);
+        Assert.Equal(CredentialKind.DatabasePassword, failed.UnreadableCredential);
+        Assert.Contains(connection.Name, failed.Error);
+        var test = await exec.TestConnectionAsync(project.Id, connection.Id, CancellationToken.None);
+        Assert.False(test.Success);
+        Assert.Equal(failed.Error, test.Message);
+
+        var trial = await exec.TestAdHocConnectionAsync(project.Id, new(connection, "replacement-db"), CancellationToken.None);
+        Assert.False(trial.Success);
+        Assert.Contains(profile.Name, trial.Message);
+        Assert.Equal("original-db", originalDb.GetDatabasePassword(connection));
+
+        projects.UpsertConnection(project.Id, new(connection, "replacement-db"));
+        var failedTunnel = await exec.ExecuteAsync(request, CancellationToken.None);
+        Assert.Equal(sshCredential, failedTunnel.UnreadableCredential);
+        Assert.Contains(profile.Name, failedTunnel.Error);
+        projects.UpsertSshProfile(project.Id, new(profile, "replacement-ssh"));
+        Assert.Equal("replacement-ssh", db.GetSshSecret(profile));
+        Assert.Equal("replacement-db", db.GetDatabasePassword(connection));
+    }
+
+    [Fact]
+    public async Task UnreadableCredentials_CanBeClearedOnConnectionsAndSshProfiles()
+    {
+        var originalDb = new AppDatabase(new VaultService(null), _tempDir);
+        var originalProjects = new ProjectService(originalDb);
+        var project = originalProjects.CreateProject(new CreateProjectRequest("Ops", Path.Combine(_tempDir, "project-clear")));
+
+        var sshProfile = originalProjects.UpsertSshProfile(project.Id, new(new SshProfile
+        {
+            Id = "", Name = "Jump", Host = "localhost", Username = "ops", AuthType = SshAuthType.Password
+        }, "original-ssh-pass"));
+        var keyProfile = originalProjects.UpsertSshProfile(project.Id, new(new SshProfile
+        {
+            Id = "", Name = "KeyJump", Host = "localhost", Username = "ops", AuthType = SshAuthType.PrivateKey, PrivateKeyPath = "/tmp/id_ed25519"
+        }, "original-passphrase"));
+        var mysqlConn = originalProjects.UpsertConnection(project.Id, new(new ConnectionConfig
+        {
+            Id = "", Name = "Local MySQL", Kind = DatabaseKind.MySql, SshProfileId = sshProfile.Id
+        }, "original-db-pass"));
+        var sqlServerConn = originalProjects.UpsertConnection(project.Id, new(new ConnectionConfig
+        {
+            Id = "", Name = "Local SQL", Kind = DatabaseKind.SqlServer, SqlServerAuthMode = SqlServerAuthMode.WindowsIntegrated, Username = "sa"
+        }, "stale-sql-pass"));
+
+        var vaultKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        var db = new AppDatabase(new VaultService(vaultKey), _tempDir);
+        var projects = new ProjectService(db);
+        using var tunnels = new SshTunnelManager(db);
+        var exec = new QueryExecutionService(projects, db, new ProviderRegistry([new MySqlProvider(), new SqlServerProvider()]), tunnels, new GridEditEngine());
+
+        // Windows Integrated SQL Server auth ignores stale unreadable SecretRef
+        Assert.Null(db.GetDatabasePassword(sqlServerConn));
+
+        // Ad-hoc test with ClearPassword skips unreadable DB password and moves on to SSH profile check
+        var adHoc = await exec.TestAdHocConnectionAsync(project.Id, new(mysqlConn, Password: null, ClearPassword: true), CancellationToken.None);
+        Assert.False(adHoc.Success);
+        Assert.Contains(sshProfile.Name, adHoc.Message);
+
+        // Clearing DB password removes SecretRef permanently
+        var clearedConn = projects.UpsertConnection(project.Id, new(mysqlConn, Password: null, ClearPassword: true));
+        Assert.Null(clearedConn.SecretRef);
+        Assert.Null(db.GetDatabasePassword(clearedConn));
+
+        // Switching SSH profile from Password to PrivateKey without a new secret clears the old unreadable SecretRef
+        var switchedSsh = projects.UpsertSshProfile(project.Id, new(sshProfile with { AuthType = SshAuthType.PrivateKey, PrivateKeyPath = "/tmp/id_ed25519" }, Secret: null));
+        Assert.Null(switchedSsh.SecretRef);
+        Assert.Null(db.GetSshSecret(switchedSsh));
+
+        // Explicit ClearSecret removes an unreadable private-key passphrase
+        var clearedKey = projects.UpsertSshProfile(project.Id, new(keyProfile, Secret: null, ClearSecret: true));
+        Assert.Null(clearedKey.SecretRef);
+        Assert.Null(db.GetSshSecret(clearedKey));
+    }
+
     [Fact]
     public void SplitSqlServerGoBatches_IgnoresGoInsideStringsIdentifiersAndComments()
     {

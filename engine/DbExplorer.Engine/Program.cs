@@ -96,6 +96,17 @@ var projectService = app.Services.GetRequiredService<ProjectService>();
 projectService.EnsureDefaultSampleProject();
 
 var api = app.MapGroup("/api");
+api.AddEndpointFilter(async (context, next) =>
+{
+    try
+    {
+        return await next(context);
+    }
+    catch (UnreadableCredentialException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
+    }
+});
 
 api.MapGet("/health", () => Results.Ok(new { status = "ok", engine = "DbExplorer.Engine", runtime = Environment.Version.ToString() }));
 

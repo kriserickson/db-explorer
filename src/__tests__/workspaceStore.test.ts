@@ -539,4 +539,15 @@ describe('useWorkspaceStore', () => {
     expect(isSystemDatabase('MySql', 'budget')).toBe(false);
     expect(isSystemDatabase('SqlServer', 'master')).toBe(true);
   });
+
+  it('setShowSshModal tracks optional pre-selected profile id and clears it on close', () => {
+    useWorkspaceStore.setState({ activeProjectId: 'proj_a', showSshModal: false, editingSshProfileId: null });
+    useWorkspaceStore.getState().setShowSshModal(true, 'ssh_bastion');
+    expect(useWorkspaceStore.getState().showSshModal).toBe(true);
+    expect(useWorkspaceStore.getState().editingSshProfileId).toBe('ssh_bastion');
+
+    useWorkspaceStore.getState().setShowSshModal(false);
+    expect(useWorkspaceStore.getState().showSshModal).toBe(false);
+    expect(useWorkspaceStore.getState().editingSshProfileId).toBeNull();
+  });
 });

@@ -197,19 +197,19 @@ export const api = {
     }),
 
   // Connections & SSH Profiles
-  upsertConnection: (projectId: string, connection: ConnectionConfig, password?: string) =>
+  upsertConnection: (projectId: string, connection: ConnectionConfig, password?: string, clearPassword?: boolean) =>
     request<ConnectionConfig>(`/api/projects/${projectId}/connections`, {
       method: 'POST',
-      body: JSON.stringify({ connection, password }),
+      body: JSON.stringify({ connection, password, ...(clearPassword ? { clearPassword: true } : {}) }),
     }),
 
   deleteConnection: (projectId: string, connectionId: string) =>
     request<void>(`/api/projects/${projectId}/connections/${connectionId}`, { method: 'DELETE' }),
 
-  upsertSshProfile: (projectId: string, profile: SshProfile, secret?: string) =>
+  upsertSshProfile: (projectId: string, profile: SshProfile, secret?: string, clearSecret?: boolean) =>
     request<SshProfile>(`/api/projects/${projectId}/ssh-profiles`, {
       method: 'POST',
-      body: JSON.stringify({ profile, secret }),
+      body: JSON.stringify({ profile, secret, ...(clearSecret ? { clearSecret: true } : {}) }),
     }),
 
   deleteSshProfile: (projectId: string, sshProfileId: string) =>
@@ -218,16 +218,16 @@ export const api = {
   testSshProfile: (projectId: string, sshProfileId: string) =>
     request<SshTestResponse>(`/api/projects/${projectId}/ssh-profiles/${sshProfileId}/test`, { method: 'POST' }),
 
-  testConnectionConfig: (projectId: string, connection: ConnectionConfig, password?: string) =>
+  testConnectionConfig: (projectId: string, connection: ConnectionConfig, password?: string, clearPassword?: boolean) =>
     request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/test`, {
       method: 'POST',
-      body: JSON.stringify({ connection, password }),
+      body: JSON.stringify({ connection, password, ...(clearPassword ? { clearPassword: true } : {}) }),
     }),
 
-  listAdHocDatabases: (projectId: string, connection: ConnectionConfig, password?: string) =>
+  listAdHocDatabases: (projectId: string, connection: ConnectionConfig, password?: string, clearPassword?: boolean) =>
     request<DatabaseListResponse>(`/api/projects/${projectId}/connections/databases`, {
       method: 'POST',
-      body: JSON.stringify({ connection, password }),
+      body: JSON.stringify({ connection, password, ...(clearPassword ? { clearPassword: true } : {}) }),
     }),
 
   testConnection: (projectId: string, connectionId: string) =>

@@ -356,28 +356,17 @@ public sealed partial class AiAssistantService
         await onEvent("context", contextUsed);
 
         // Resolve provider & endpoint-scoped credentials (NEVER reuse a secret across different providers or origins)
-        var (storedPublic, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
-        var rawProvider = (req.ProviderSettings?.Provider ?? storedPublic.Provider ?? "openai").Trim().ToLowerInvariant();
+        var stored = _appDb.GetAiSettingsWithKey();
+        var rawProvider = (req.ProviderSettings?.Provider ?? stored.Public.Provider ?? "openai").Trim().ToLowerInvariant();
         var provider = AppDatabase.NormalizeProvider(rawProvider);
-        var model = req.ProviderSettings?.Model ?? storedPublic.Model ?? DefaultModelFor(rawProvider);
-        var baseUrl = req.ProviderSettings?.BaseUrl ?? storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider);
+        var model = req.ProviderSettings?.Model ?? stored.Public.Model ?? DefaultModelFor(rawProvider);
+        var baseUrl = req.ProviderSettings?.BaseUrl ?? stored.Public.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider);
         var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
 
-        string? apiKey = null;
-        if (!string.IsNullOrWhiteSpace(req.ProviderSettings?.ApiKey))
+        var (apiKey, credentialError) = ResolveApiKey(req.ProviderSettings?.ApiKey, provider, resolvedOrigin, stored);
+        if (credentialError is not null)
         {
-            apiKey = req.ProviderSettings.ApiKey;
-        }
-        else if (!string.IsNullOrWhiteSpace(storedKey) &&
-                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
-                 !string.IsNullOrWhiteSpace(resolvedOrigin) &&
-                 string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
-        {
-            apiKey = storedKey;
-        }
-        else
-        {
-            apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
+            throw new UnreadableCredentialException(CredentialKind.AiApiKey, credentialError);
         }
 
         // Allow keyless requests for `custom` (e.g. local Ollama / LM Studio) when a valid baseUrl is configured
@@ -1595,11 +1584,11 @@ public sealed partial class AiAssistantService
     public async Task<AiTestResponse> TestConnectionAsync(AiTestRequest req, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
-        var (storedPublic, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
-        var rawProvider = (!string.IsNullOrWhiteSpace(req.Provider) ? req.Provider : storedPublic.Provider ?? "openai")
+        var stored = _appDb.GetAiSettingsWithKey();
+        var rawProvider = (!string.IsNullOrWhiteSpace(req.Provider) ? req.Provider : stored.Public.Provider ?? "openai")
             .Trim().ToLowerInvariant();
         var provider = AppDatabase.NormalizeProvider(rawProvider);
-        var sameStoredProvider = string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase);
+        var sameStoredProvider = string.Equals(stored.Public.Provider, provider, StringComparison.OrdinalIgnoreCase);
         // Always test the model explicitly supplied in the request (never silently fall back to a saved model when blank/null)
         var model = (req.Model ?? string.Empty).Trim();
         var baseUrl = !string.IsNullOrWhiteSpace(req.BaseUrl)
@@ -1607,7 +1596,7 @@ public sealed partial class AiAssistantService
             : rawProvider == "ollama"
                 ? "http://localhost:11434/v1"
                 : sameStoredProvider
-                    ? (storedPublic.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider))
+                    ? (stored.Public.BaseUrl ?? AppDatabase.DefaultBaseUrlForProvider(rawProvider))
                     : AppDatabase.DefaultBaseUrlForProvider(rawProvider);
         var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
 
@@ -1617,21 +1606,10 @@ public sealed partial class AiAssistantService
             return new AiTestResponse(false, "Select or enter a model first (click Refresh to load available models).", sw.ElapsedMilliseconds, null, provider, null);
         }
 
-        string? apiKey = null;
-        if (!string.IsNullOrWhiteSpace(req.ApiKey))
+        var (apiKey, credentialError) = ResolveApiKey(req.ApiKey, provider, resolvedOrigin, stored);
+        if (credentialError is not null)
         {
-            apiKey = req.ApiKey.Trim();
-        }
-        else if (!string.IsNullOrWhiteSpace(storedKey) &&
-                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
-                 !string.IsNullOrWhiteSpace(resolvedOrigin) &&
-                 string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
-        {
-            apiKey = storedKey;
-        }
-        else
-        {
-            apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
+            return new AiTestResponse(false, credentialError, sw.ElapsedMilliseconds, null, provider, model);
         }
 
         if (string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null)
@@ -1923,23 +1901,12 @@ public sealed partial class AiAssistantService
                 : AppDatabase.DefaultBaseUrlForProvider(provider);
 
         var resolvedOrigin = AppDatabase.NormalizeOrigin(baseUrl);
-        var (_, storedKey, boundProvider, boundOrigin) = _appDb.GetAiSettingsWithKey();
+        var stored = _appDb.GetAiSettingsWithKey();
 
-        string? apiKey = null;
-        if (!string.IsNullOrWhiteSpace(req.ApiKey))
+        var (apiKey, credentialError) = ResolveApiKey(req.ApiKey, provider, resolvedOrigin, stored);
+        if (credentialError is not null)
         {
-            apiKey = req.ApiKey.Trim();
-        }
-        else if (!string.IsNullOrWhiteSpace(storedKey) &&
-                 string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase) &&
-                 !string.IsNullOrWhiteSpace(resolvedOrigin) &&
-                 string.Equals(boundOrigin, resolvedOrigin, StringComparison.OrdinalIgnoreCase))
-        {
-            apiKey = storedKey;
-        }
-        else
-        {
-            apiKey = FallbackEnvApiKeyForOfficialOrigin(provider, resolvedOrigin);
+            return new AiModelsResponse(provider, "none", [], credentialError);
         }
 
         if (string.IsNullOrWhiteSpace(baseUrl) || resolvedOrigin is null)
@@ -2154,6 +2121,24 @@ public sealed partial class AiAssistantService
         "ollama" => "llama3.2",
         _ => "gpt-4.1-mini"
     };
+
+    private static (string? Key, string? Error) ResolveApiKey(
+        string? suppliedKey, string provider, string? origin, (AiSettingsResponse Public, string? DecryptedApiKey) stored)
+    {
+        if (!string.IsNullOrWhiteSpace(suppliedKey)) return (suppliedKey.Trim(), null);
+
+        if (origin is not null && string.Equals(stored.Public.Provider, provider, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(stored.Public.BoundOrigin, origin, StringComparison.OrdinalIgnoreCase))
+        {
+            if (stored.Public.ApiKeyUnreadable)
+            {
+                return (null, "DB Explorer could not decrypt the saved AI API key. Open Settings → AI Assistant, re-enter the key and select Save AI Settings. For a keyless endpoint, select Remove Saved Key.");
+            }
+            if (!string.IsNullOrWhiteSpace(stored.DecryptedApiKey)) return (stored.DecryptedApiKey, null);
+        }
+
+        return (FallbackEnvApiKeyForOfficialOrigin(provider, origin), null);
+    }
 
     // Only apply cloud environment variable keys to their official first-party origins
     private static string? FallbackEnvApiKeyForOfficialOrigin(string provider, string? resolvedOrigin) => provider switch

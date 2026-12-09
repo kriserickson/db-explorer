@@ -121,8 +121,8 @@ public sealed record UpdateSqlFileMetaRequest(
     string? DefaultConnectionId = null,
     string? DefaultDatabase = null
 );
-public sealed record UpsertConnectionRequest(ConnectionConfig Connection, string? Password);
-public sealed record UpsertSshProfileRequest(SshProfile Profile, string? Secret);
+public sealed record UpsertConnectionRequest(ConnectionConfig Connection, string? Password = null, bool ClearPassword = false);
+public sealed record UpsertSshProfileRequest(SshProfile Profile, string? Secret = null, bool ClearSecret = false);
 public sealed record DatabaseListResponse(string ConnectionId, DatabaseKind Kind, List<string> Databases);
 public sealed record SshTestResponse(bool Success, string Message, long LatencyMs);
 
@@ -241,8 +241,11 @@ public sealed record ExecuteQueryResponse(
     bool HasMore = false,
     string? SortColumn = null,
     string? SortDirection = null,
-    bool CanPageAndSort = false
+    bool CanPageAndSort = false,
+    CredentialKind? UnreadableCredential = null
 );
+
+public enum CredentialKind { DatabasePassword, SshPassword, SshKeyPassphrase, AiApiKey }
 
 public sealed record QueryRunItem(
     string Id,
@@ -308,7 +311,8 @@ public sealed record AiSettingsResponse(
     string? BaseUrl,
     string? Model,
     bool HasApiKey,
-    string? BoundOrigin = null
+    string? BoundOrigin = null,
+    bool ApiKeyUnreadable = false
 );
 
 public sealed record UpdateAiSettingsRequest(
