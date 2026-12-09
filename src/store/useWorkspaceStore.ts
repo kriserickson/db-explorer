@@ -10,7 +10,7 @@ import type {
 } from '../api/types';
 import { choiceDialog, confirmDialog, promptDialog } from './useDialogStore';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
-import { formatSqlQuery } from '../utils/sqlFormatting';
+import { formatSqlQueryWithResult } from '../utils/sqlFormatting';
 
 export type SettingsTab = 'general' | 'ai';
 export type SqlFilesViewMode = 'list' | 'tree';
@@ -982,15 +982,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!tab || !tab.content.trim()) return;
       const project = projects.find((p) => p.id === activeProjectId);
       const conn = project?.connections.find((c) => c.id === tab.connectionId);
-      const formatted = formatSqlQuery(tab.content, conn?.kind ?? null);
-      if (formatted === tab.content) {
+      const result = formatSqlQueryWithResult(tab.content, conn?.kind ?? null);
+      if (result.unsupportedReason) {
+        set({ statusMessage: result.unsupportedReason });
+        return;
+      }
+      if (!result.changed) {
         set({ statusMessage: 'SQL is already formatted' });
         return;
       }
       updateTab(tab.tabId, (t) => ({
         ...t,
-        content: formatted,
-        isDirty: formatted !== t.savedContent,
+        content: result.formatted,
+        isDirty: result.formatted !== t.savedContent,
       }));
       set({ statusMessage: `Formatted SQL${conn ? ` (${conn.kind})` : ''}` });
     },

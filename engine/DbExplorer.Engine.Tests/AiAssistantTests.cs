@@ -201,21 +201,63 @@ public sealed class AiAssistantTests : IDisposable
 
     private sealed class FakeChatTestHttpHandler : HttpMessageHandler
     {
+        public List<string> CapturedBodies { get; } = [];
+        public string? ForcedStreamMode { get; set; }
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var body = request.Content is not null
                 ? await request.Content.ReadAsStringAsync(cancellationToken)
                 : string.Empty;
+            CapturedBodies.Add(body);
 
             if (request.RequestUri!.AbsoluteUri.Contains("/responses", StringComparison.OrdinalIgnoreCase))
             {
                 if (body.Contains("\"stream\":true", StringComparison.Ordinal))
                 {
+                    if (ForcedStreamMode == "truncated")
+                    {
+                        var truncatedSse = """
+                            event: response.output_item.added
+                            data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_partial","name":"list_tables","arguments":""}}
+
+                            event: response.function_call_arguments.delta
+                            data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"search\":\"cust"}
+
+                            """;
+                        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(truncatedSse, System.Text.Encoding.UTF8, "text/event-stream")
+                        };
+                    }
+
+                    if (ForcedStreamMode == "incomplete")
+                    {
+                        var incompleteSse = """
+                            event: response.output_item.done
+                            data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_inc","name":"list_tables","arguments":"{}"}}
+
+                            event: response.incomplete
+                            data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}
+
+                            """;
+                        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(incompleteSse, System.Text.Encoding.UTF8, "text/event-stream")
+                        };
+                    }
+
                     if (!body.Contains("function_call_output", StringComparison.Ordinal))
                     {
                         var sse1 = """
                             event: response.output_item.done
-                            data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"list_tables","arguments":"{}"}}
+                            data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"enc_reasoning_blob"}}
+
+                            event: response.output_item.done
+                            data: {"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"list_tables","arguments":"{}"}}
+
+                            event: response.completed
+                            data: {"type":"response.completed","response":{"status":"completed"}}
 
                             data: [DONE]
 
@@ -229,6 +271,9 @@ public sealed class AiAssistantTests : IDisposable
                     var sse2 = """
                         event: response.output_text.delta
                         data: {"type":"response.output_text.delta","delta":"Here is your query:\n```sql\nSELECT 1;\n```"}
+
+                        event: response.completed
+                        data: {"type":"response.completed","response":{"status":"completed"}}
 
                         data: [DONE]
 
@@ -264,13 +309,13 @@ public sealed class AiAssistantTests : IDisposable
         }
     }
 
-    private sealed class FakeChatTestHttpClientFactory : IHttpClientFactory
+    private sealed class FakeChatTestHttpClientFactory(FakeChatTestHttpHandler handler) : IHttpClientFactory
     {
-        public HttpClient CreateClient(string name) => new(new FakeChatTestHttpHandler());
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
     }
 
     [Fact]
-    public async Task TestConnectionAndChatAsync_UsesOpenAiResponsesApiWithTools()
+    public async Task TestConnectionAndChatAsync_UsesOpenAiResponsesApiWithStatelessReasoningReplay()
     {
         var vault = new VaultService(null);
         var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-aitest"));
@@ -278,30 +323,42 @@ public sealed class AiAssistantTests : IDisposable
         using var tunnels = new SshTunnelManager(appDb);
         var registry = new ProviderRegistry([new SqliteProvider()]);
         var queryExec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine());
-        var ai = new AiAssistantService(appDb, projects, queryExec, new FakeChatTestHttpClientFactory());
+        using var handler = new FakeChatTestHttpHandler();
+        var ai = new AiAssistantService(appDb, projects, queryExec, new FakeChatTestHttpClientFactory(handler));
 
-        // Missing API key for OpenAI fails cleanly
+        // Save an OpenAI model in settings, then verify blank/null test requests DO NOT test the saved model
+        appDb.SaveAiSettings(new UpdateAiSettingsRequest("openai", "https://api.openai.com/v1", "gpt-6-luna", "sk-saved"));
+
+        var missingModelBlank = await ai.TestConnectionAsync(
+            new AiTestRequest("openai", "https://api.openai.com/v1", "", "sk-test-123"),
+            CancellationToken.None);
+        Assert.False(missingModelBlank.Success);
+        Assert.Contains("model", missingModelBlank.Message, StringComparison.OrdinalIgnoreCase);
+
+        var missingModelNull = await ai.TestConnectionAsync(
+            new AiTestRequest("openai", "https://api.openai.com/v1", null, "sk-test-123"),
+            CancellationToken.None);
+        Assert.False(missingModelNull.Success);
+        Assert.Contains("model", missingModelNull.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Missing API key on a different endpoint origin fails cleanly
         var missingKey = await ai.TestConnectionAsync(
-            new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-6-luna", null),
+            new AiTestRequest("openai", "https://proxy.example.com/v1", "gpt-6-luna", null),
             CancellationToken.None);
         Assert.False(missingKey.Success);
         Assert.Contains("API key", missingKey.Message, StringComparison.OrdinalIgnoreCase);
 
-        // Missing model fails cleanly instead of falling back to a hardcoded default
-        var missingModel = await ai.TestConnectionAsync(
-            new AiTestRequest("openai", "https://api.openai.com/v1", "", "sk-test-123"),
-            CancellationToken.None);
-        Assert.False(missingModel.Success);
-        Assert.Contains("model", missingModel.Message, StringComparison.OrdinalIgnoreCase);
-
-        // Valid OpenAI request uses /v1/responses and extracts reply preview
+        // Valid OpenAI request uses /v1/responses with store=false and extracts reply preview
         var ok = await ai.TestConnectionAsync(
             new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-6-luna", "sk-test-123"),
             CancellationToken.None);
         Assert.True(ok.Success);
         Assert.Equal("Hi! Ready to help.", ok.ReplyPreview);
+        Assert.Contains("\"store\":false", handler.CapturedBodies[^1]);
 
-        // Chat with OpenAI reasoning model + function tools executes via /v1/responses across tool rounds
+        // Chat with OpenAI reasoning model + function tools executes via /v1/responses,
+        // sends store=false + reasoning.encrypted_content, and replays reasoning before function_call + output
+        handler.CapturedBodies.Clear();
         var proj = projects.CreateProject(new CreateProjectRequest("RespApi", Path.Combine(_tempDir, "proj-resp"), SeedSample: true));
         var conn = proj.Connections[0];
         await queryExec.GetSchemaAsync(proj.Id, conn.Id, forceRefresh: true, CancellationToken.None);
@@ -320,5 +377,46 @@ public sealed class AiAssistantTests : IDisposable
         Assert.NotNull(chatRes.ToolTraces);
         Assert.Contains(chatRes.ToolTraces!, t => t.ToolName == "list_tables");
         Assert.Equal("SELECT 1;", chatRes.SuggestedSql);
+        Assert.Equal(2, handler.CapturedBodies.Count);
+
+        // Verify store=false on every round and ordered reasoning replay before function_call + function_call_output
+        Assert.All(handler.CapturedBodies, body => Assert.Contains("\"store\":false", body));
+        Assert.Contains("reasoning.encrypted_content", handler.CapturedBodies[0]);
+
+        var round2Body = handler.CapturedBodies[1];
+        var reasoningIdx = round2Body.IndexOf("\"type\":\"reasoning\"", StringComparison.Ordinal);
+        var encIdx = round2Body.IndexOf("enc_reasoning_blob", StringComparison.Ordinal);
+        var fnCallIdx = round2Body.IndexOf("\"type\":\"function_call\"", StringComparison.Ordinal);
+        var fnOutIdx = round2Body.IndexOf("\"type\":\"function_call_output\"", StringComparison.Ordinal);
+        Assert.True(reasoningIdx > 0 && encIdx > reasoningIdx && fnCallIdx > encIdx && fnOutIdx > fnCallIdx);
+
+        // Interrupted/truncated stream must NOT execute partial function calls
+        handler.ForcedStreamMode = "truncated";
+        var truncatedRes = await ai.ChatAsync(new AiChatRequest(
+            proj.Id,
+            conn.Id,
+            "",
+            null,
+            AiExposureMode.SchemaOnly,
+            [new AiChatMessage("user", "List tables")],
+            ProviderSettings: new AiProviderSettings("openai", "https://api.openai.com/v1", "gpt-6-luna", "sk-test-123")
+        ), CancellationToken.None);
+        Assert.Null(truncatedRes.ToolTraces);
+        Assert.Contains("interrupted", truncatedRes.Reply, StringComparison.OrdinalIgnoreCase);
+
+        // response.incomplete must NOT execute pending tool calls
+        handler.ForcedStreamMode = "incomplete";
+        var incompleteRes = await ai.ChatAsync(new AiChatRequest(
+            proj.Id,
+            conn.Id,
+            "",
+            null,
+            AiExposureMode.SchemaOnly,
+            [new AiChatMessage("user", "List tables")],
+            ProviderSettings: new AiProviderSettings("openai", "https://api.openai.com/v1", "gpt-6-luna", "sk-test-123")
+        ), CancellationToken.None);
+        Assert.Null(incompleteRes.ToolTraces);
+        Assert.Contains("incomplete", incompleteRes.Reply, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("max_output_tokens", incompleteRes.Reply, StringComparison.OrdinalIgnoreCase);
     }
 }

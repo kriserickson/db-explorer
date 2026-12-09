@@ -353,7 +353,7 @@ export function SettingsModal() {
       const res = await api.testAiConnection({
         provider,
         baseUrl: baseUrl.trim() || null,
-        model: model.trim() || null,
+        model: model.trim(),
         apiKey: apiKeyInput.trim() || null,
       });
       setAiTestResult({

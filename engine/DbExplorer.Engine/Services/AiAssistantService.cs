@@ -453,8 +453,25 @@ public sealed partial class AiAssistantService
             }
 
             var bodyObj = allowToolsThisRound
-                ? (object)new { model, instructions = systemPrompt, input, tools, stream = true }
-                : new { model, instructions = systemPrompt, input, stream = true };
+                ? (object)new
+                {
+                    model,
+                    instructions = systemPrompt,
+                    input,
+                    tools,
+                    store = false,
+                    include = new[] { "reasoning.encrypted_content" },
+                    stream = true
+                }
+                : new
+                {
+                    model,
+                    instructions = systemPrompt,
+                    input,
+                    store = false,
+                    include = new[] { "reasoning.encrypted_content" },
+                    stream = true
+                };
 
             httpReq.Content = new StringContent(JsonSerializer.Serialize(bodyObj), Encoding.UTF8, "application/json");
 
@@ -474,8 +491,12 @@ public sealed partial class AiAssistantService
             }
 
             var pendingCallsByItemId = new Dictionary<string, (string CallId, string Name, StringBuilder Args)>(StringComparer.Ordinal);
+            var completedOutputItems = new List<(int Order, JsonElement Item)>();
             var completedCalls = new List<(string CallId, string Name, string Arguments)>();
             var completedCallIds = new HashSet<string>(StringComparer.Ordinal);
+            var responseCompleted = false;
+            var emittedAnyText = false;
+            var fallbackOrder = 0;
 
             await using var stream = await res.Content.ReadAsStreamAsync(ct);
             using var reader = new StreamReader(stream);
@@ -499,6 +520,7 @@ public sealed partial class AiAssistantService
                         var chunk = deltaProp.GetString();
                         if (!string.IsNullOrEmpty(chunk))
                         {
+                            emittedAnyText = true;
                             await onEvent("delta", chunk);
                         }
                     }
@@ -532,6 +554,11 @@ public sealed partial class AiAssistantService
                 }
                 else if (type == "response.output_item.done" && root.TryGetProperty("item", out var doneItem))
                 {
+                    var order = root.TryGetProperty("output_index", out var oiProp) && oiProp.TryGetInt32(out var oi)
+                        ? oi
+                        : fallbackOrder++;
+                    completedOutputItems.Add((order, doneItem.Clone()));
+
                     if (doneItem.TryGetProperty("type", out var itemType) && itemType.GetString() == "function_call")
                     {
                         var itemId = doneItem.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
@@ -548,25 +575,68 @@ public sealed partial class AiAssistantService
                         if (!string.IsNullOrEmpty(itemId)) pendingCallsByItemId.Remove(itemId);
                     }
                 }
+                else if (type == "response.completed")
+                {
+                    responseCompleted = true;
+                    if (root.TryGetProperty("response", out var respObj) &&
+                        respObj.ValueKind == JsonValueKind.Object &&
+                        respObj.TryGetProperty("output", out var outputArr) &&
+                        outputArr.ValueKind == JsonValueKind.Array &&
+                        outputArr.GetArrayLength() > 0)
+                    {
+                        // Authoritative ordered output items from response.completed (preserves reasoning + function_call order)
+                        completedOutputItems.Clear();
+                        completedCalls.Clear();
+                        completedCallIds.Clear();
+                        var idx = 0;
+                        foreach (var outItem in outputArr.EnumerateArray())
+                        {
+                            var cloned = outItem.Clone();
+                            completedOutputItems.Add((idx++, cloned));
+                            if (cloned.TryGetProperty("type", out var itemType) && itemType.GetString() == "function_call")
+                            {
+                                var itemId = cloned.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
+                                var callId = cloned.TryGetProperty("call_id", out var cidP) ? cidP.GetString() ?? itemId : itemId;
+                                var name = cloned.TryGetProperty("name", out var nP) ? nP.GetString() ?? "" : "";
+                                var args = cloned.TryGetProperty("arguments", out var aP) && aP.ValueKind == JsonValueKind.String
+                                    ? aP.GetString() ?? "{}"
+                                    : "{}";
+                                if (!string.IsNullOrEmpty(callId) && completedCallIds.Add(callId))
+                                {
+                                    completedCalls.Add((callId, name, string.IsNullOrWhiteSpace(args) ? "{}" : args));
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (type == "response.incomplete")
+                {
+                    var reason = ExtractResponsesIncompleteReason(root);
+                    var prefix = emittedAnyText ? "\n\n" : string.Empty;
+                    await onEvent("delta", $"{prefix}OpenAI response ended incomplete ({reason}). Pending tool calls were not executed.");
+                    return;
+                }
                 else if (type == "error" || type == "response.failed")
                 {
                     var msg = ExtractResponsesStreamError(root);
                     if (!string.IsNullOrWhiteSpace(msg))
                     {
-                        await onEvent("delta", $"OpenAI error: {msg}");
+                        var prefix = emittedAnyText ? "\n\n" : string.Empty;
+                        await onEvent("delta", $"{prefix}OpenAI error: {msg}");
                     }
                     return;
                 }
             }
 
-            // Flush any streamed tool calls that did not emit output_item.done
-            foreach (var entry in pendingCallsByItemId.Values)
+            // Never dispatch unfinalized or interrupted tool calls when the stream ended before response.completed
+            if (!responseCompleted)
             {
-                if (!string.IsNullOrEmpty(entry.CallId) && completedCallIds.Add(entry.CallId))
+                if (pendingCallsByItemId.Count > 0 || completedCalls.Count > 0 || !emittedAnyText)
                 {
-                    var args = entry.Args.ToString();
-                    completedCalls.Add((entry.CallId, entry.Name, string.IsNullOrWhiteSpace(args) ? "{}" : args));
+                    var prefix = emittedAnyText ? "\n\n" : string.Empty;
+                    await onEvent("delta", $"{prefix}OpenAI response stream was interrupted before completion. Pending tool calls were not executed.");
                 }
+                return;
             }
 
             if (completedCalls.Count == 0)
@@ -574,17 +644,15 @@ public sealed partial class AiAssistantService
                 return;
             }
 
+            // Replay all completed response output items (including reasoning items and function_calls) in exact order
+            foreach (var (_, outItem) in completedOutputItems.OrderBy(x => x.Order))
+            {
+                input.Add(outItem);
+            }
+
             var approvalsIssued = 0;
             foreach (var call in completedCalls)
             {
-                input.Add(new
-                {
-                    type = "function_call",
-                    call_id = call.CallId,
-                    name = call.Name,
-                    arguments = call.Arguments
-                });
-
                 var (toolOutput, trace, approvalReq) = await ExecuteToolAsync(
                     call.Name, call.Arguments, req, conn, effectiveDb, schema, samplingSupported, ct);
                 await onEvent("tool", trace);
@@ -608,6 +676,17 @@ public sealed partial class AiAssistantService
                 return;
             }
         }
+    }
+
+    private static string ExtractResponsesIncompleteReason(JsonElement root)
+    {
+        if (root.TryGetProperty("response", out var resp) && resp.ValueKind == JsonValueKind.Object &&
+            resp.TryGetProperty("incomplete_details", out var details) && details.ValueKind == JsonValueKind.Object &&
+            details.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String)
+        {
+            return reason.GetString() ?? "unknown";
+        }
+        return "stream incomplete";
     }
 
     private static string? ExtractResponsesStreamError(JsonElement root)
@@ -1521,9 +1600,8 @@ public sealed partial class AiAssistantService
             .Trim().ToLowerInvariant();
         var provider = AppDatabase.NormalizeProvider(rawProvider);
         var sameStoredProvider = string.Equals(AppDatabase.NormalizeProvider(boundProvider), provider, StringComparison.OrdinalIgnoreCase);
-        var model = req.Model is not null
-            ? req.Model.Trim()
-            : sameStoredProvider ? (storedPublic.Model ?? string.Empty) : string.Empty;
+        // Always test the model explicitly supplied in the request (never silently fall back to a saved model when blank/null)
+        var model = (req.Model ?? string.Empty).Trim();
         var baseUrl = !string.IsNullOrWhiteSpace(req.BaseUrl)
             ? req.BaseUrl.Trim()
             : rawProvider == "ollama"
@@ -1631,7 +1709,8 @@ public sealed partial class AiAssistantService
                 httpReq.Content = new StringContent(JsonSerializer.Serialize(new
                 {
                     model,
-                    input = "Hi"
+                    input = "Hi",
+                    store = false
                 }), Encoding.UTF8, "application/json");
 
                 using var res = await client.SendAsync(httpReq, timeoutCts.Token);

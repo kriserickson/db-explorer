@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { buildPreviewTableSql, formatQualifiedObject, formatSqlQuery, quoteIdentifier } from '../utils/sqlFormatting';
+import {
+  buildPreviewTableSql,
+  formatQualifiedObject,
+  formatSqlQuery,
+  formatSqlQueryWithResult,
+  quoteIdentifier,
+} from '../utils/sqlFormatting';
 
 describe('sqlFormatting', () => {
   it('quotes and escapes identifiers per dialect', () => {
@@ -46,5 +52,19 @@ describe('sqlFormatting', () => {
     const formattedTSql = formatSqlQuery('select top 10 [id],[name] from [dbo].[users] where active=1', 'SqlServer');
     expect(formattedTSql).toContain('SELECT');
     expect(formattedTSql).toContain('TOP 10');
+  });
+
+  it('leaves PostgreSQL newline-separated string literals and Firebird q-quoting intact and reports unsupported', () => {
+    const pgSql = "SELECT 'foo'\n'bar';";
+    const pgRes = formatSqlQueryWithResult(pgSql, 'Postgres');
+    expect(pgRes.formatted).toBe(pgSql);
+    expect(pgRes.changed).toBe(false);
+    expect(pgRes.unsupportedReason).toMatch(/newline-separated string literals/i);
+
+    const fbSql = "SELECT q'{hello}' FROM RDB$DATABASE;";
+    const fbRes = formatSqlQueryWithResult(fbSql, 'Firebird');
+    expect(fbRes.formatted).toBe(fbSql);
+    expect(fbRes.changed).toBe(false);
+    expect(fbRes.unsupportedReason).toMatch(/q'\.\.\.'/i);
   });
 });
