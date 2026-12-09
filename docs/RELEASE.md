@@ -1,6 +1,6 @@
 # Release, Signing & Auto-Updater Setup
 
-DB Explorer uses GitHub Actions ([.github/workflows/release.yml](../.github/workflows/release.yml)) to build signed installers for **Windows (`x64`)** and **macOS (`arm64` + `x64`)** along with signed Tauri auto-updater manifests (`latest.json`).
+DB Explorer uses GitHub Actions ([.github/workflows/release.yml](../.github/workflows/release.yml)) to build signed installers for **Windows (`x64`)** and **macOS (Apple silicon)** along with signed Tauri auto-updater manifests (`latest.json`).
 
 ## 1. Tauri Auto-Updater Keypair
 

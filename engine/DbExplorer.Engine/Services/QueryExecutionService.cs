@@ -17,6 +17,7 @@ public sealed partial class QueryExecutionService
     private readonly SshTunnelManager _tunnels;
     private readonly GridEditEngine _gridEdit;
     private readonly DatabaseSessionManager _sessions;
+    private readonly AzureFirewallService? _azureFirewall;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeQueries = new();
 
     public QueryExecutionService(
@@ -25,7 +26,8 @@ public sealed partial class QueryExecutionService
         ProviderRegistry providers,
         SshTunnelManager tunnels,
         GridEditEngine gridEdit,
-        DatabaseSessionManager? sessions = null)
+        DatabaseSessionManager? sessions = null,
+        AzureFirewallService? azureFirewall = null)
     {
         _projects = projects;
         _appDb = appDb;
@@ -33,6 +35,7 @@ public sealed partial class QueryExecutionService
         _tunnels = tunnels;
         _gridEdit = gridEdit;
         _sessions = sessions ?? new DatabaseSessionManager();
+        _azureFirewall = azureFirewall;
     }
 
     public SessionStatus? GetSessionStatus(string sessionId) => _sessions.TryGetStatus(sessionId);
@@ -141,6 +144,29 @@ public sealed partial class QueryExecutionService
         CancellationToken ct,
         string? databaseOverride = null)
     {
+        var (conn, provider, lease) = await PrepareConnectionWithPasswordAsync(project, config, password, ct, databaseOverride);
+        try
+        {
+            await conn.OpenAsync(ct);
+            return (conn, provider, lease);
+        }
+        catch (Exception ex)
+        {
+            await conn.DisposeAsync();
+            lease?.Dispose();
+            var offer = _azureFirewall is null ? null : await _azureFirewall.FindOfferAsync(config, ex, ct);
+            if (offer is not null) throw new AzureFirewallException(ex, offer);
+            throw;
+        }
+    }
+
+    public Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> PrepareConnectionAsync(
+        ProjectManifest project, ConnectionConfig config, CancellationToken ct, string? databaseOverride = null)
+        => PrepareConnectionWithPasswordAsync(project, config, _appDb.GetDatabasePassword(config), ct, databaseOverride);
+
+    private async Task<(DbConnection Connection, IDatabaseProvider Provider, TunnelLease? Tunnel)> PrepareConnectionWithPasswordAsync(
+        ProjectManifest project, ConnectionConfig config, string? password, CancellationToken ct, string? databaseOverride)
+    {
         var provider = _providers.Resolve(config.Kind);
         TunnelLease? lease = null;
         string? hostOverride = null;
@@ -160,7 +186,6 @@ public sealed partial class QueryExecutionService
         try
         {
             var conn = provider.CreateConnection(config, password, hostOverride, portOverride, databaseOverride);
-            await conn.OpenAsync(ct);
             return (conn, provider, lease);
         }
         catch
@@ -286,7 +311,7 @@ public sealed partial class QueryExecutionService
         catch (Exception ex)
         {
             sw.Stop();
-            return new ConnectionTestResponse(false, ex.Message, sw.ElapsedMilliseconds);
+            return new ConnectionTestResponse(false, ex.Message, sw.ElapsedMilliseconds, AzureFirewall: (ex as AzureFirewallException)?.Offer);
         }
     }
 
@@ -309,6 +334,9 @@ public sealed partial class QueryExecutionService
             _ => config.Database
         };
     }
+
+    public void InvalidateSchema(ConnectionConfig config, string? database)
+        => _appDb.RemoveCachedSchema(config.Id, ResolveEffectiveDatabase(config, database));
 
     public async Task<DatabaseSchemaResponse> GetSchemaAsync(string projectId, string connectionId, bool forceRefresh, CancellationToken ct, string? databaseOverride = null)
     {
@@ -601,7 +629,8 @@ public sealed partial class QueryExecutionService
                 null,
                 false,
                 UnreadableCredential: (ex as UnreadableCredentialException)?.Kind,
-                Session: errorSessionStatus
+                Session: errorSessionStatus,
+                AzureFirewall: (ex as AzureFirewallException)?.Offer
             );
         }
         finally

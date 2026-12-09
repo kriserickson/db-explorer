@@ -123,7 +123,7 @@ public sealed class FirebirdProvider : IDatabaseProvider
         );
     }
 
-    private static string MapFirebirdType(int fieldType) => fieldType switch
+    internal static string MapFirebirdType(int fieldType) => fieldType switch
     {
         7 => "SMALLINT",
         8 => "INTEGER",

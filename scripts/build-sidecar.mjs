@@ -6,7 +6,6 @@ const targetMap = {
   'win32-x64': { rid: 'win-x64', triple: 'x86_64-pc-windows-msvc', ext: '.exe' },
   'win32-arm64': { rid: 'win-arm64', triple: 'aarch64-pc-windows-msvc', ext: '.exe' },
   'darwin-arm64': { rid: 'osx-arm64', triple: 'aarch64-apple-darwin', ext: '' },
-  'darwin-x64': { rid: 'osx-x64', triple: 'x86_64-apple-darwin', ext: '' },
   'linux-x64': { rid: 'linux-x64', triple: 'x86_64-unknown-linux-gnu', ext: '' },
 };
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { version as sourceVersion } from '../package.json';
 import { AiChatPanel } from './components/AiChatPanel';
 import { AiDiffModal } from './components/AiDiffModal';
 import { AppDialogHost } from './components/AppDialogHost';
@@ -14,6 +15,7 @@ import { SqlEditorPane, type SqlEditorPaneHandle } from './components/SqlEditorP
 import { SshProfileModal } from './components/SshProfileModal';
 import { TopBar } from './components/TopBar';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
+import { useColorMode } from './utils/appearance';
 import { isTauriRuntime } from './utils/nativeDialogs';
 import { checkForAppUpdate, isAppUpdaterAvailable } from './utils/updater';
 
@@ -31,6 +33,13 @@ export function App() {
     setStatusMessage,
   } = useWorkspaceStore();
 
+  const theme = useWorkspaceStore((s) => s.colorTheme);
+  const colorMode = useColorMode();
+  useEffect(() => {
+    document.documentElement.dataset.mode = colorMode;
+    document.documentElement.dataset.theme = theme;
+  }, [colorMode, theme]);
+
   const hasActiveProject = Boolean(activeProjectId && projects.some((p) => p.id === activeProjectId));
 
   const [sidebarWidth, setSidebarWidth] = useState(290);
@@ -38,6 +47,17 @@ export function App() {
   const [editorHeight, setEditorHeight] = useState(340);
   const [updaterAvailable, setUpdaterAvailable] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
+  const [appVersion, setAppVersion] = useState(sourceVersion);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    void import('@tauri-apps/api/app')
+      .then(({ getVersion }) => getVersion())
+      .then((version) => { if (!cancelled) setAppVersion(version); })
+      .catch(() => { /* Keep the source version if native metadata is unavailable. */ });
+    return () => { cancelled = true; };
+  }, []);
 
   const lastActionRef = useRef<{ id: string; at: number } | null>(null);
   const sqlEditorRef = useRef<SqlEditorPaneHandle>(null);
@@ -262,7 +282,7 @@ export function App() {
 
       <footer className="flex h-6 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-400">
         <div className="flex items-center gap-3">
-          <span>DB Explorer · Tauri v2 + .NET 10 Sidecar · Ctrl+K Quick Open · Ctrl+, Settings</span>
+          <span>DB Explorer v{appVersion} · Ctrl+K Quick Open · Ctrl+, Settings</span>
           {updaterAvailable && (
             <button
               onClick={() => void handleCheckUpdates()}
@@ -282,7 +302,7 @@ export function App() {
       <ProjectModal />
       <SshProfileModal />
       <CommandPalette />
-      <SettingsModal />
+      <SettingsModal appVersion={appVersion} />
       <AiDiffModal />
       <AppDialogHost />
     </div>

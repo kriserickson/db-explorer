@@ -1,5 +1,6 @@
 import type {
   AiApprovalResultResponse,
+  AzureFirewallOffer,
   AiChatMessage,
   AiChatResponse,
   AiExposureMode,
@@ -51,6 +52,12 @@ async function resolveEngine(): Promise<EngineConn> {
   return cachedEngine;
 }
 
+export class EngineError extends Error {
+  constructor(message: string, public readonly azureFirewall?: AzureFirewallOffer) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const engine = await resolveEngine();
   const headers = new Headers(init?.headers);
@@ -64,15 +71,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${engine.baseUrl}${path}`, { ...init, headers });
   if (!res.ok) {
     const text = await res.text();
+    let azureFirewall: AzureFirewallOffer | undefined;
     let message = text || `HTTP ${res.status}`;
     try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      const parsed = JSON.parse(text) as { error?: string; message?: string; azureFirewall?: AzureFirewallOffer };
+      azureFirewall = parsed.azureFirewall;
       if (parsed.error) message = parsed.error;
       else if (parsed.message) message = parsed.message;
     } catch {
       // keep raw text
     }
-    throw new Error(message);
+    throw new EngineError(message, azureFirewall);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -81,6 +90,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  addAzureFirewallRule: (ticket: string) =>
+    request<void>('/api/azure/firewall', { method: 'POST', body: JSON.stringify({ ticket }) }),
+
+  getObjectDdl: (projectId: string, connectionId: string, database: string | null, schema: string, name: string) =>
+    request<{ sql: string }>(`/api/projects/${projectId}/connections/${connectionId}/ddl`, {
+      method: 'POST', body: JSON.stringify({ database, schema, name }),
+    }),
+
+  changeObject: (projectId: string, connectionId: string, database: string | null, schema: string,
+    name: string, objectType: string, operation: 'drop' | 'rename', newName?: string) =>
+    request<void>(`/api/projects/${projectId}/connections/${connectionId}/object`, {
+      method: 'POST', body: JSON.stringify({ database, schema, name, objectType, operation, newName }),
+    }),
+
+  transferDatabase: (projectId: string, connectionId: string, database: string | null,
+    operation: 'import' | 'export', path: string, target?: string) =>
+    request<void>(`/api/projects/${projectId}/connections/${connectionId}/transfer`, {
+      method: 'POST', body: JSON.stringify({ database, operation, path, target }),
+    }),
+
   health: () => request<{ status: string; engine: string; runtime: string }>('/api/health'),
 
   // Projects

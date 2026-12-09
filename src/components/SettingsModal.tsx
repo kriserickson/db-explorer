@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { AiExposureMode, AiModelInfo } from '../api/types';
+import type { AppearanceMode, ColorTheme } from '../utils/appearance';
 import { type SettingsTab, type SqlFilesViewMode, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { checkForAppUpdate, isAppUpdaterAvailable } from '../utils/updater';
 import { FlatSelect } from './FlatSelect';
@@ -106,13 +107,16 @@ function normalizeOrigin(url: string): string | null {
   }
 }
 
-export function SettingsModal() {
+export function SettingsModal({ appVersion }: { appVersion: string }) {
   const {
     showSettingsModal,
     settingsTab,
     openSettingsModal,
     closeSettingsModal,
     sqlFilesViewMode,
+    appearanceMode,
+    colorTheme,
+    setAppearance,
     editorFontSize,
     editorWordWrap,
     editorMinimap,
@@ -538,6 +542,23 @@ export function SettingsModal() {
           <div className="min-w-0 flex-1 overflow-y-auto p-5">
             {settingsTab === 'general' ? (
               <div className="space-y-6">
+                <section>
+                  <h3 className="mb-2 text-sm font-semibold text-zinc-100">Appearance</h3>
+                  <div className="space-y-3 rounded-md border border-zinc-800 bg-zinc-900/40 p-3.5">
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="font-medium text-zinc-200">Mode</span>
+                      <FlatSelect size="sm" className="w-48 shrink-0" ariaLabel="Appearance mode"
+                        value={appearanceMode} onChange={(value) => setAppearance(value as AppearanceMode, colorTheme)}
+                        options={[{ value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }]} />
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="font-medium text-zinc-200">Color theme</span>
+                      <FlatSelect size="sm" className="w-48 shrink-0" ariaLabel="Color theme"
+                        value={colorTheme} onChange={(value) => setAppearance(appearanceMode, value as ColorTheme)}
+                        options={[{ value: 'blue', label: 'Blue' }, { value: 'teal', label: 'Teal' }, { value: 'violet', label: 'Violet' }]} />
+                    </div>
+                  </div>
+                </section>
                 <div>
                   <h3 className="mb-1 text-sm font-semibold text-zinc-100">Workspace &amp; Explorer</h3>
                   <p className="mb-3 text-[11px] text-zinc-500">
@@ -640,10 +661,7 @@ export function SettingsModal() {
                   <h3 className="mb-1 text-sm font-semibold text-zinc-100">Application</h3>
                   <div className="flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-900/40 p-3.5">
                     <div>
-                      <div className="font-medium text-zinc-200">DB Explorer v0.1.0</div>
-                      <div className="text-[11px] text-zinc-500">
-                        Tauri v2 desktop shell + .NET 10 local database engine
-                      </div>
+                      <div className="font-medium text-zinc-200">DB Explorer v{appVersion}</div>
                     </div>
                     {updaterAvailable && (
                       <button

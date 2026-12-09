@@ -16,6 +16,23 @@ Cross-platform (Windows & macOS) database explorer built with **Tauri v2**, a **
 - **DataGrip-Style Editable Results Grid** (inline cell editing, dirty highlighting, Preview SQL & transactional Apply)
 - **Database-Aware AI Assistant** with 3 explicit Context Exposure tiers (`SchemaOnly`, `SchemaAndDiagnostics`, `ReadOnlySampling`)
 
+## Database Explorer Actions
+
+Double-click a table or choose **Select All Rows** to open its console. The table menu also offers **Show DDL**, **Script Table As**, and table design. The designer opens its SQL in a console for review.
+
+Use the database context menu to choose a transfer. For SQLite and Firebird, right-click the connection row.
+
+| Provider | Format | Requirements |
+| --- | --- | --- |
+| SQLite | SQLite database file | Import replaces the selected database contents. |
+| PostgreSQL | Custom-format archive | `pg_dump` and `pg_restore` on PATH. Import into an existing database. |
+| MySQL / MariaDB | SQL dump | The corresponding MySQL or MariaDB command-line tools on PATH. Import runs against the selected database. |
+| Firebird | `.fbk` | `gbak` on PATH. Restore to a new database path or alias on the Firebird server. |
+| SQL Server | `.bak` | A path accessible to the SQL Server service. Restore creates a new database. |
+| Azure SQL Database | `.bacpac` | Import creates a new database on the Azure SQL server. |
+
+An Azure SQL IP rejection can offer to add a server-level rule for that one IP. This uses the signed-in Azure CLI on PATH and checks the account's firewall write permission on the matching server.
+
 ## Quick Start (Browser Dev Mode — No Rust Needed Yet)
 
 ```bash
@@ -38,4 +55,4 @@ Both `pnpm tauri:dev` and `pnpm tauri:build` publish the C# engine before runnin
 
 ## CI / Release
 
-See [.github/workflows/release.yml](.github/workflows/release.yml) for automated Windows + macOS (`arm64` / `x64`) builds.
+See [.github/workflows/release.yml](.github/workflows/release.yml) for automated Windows (x64) and macOS (Apple silicon) builds.

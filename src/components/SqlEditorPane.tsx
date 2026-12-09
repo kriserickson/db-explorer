@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type * as monacoNs from 'monaco-editor';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
+import { useColorMode } from '../utils/appearance';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { getVisibleDatabases, isMultiDatabaseKind } from '../utils/databaseVisibility';
 import { runEditorQuery } from '../utils/runEditorQuery';
@@ -45,6 +46,7 @@ export interface SqlEditorPaneHandle {
 }
 
 export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPaneProps) {
+  const editorTheme = useColorMode() === 'dark' ? 'vs-dark' : 'light';
   const {
     projects,
     activeProjectId,
@@ -422,7 +424,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
             key={activeTab.tabId}
             height="100%"
             language={monacoLanguage}
-            theme="vs-dark"
+            theme={editorTheme}
             value={activeTab.content}
             beforeMount={(monaco) => {
               ensureSqlDialectsRegistered(monaco);

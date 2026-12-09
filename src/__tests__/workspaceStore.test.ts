@@ -9,6 +9,7 @@ vi.mock('../api/client', () => ({
     executeQuery: vi.fn(),
     sessionTransaction: vi.fn(),
     closeSession: vi.fn().mockResolvedValue({ closed: true }),
+    addAzureFirewallRule: vi.fn(),
     getAiSettings: vi.fn().mockResolvedValue(null),
     getSqlFile: vi.fn(),
     createSqlFile: vi.fn(),
@@ -333,6 +334,66 @@ describe('useWorkspaceStore', () => {
 
     const matching = useWorkspaceStore.getState().tabs.filter((t) => t.fileId === 'f2');
     expect(matching).toHaveLength(1);
+  });
+
+  it('reuses an exact table console and scopes reuse to its connection and database', async () => {
+    useWorkspaceStore.setState({ activeProjectId: projA.id });
+    vi.mocked(api.executeQuery).mockResolvedValue({
+      queryId: 'result1', columns: [], rows: [], rowsAffected: 0, durationMs: 1, truncated: false,
+      editability: { editable: false, keyColumns: [], editableColumns: [] },
+    });
+    const { openTableRows, openScratchTab, setActiveTabContent } = useWorkspaceStore.getState();
+    const connection = projA.connections[0];
+    await Promise.all([
+      openTableRows(connection, 'database A', '', 'items'),
+      openTableRows(connection, 'database A', '', 'items'),
+    ]);
+    const exactTabId = useWorkspaceStore.getState().activeTabId;
+    expect(useWorkspaceStore.getState().tabs).toHaveLength(1);
+    expect(api.executeQuery).toHaveBeenCalledTimes(1);
+
+    openScratchTab();
+    await openTableRows(connection, 'database A', '', 'items');
+    expect(useWorkspaceStore.getState().activeTabId).toBe(exactTabId);
+    expect(api.executeQuery).toHaveBeenCalledTimes(1);
+
+    setActiveTabContent('SELECT * FROM "items" WHERE 1=0;');
+    await openTableRows(connection, 'database A', '', 'items');
+    await openTableRows(connection, 'database B', '', 'items');
+    expect(useWorkspaceStore.getState().tabs).toHaveLength(4);
+    expect(api.executeQuery).toHaveBeenCalledTimes(3);
+    expect(useWorkspaceStore.getState().tabs.find((tab) => tab.tabId === exactTabId)?.content)
+      .toBe('SELECT * FROM "items" WHERE 1=0;');
+  });
+
+  it('retries a firewall-blocked query with a fresh run ID after user approval', async () => {
+    useWorkspaceStore.setState({ activeProjectId: projA.id });
+    const result = {
+      queryId: 'result2', columns: [], rows: [], rowsAffected: 0, durationMs: 1, truncated: false,
+      editability: { editable: false, keyColumns: [], editableColumns: [] },
+    };
+    vi.mocked(api.executeQuery)
+      .mockResolvedValueOnce({
+        ...result, error: 'IP blocked',
+        azureFirewall: { ticket: 'ticket', ipAddress: '192.0.2.10', server: 'test.database.windows.net', subscription: 'Test' },
+      })
+      .mockResolvedValueOnce(result);
+    vi.mocked(api.addAzureFirewallRule).mockResolvedValueOnce(undefined);
+
+    const store = useWorkspaceStore.getState();
+    store.openScratchTab({ connectionId: projA.connections[0].id, content: 'SELECT 1;' });
+    const execution = store.runActiveQuery();
+    await Promise.resolve();
+    const dialog = useDialogStore.getState().active;
+    expect(dialog?.kind).toBe('confirm');
+    if (dialog?.kind === 'confirm') dialog.resolve(true);
+    useDialogStore.getState().close();
+    await execution;
+
+    expect(api.addAzureFirewallRule).toHaveBeenCalledWith('ticket');
+    const [[, , , , , firstId], [, , , , , secondId]] = vi.mocked(api.executeQuery).mock.calls;
+    expect(firstId).not.toEqual(secondId);
+    expect(useWorkspaceStore.getState().tabs[0].queryResult).toEqual(result);
   });
 
   it('preserves staged changes across result-set tabs and blocks staging while executing', () => {

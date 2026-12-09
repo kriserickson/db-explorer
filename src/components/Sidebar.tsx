@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -26,7 +26,7 @@ import type { SqlFileEntry } from '../api/types';
 import { schemaCacheKey, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { confirmDialog, promptDialog } from '../store/useDialogStore';
 import { getVisibleDatabases, isMultiDatabaseKind, isSystemDatabase } from '../utils/databaseVisibility';
-import { buildPreviewTableSql } from '../utils/sqlFormatting';
+import { DatabaseTreeMenu, type DatabaseMenuState, type DatabaseTreeTarget } from './DatabaseTreeMenu';
 import { FlatSelect } from './FlatSelect';
 
 export interface SqlTreeFolderNode {
@@ -126,7 +126,7 @@ export function Sidebar({ width }: SidebarProps) {
     selectProject,
     renameProject,
     openFile,
-    openScratchTab,
+    openTableRows,
     promptNewSqlFile,
     updateFileMeta,
     deleteFile,
@@ -140,7 +140,6 @@ export function Sidebar({ width }: SidebarProps) {
     setShowProjectModal,
     setShowSshModal,
     setSqlFilesViewMode,
-    runActiveQuery,
   } = useWorkspaceStore();
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
@@ -152,6 +151,30 @@ export function Sidebar({ width }: SidebarProps) {
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({ queries: true });
   const [dbPickerConnId, setDbPickerConnId] = useState<string | null>(null);
+
+  const [databaseMenu, setDatabaseMenu] = useState<DatabaseMenuState | null>(null);
+  const closeDatabaseMenu = useCallback(() => setDatabaseMenu(null), []);
+  const menuEvents = (target: DatabaseTreeTarget) => ({
+    tabIndex: 0,
+    'aria-haspopup': 'menu' as const,
+    onContextMenu: (event: React.MouseEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setDatabaseMenu({ target, anchor: { x: event.clientX, y: event.clientY, element: event.currentTarget } });
+    },
+    onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
+        setDatabaseMenu({ target, anchor: { x: rect.left, y: rect.bottom, element: event.currentTarget } });
+      } else if (event.key === 'Enter' && target.object) {
+        event.preventDefault();
+        void openTableRows(target.connection, target.database, target.object.schema, target.object.name);
+      }
+    },
+  });
 
   const filteredFiles = useMemo(() => {
     const files = activeProject?.files ?? [];
@@ -565,6 +588,7 @@ export function Sidebar({ width }: SidebarProps) {
             return (
               <div key={conn.id} className="mb-1">
                 <div
+                  {...(!isMultiDb ? menuEvents({ projectId: activeProject.id, connection: conn, database: conn.database || null }) : {})}
                   className={`group flex cursor-pointer items-center justify-between px-2 py-1.5 ${
                     isActive ? 'bg-zinc-800/80 text-zinc-100' : 'text-zinc-300 hover:bg-zinc-800/50'
                   }`}
@@ -757,6 +781,7 @@ export function Sidebar({ width }: SidebarProps) {
                         <div key={dbKey}>
                           {isMultiDb && (
                             <div
+                              {...menuEvents({ projectId: activeProject.id, connection: conn, database: dbName || null })}
                               className={`flex cursor-pointer items-center justify-between rounded px-1.5 py-1 ${
                                 activeTab?.connectionId === conn.id && activeTab?.database === dbName
                                   ? 'bg-sky-500/15 text-sky-300'
@@ -809,24 +834,14 @@ export function Sidebar({ width }: SidebarProps) {
                                 return (
                                   <div key={`${obj.schema}.${obj.name}`} className="mb-0.5">
                                     <div
+                                      {...menuEvents({ projectId: activeProject.id, connection: conn, database: dbName || null, object: obj })}
                                       className="flex cursor-pointer items-center justify-between rounded px-1 py-1 text-zinc-300 hover:bg-zinc-800/60"
-                                      onClick={() =>
-                                        setExpandedTables((prev) => ({
-                                          ...prev,
-                                          [tableKey]: !tableExpanded,
-                                        }))
-                                      }
-                                      onDoubleClick={() => {
-                                        const sql = buildPreviewTableSql(conn.kind, obj.schema, obj.name);
-                                        openScratchTab({
-                                          title: obj.name,
-                                          content: sql,
-                                          connectionId: conn.id,
-                                          database: dbName || null,
-                                        });
-                                        void runActiveQuery(sql, { connectionId: conn.id, database: dbName || null });
-                                      }}
-                                      title="Click to expand/collapse columns · Double-click to preview table rows"
+                                      onClick={() => setExpandedTables((prev) => ({
+                                        ...prev,
+                                        [tableKey]: !(prev[tableKey] ?? !tablesCollapsedByDefault),
+                                      }))}
+                                      onDoubleClick={() => void openTableRows(conn, dbName || null, obj.schema, obj.name)}
+                                      title="Click to expand columns · Double-click to select rows · Right-click for actions"
                                     >
                                       <span className="flex min-w-0 items-center gap-1 truncate">
                                         {tableExpanded ? (
@@ -835,7 +850,8 @@ export function Sidebar({ width }: SidebarProps) {
                                           <ChevronRight className="h-3 w-3 shrink-0 text-zinc-500" />
                                         )}
                                         <Table2 className="h-3 w-3 shrink-0 text-amber-400/80" />
-                                        <span className="truncate">{obj.name}</span>
+                                        <span className="truncate">{conn.kind === 'SqlServer' || conn.kind === 'Postgres'
+                                          ? `${obj.schema}.${obj.name}` : obj.name}</span>
                                       </span>
                                       <span className="ml-2 shrink-0 text-[10px] text-zinc-500">{obj.columns.length}</span>
                                     </div>
@@ -867,6 +883,8 @@ export function Sidebar({ width }: SidebarProps) {
           })}
         </div>
       </div>
+
+      <DatabaseTreeMenu menu={databaseMenu} close={closeDatabaseMenu} />
     </aside>
   );
 }
