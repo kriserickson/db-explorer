@@ -216,6 +216,7 @@ export interface GridChangesetRequest {
   inserts: Record<string, unknown>[];
   deletes: Record<string, unknown>[];
   database?: string | null;
+  sessionId?: string | null;
 }
 
 export interface GeneratedStatement {
@@ -228,6 +229,7 @@ export interface GridApplyResponse {
   affectedRows: number;
   statements: GeneratedStatement[];
   error?: string | null;
+  session?: SessionStatus | null;
 }
 
 export interface AiChatMessage {

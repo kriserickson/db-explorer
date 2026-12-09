@@ -35,11 +35,52 @@ public static class SqlDialectLexer
         var current = new StringBuilder();
         var i = 0;
         var n = sql.Length;
-        var triggerBeginDepth = 0;
-        var pendingTriggerHeader = false;
+        var delimiter = ";";
+        var compoundDepth = 0;
+        var pendingCompoundHeader = false;
+        var prevKeyword = string.Empty;
+        var prevPrevKeyword = string.Empty;
+
+        void FinalizeCurrent()
+        {
+            pendingCompoundHeader = false;
+            compoundDepth = 0;
+            prevKeyword = string.Empty;
+            prevPrevKeyword = string.Empty;
+            var trimmed = current.ToString().Trim();
+            if (!string.IsNullOrEmpty(trimmed) && !IsCommentsOnly(trimmed, kind))
+            {
+                statements.Add(trimmed);
+            }
+            current.Clear();
+        }
 
         while (i < n)
         {
+            var atLineStart = i == 0 || sql[i - 1] == '\n';
+            if (atLineStart && compoundDepth == 0 && (kind == DatabaseKind.MySql || kind == DatabaseKind.Firebird))
+            {
+                var lineEnd = sql.IndexOf('\n', i);
+                if (lineEnd < 0) lineEnd = n;
+                var lineText = sql[i..lineEnd].TrimEnd('\r');
+
+                if (kind == DatabaseKind.MySql && TryMatchMySqlDelimiterDirective(lineText, out var nextMysqlDelim))
+                {
+                    FinalizeCurrent();
+                    delimiter = nextMysqlDelim;
+                    i = lineEnd < n ? lineEnd + 1 : n;
+                    continue;
+                }
+
+                if (kind == DatabaseKind.Firebird && TryMatchFirebirdSetTerm(lineText, delimiter, out var nextFbDelim))
+                {
+                    FinalizeCurrent();
+                    delimiter = nextFbDelim;
+                    i = lineEnd < n ? lineEnd + 1 : n;
+                    continue;
+                }
+            }
+
             if (TrySkipComment(sql, i, kind, out var commentEnd, out _))
             {
                 current.Append(sql, i, commentEnd - i);
@@ -54,46 +95,121 @@ public static class SqlDialectLexer
                 continue;
             }
 
-            var ch = sql[i];
-
-            // Track SQLite `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END;` blocks so internal `;` do not split
-            if (kind == DatabaseKind.Sqlite && (char.IsLetter(ch) || ch == '_'))
+            if (compoundDepth == 0 && !(kind == DatabaseKind.Firebird && pendingCompoundHeader) && MatchesAt(sql, i, delimiter))
             {
-                var wordStart = i;
-                while (i < n && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_')) i++;
-                var word = sql[wordStart..i];
-                current.Append(word);
-
-                if (word.Equals("TRIGGER", StringComparison.OrdinalIgnoreCase))
-                {
-                    var prevWord = ExtractPrecedingWord(current.ToString(), current.Length - word.Length);
-                    if (prevWord is "CREATE" or "TEMP" or "TEMPORARY" or "EXISTS")
-                    {
-                        pendingTriggerHeader = true;
-                    }
-                }
-                else if (pendingTriggerHeader && word.Equals("BEGIN", StringComparison.OrdinalIgnoreCase))
-                {
-                    triggerBeginDepth++;
-                    pendingTriggerHeader = false;
-                }
-                else if (triggerBeginDepth > 0 && word.Equals("END", StringComparison.OrdinalIgnoreCase))
-                {
-                    triggerBeginDepth--;
-                }
+                FinalizeCurrent();
+                i += delimiter.Length;
                 continue;
             }
 
-            if (ch == ';' && triggerBeginDepth == 0)
+            var ch = sql[i];
+
+            if (char.IsLetter(ch) || ch == '_')
             {
-                pendingTriggerHeader = false;
-                var trimmed = current.ToString().Trim();
-                if (!string.IsNullOrEmpty(trimmed) && !IsCommentsOnly(trimmed, kind))
+                var wordStart = i;
+                while (i < n && (char.IsLetterOrDigit(sql[i]) || sql[i] is '_' or '$'))
                 {
-                    statements.Add(trimmed);
+                    if (delimiter != ";" && MatchesAt(sql, i, delimiter))
+                    {
+                        break;
+                    }
+                    i++;
                 }
-                current.Clear();
-                i++;
+                var word = sql[wordStart..i];
+                var upper = word.ToUpperInvariant();
+                current.Append(word);
+
+                if (kind == DatabaseKind.Sqlite)
+                {
+                    if (upper == "TRIGGER" && prevKeyword is "CREATE" or "TEMP" or "TEMPORARY" or "EXISTS")
+                    {
+                        pendingCompoundHeader = true;
+                    }
+                    else if (pendingCompoundHeader && upper == "BEGIN")
+                    {
+                        compoundDepth++;
+                        pendingCompoundHeader = false;
+                    }
+                    else if (compoundDepth > 0 && upper == "CASE")
+                    {
+                        compoundDepth++;
+                    }
+                    else if (compoundDepth > 0 && upper == "END")
+                    {
+                        compoundDepth--;
+                    }
+                }
+                else if (kind == DatabaseKind.Firebird)
+                {
+                    // Firebird PSQL blocks can contain `DECLARE VARIABLE ...;` semicolons between header and `BEGIN`
+                    if ((upper == "BLOCK" && prevKeyword == "EXECUTE") ||
+                        (upper is "PROCEDURE" or "TRIGGER" or "FUNCTION" &&
+                         (prevKeyword is "CREATE" or "RECREATE" or "ALTER" or "OR" ||
+                          prevPrevKeyword is "CREATE" or "RECREATE" or "ALTER")))
+                    {
+                        pendingCompoundHeader = true;
+                    }
+                    else if (upper == "BEGIN")
+                    {
+                        compoundDepth++;
+                        pendingCompoundHeader = false;
+                    }
+                    else if (compoundDepth > 0 && upper == "CASE")
+                    {
+                        compoundDepth++;
+                    }
+                    else if (compoundDepth > 0 && upper == "END")
+                    {
+                        compoundDepth--;
+                    }
+                }
+                else if (kind == DatabaseKind.MySql)
+                {
+                    if (upper is "TRIGGER" or "PROCEDURE" or "FUNCTION" or "EVENT" &&
+                        (prevKeyword is "CREATE" or "TEMP" or "TEMPORARY" or "EXISTS" || prevPrevKeyword == "CREATE"))
+                    {
+                        pendingCompoundHeader = true;
+                    }
+                    else if (upper == "BEGIN" && (pendingCompoundHeader || compoundDepth > 0))
+                    {
+                        compoundDepth++;
+                        pendingCompoundHeader = false;
+                    }
+                    else if (compoundDepth > 0 && upper == "CASE")
+                    {
+                        compoundDepth++;
+                    }
+                    else if (compoundDepth > 0 && upper == "END")
+                    {
+                        var nextWord = PeekNextWordUpper(sql, i, delimiter);
+                        if (nextWord is not ("IF" or "LOOP" or "WHILE" or "REPEAT"))
+                        {
+                            compoundDepth--;
+                        }
+                    }
+                }
+                else if (kind == DatabaseKind.SqlServer)
+                {
+                    if (upper == "BEGIN")
+                    {
+                        var nextWord = PeekNextWordUpper(sql, i, delimiter);
+                        if (nextWord is not ("TRAN" or "TRANSACTION" or "DISTRIBUTED"))
+                        {
+                            compoundDepth++;
+                        }
+                    }
+                    else if (compoundDepth > 0 && upper == "CASE")
+                    {
+                        compoundDepth++;
+                    }
+                    else if (compoundDepth > 0 && upper == "END")
+                    {
+                        compoundDepth--;
+                    }
+                }
+
+                prevPrevKeyword = prevKeyword;
+                prevKeyword = upper;
                 continue;
             }
 
@@ -101,13 +217,64 @@ public static class SqlDialectLexer
             i++;
         }
 
-        var tail = current.ToString().Trim();
-        if (!string.IsNullOrEmpty(tail) && !IsCommentsOnly(tail, kind))
-        {
-            statements.Add(tail);
-        }
-
+        FinalizeCurrent();
         return statements;
+    }
+
+    private static bool MatchesAt(string sql, int index, string value)
+        => index + value.Length <= sql.Length &&
+           sql.AsSpan(index, value.Length).Equals(value.AsSpan(), StringComparison.Ordinal);
+
+    private static string PeekNextWordUpper(string sql, int index, string delimiter)
+    {
+        var i = index;
+        var n = sql.Length;
+        while (i < n && char.IsWhiteSpace(sql[i])) i++;
+        if (i >= n || (!char.IsLetter(sql[i]) && sql[i] != '_')) return string.Empty;
+        var start = i;
+        while (i < n && (char.IsLetterOrDigit(sql[i]) || sql[i] is '_' or '$'))
+        {
+            if (delimiter != ";" && MatchesAt(sql, i, delimiter)) break;
+            i++;
+        }
+        return sql[start..i].ToUpperInvariant();
+    }
+
+    private static bool TryMatchMySqlDelimiterDirective(string line, out string nextDelimiter)
+    {
+        var trimmed = line.Trim();
+        if (trimmed.StartsWith("DELIMITER", StringComparison.OrdinalIgnoreCase) &&
+            trimmed.Length > 9 &&
+            char.IsWhiteSpace(trimmed[9]))
+        {
+            var rest = trimmed[9..].Trim();
+            if (!string.IsNullOrEmpty(rest) && !rest.Any(char.IsWhiteSpace))
+            {
+                nextDelimiter = rest;
+                return true;
+            }
+        }
+        nextDelimiter = string.Empty;
+        return false;
+    }
+
+    private static bool TryMatchFirebirdSetTerm(string line, string currentDelimiter, out string nextDelimiter)
+    {
+        var trimmed = line.Trim();
+        if (trimmed.EndsWith(currentDelimiter, StringComparison.Ordinal))
+        {
+            var withoutDelim = trimmed[..^currentDelimiter.Length].TrimEnd();
+            var parts = withoutDelim.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 3 &&
+                parts[0].Equals("SET", StringComparison.OrdinalIgnoreCase) &&
+                parts[1].Equals("TERM", StringComparison.OrdinalIgnoreCase))
+            {
+                nextDelimiter = parts[2];
+                return true;
+            }
+        }
+        nextDelimiter = string.Empty;
+        return false;
     }
 
     public static string StripComments(string sql, DatabaseKind kind = DatabaseKind.Sqlite)

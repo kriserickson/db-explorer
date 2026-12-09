@@ -65,6 +65,7 @@ export interface ResultTarget {
   projectId: string;
   connectionId: string;
   database: string | null;
+  sessionId?: string | null;
   sql: string;
   queryId: string;
   safeToRefresh: boolean;
@@ -226,6 +227,7 @@ interface WorkspaceState {
     action: 'begin' | 'commit' | 'rollback' | 'set_autocommit',
     autoCommit?: boolean
   ) => Promise<void>;
+  updateTabSessionStatus: (projectId: string, tabId: string, session: SessionStatus) => void;
   resetActiveTabSession: () => Promise<void>;
   toggleTabStatementSelection: (tabId: string, statementIndex: number, rangeAnchorIndex?: number | null) => void;
   setTabSelectedStatements: (tabId: string, indices: number[]) => void;
@@ -337,6 +339,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       pageSize?: number;
       sortColumn?: string | null;
       sortDirection?: 'asc' | 'desc' | null;
+      sessionId?: string | null;
     }
   ) => {
     const queryId = generateQueryId();
@@ -347,11 +350,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     const currentTabs = get().activeProjectId === projectId ? get().tabs : (get().tabsByProject[projectId] ?? []);
     const targetTab = currentTabs.find((t) => t.tabId === tabId);
-    const sessionId = targetTab?.sessionId ?? tabId;
+    const isTabTarget = Boolean(
+      targetTab &&
+      targetTab.connectionId === connectionId &&
+      (targetTab.database ?? null) === (database ?? null)
+    );
+    const sessionId =
+      queryOpts?.sessionId !== undefined
+        ? queryOpts.sessionId
+        : isTabTarget
+          ? (targetTab?.sessionId ?? tabId)
+          : null;
+    const ownsTabSession = Boolean(
+      sessionId &&
+      targetTab &&
+      sessionId === (targetTab.sessionId ?? targetTab.tabId)
+    );
 
     updateProjectTab(projectId, tabId, (t) => ({
       ...t,
-      sessionId: t.sessionId ?? sessionId,
+      sessionId: ownsTabSession ? (t.sessionId ?? sessionId ?? undefined) : t.sessionId,
       isExecuting: true,
       activeQueryId: queryId,
       resultStale: false,
@@ -368,11 +386,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sessionId,
       });
       const setCount = result.resultSets?.length ?? 1;
-      const liveDatabase = result.session?.database ?? database;
+      const liveDatabase = ownsTabSession ? (result.session?.database ?? database) : database;
       const target: ResultTarget = {
         projectId,
         connectionId,
         database: liveDatabase,
+        sessionId,
         sql,
         queryId: result.queryId,
         safeToRefresh: Boolean(result.safeToRefresh),
@@ -387,8 +406,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           ? {
               ...t,
               isExecuting: false,
-              database: result.session?.database ? result.session.database : t.database,
-              sessionStatus: result.session ?? t.sessionStatus ?? null,
+              database: ownsTabSession && result.session?.database ? result.session.database : t.database,
+              sessionStatus: ownsTabSession ? (result.session ?? t.sessionStatus ?? null) : t.sessionStatus,
               queryResult: result,
               resultTarget: target,
               resultStale: false,
@@ -397,7 +416,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             }
           : t
       );
-      if (result.session?.database && result.session.database !== database) {
+      if (ownsTabSession && result.session?.database && result.session.database !== database) {
         if (!get().schemas[schemaCacheKey(connectionId, result.session.database)]) {
           void get().refreshSchema(connectionId, false, result.session.database);
         }
@@ -405,11 +424,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (get().activeProjectId === projectId) {
         void get().loadQueryRuns();
       }
-      const txSuffix = result.session?.transactionAborted
-        ? ' · TX ABORTED (ROLLBACK required)'
-        : result.session?.inTransaction
-          ? ' · IN TRANSACTION'
-          : '';
+      const txSuffix = ownsTabSession
+        ? result.session?.transactionAborted
+          ? ' · TX ABORTED (ROLLBACK required)'
+          : result.session?.inTransaction
+            ? ' · IN TRANSACTION'
+            : ''
+        : '';
       set({
         statusMessage: result.error
           ? `Query error (${result.durationMs} ms)${txSuffix}`
@@ -1277,6 +1298,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         pageSize: target.pageSize ?? state.gridPageSize,
         sortColumn: target.sortColumn ?? null,
         sortDirection: target.sortDirection ?? null,
+        sessionId: target.sessionId,
       });
     },
 
@@ -1291,6 +1313,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         pageSize: target.pageSize ?? gridPageSize,
         sortColumn: target.sortColumn ?? null,
         sortDirection: target.sortDirection ?? null,
+        sessionId: target.sessionId,
       });
     },
 
@@ -1307,6 +1330,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         pageSize: clamped,
         sortColumn: target.sortColumn ?? null,
         sortDirection: target.sortDirection ?? null,
+        sessionId: target.sessionId,
       });
     },
 
@@ -1320,6 +1344,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         pageSize: target.pageSize ?? gridPageSize,
         sortColumn: columnName,
         sortDirection: columnName ? (direction ?? 'asc') : null,
+        sessionId: target.sessionId,
       });
     },
 
@@ -1375,6 +1400,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           statusMessage: `Transaction ${action} failed: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
+    },
+
+    updateTabSessionStatus: (projectId, tabId, session) => {
+      updateProjectTab(projectId, tabId, (t) =>
+        (t.sessionId ?? t.tabId) === session.sessionId
+          ? {
+              ...t,
+              sessionStatus: session,
+              database: session.database ? session.database : t.database,
+            }
+          : t
+      );
     },
 
     resetActiveTabSession: async () => {

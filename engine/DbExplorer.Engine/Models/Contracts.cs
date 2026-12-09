@@ -303,7 +303,8 @@ public sealed record GridChangesetRequest(
     List<GridRowUpdate> Updates,
     List<Dictionary<string, object?>> Inserts,
     List<Dictionary<string, object?>> Deletes,
-    string? Database = null
+    string? Database = null,
+    string? SessionId = null
 );
 
 public sealed record GeneratedStatement(string Sql, Dictionary<string, object?> Parameters);
@@ -312,7 +313,8 @@ public sealed record GridApplyResponse(
     bool Applied,
     int AffectedRows,
     List<GeneratedStatement> Statements,
-    string? Error = null
+    string? Error = null,
+    SessionStatus? Session = null
 );
 
 public sealed record AiChatMessage(string Role, string Content);

@@ -186,6 +186,122 @@ describe('useWorkspaceStore', () => {
     expect(useWorkspaceStore.getState().tabs).toHaveLength(0);
   });
 
+  it('keeps off-target history runs out of the active tab live session and binds refreshes off-target', async () => {
+    useWorkspaceStore.setState({ activeProjectId: 'proj_a' });
+    useWorkspaceStore.getState().openScratchTab({ content: 'SELECT 1;', connectionId: 'c1', database: 'db_a' });
+    const tab = useWorkspaceStore.getState().tabs[0];
+
+    // Simulate active open transaction on connection c1 / db_a
+    const txSession = {
+      sessionId: tab.sessionId!,
+      projectId: 'proj_a',
+      connectionId: 'c1',
+      kind: 'Sqlite' as const,
+      database: 'db_a',
+      isOpen: true,
+      inTransaction: true,
+      transactionAborted: false,
+      autoCommit: true,
+      transactionDepth: 1,
+    };
+    useWorkspaceStore.getState().updateTabSessionStatus('proj_a', tab.tabId, txSession);
+
+    vi.mocked(api.executeQuery).mockResolvedValueOnce({
+      queryId: 'q_off',
+      columns: [{ ordinal: 0, name: 'x', dataTypeName: 'INT', isKey: false, isUnique: false, isReadOnly: true, isAutoIncrement: false, allowDbNull: false }],
+      rows: [[1]],
+      rowsAffected: 0,
+      durationMs: 2,
+      truncated: false,
+      editability: { editable: false, keyColumns: [], editableColumns: [] },
+      safeToRefresh: true,
+      canPageAndSort: true,
+      page: 1,
+      pageSize: 100,
+      hasMore: true,
+    });
+
+    // Run a history query targeting a DIFFERENT connection ('c2') while tab holds open tx on 'c1'
+    await useWorkspaceStore.getState().runActiveQuery('SELECT 99;', { connectionId: 'c2', database: 'db_b' });
+
+    // Must NOT pass tab's sessionId (must use ephemeral sessionId: null)
+    expect(api.executeQuery).toHaveBeenLastCalledWith(
+      'proj_a',
+      'c2',
+      'SELECT 99;',
+      null,
+      'db_b',
+      expect.any(String),
+      expect.objectContaining({ sessionId: null })
+    );
+    // Active tab's sessionStatus and database must remain untouched on c1 / db_a!
+    const afterOffTarget = useWorkspaceStore.getState().tabs[0];
+    expect(afterOffTarget.sessionStatus?.inTransaction).toBe(true);
+    expect(afterOffTarget.sessionStatus?.connectionId).toBe('c1');
+    expect(afterOffTarget.database).toBe('db_a');
+    expect(afterOffTarget.resultTarget?.sessionId).toBeNull();
+
+    // Paging that off-target result must also stay off-target (sessionId: null)
+    vi.mocked(api.executeQuery).mockResolvedValueOnce({
+      queryId: 'q_off_2',
+      columns: [],
+      rows: [],
+      rowsAffected: 0,
+      durationMs: 2,
+      truncated: false,
+      editability: { editable: false, keyColumns: [], editableColumns: [] },
+      safeToRefresh: true,
+      canPageAndSort: true,
+      page: 2,
+      pageSize: 100,
+    });
+    await useWorkspaceStore.getState().goToResultPage(2);
+    expect(api.executeQuery).toHaveBeenLastCalledWith(
+      'proj_a',
+      'c2',
+      'SELECT 99;',
+      null,
+      'db_b',
+      expect.any(String),
+      expect.objectContaining({ page: 2, sessionId: null })
+    );
+  });
+
+  it('uses cursor column to resolve Run Current Statement when multiple statements share one line', async () => {
+    const sql = 'DELETE FROM scratch; SELECT 1;';
+    useWorkspaceStore.setState({ activeProjectId: 'proj_a' });
+    useWorkspaceStore.getState().openScratchTab({ content: sql, connectionId: 'c1' });
+    const { activeTabId } = useWorkspaceStore.getState();
+    if (!activeTabId) throw new Error('Expected active tab');
+
+    const model = { getValue: () => sql };
+    const editor = {
+      getModel: () => model,
+      getPosition: () => ({ lineNumber: 1, column: 25 }), // Inside `SELECT 1;`
+      focus: vi.fn(),
+    } as unknown as Parameters<typeof runEditorQuery>[0];
+
+    vi.mocked(api.executeQuery).mockResolvedValueOnce({
+      queryId: 'q_sel',
+      columns: [],
+      rows: [],
+      rowsAffected: 0,
+      durationMs: 1,
+      truncated: false,
+      editability: { editable: false, keyColumns: [], editableColumns: [] },
+    });
+
+    const runPromise = runEditorQuery(editor, activeTabId);
+    const dlg = useDialogStore.getState().active;
+    if (dlg?.kind !== 'choice') throw new Error('Expected choice dialog');
+    useDialogStore.getState().close();
+    dlg.resolve('current');
+    await runPromise;
+
+    expect(api.executeQuery).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.executeQuery).mock.calls[0][2]).toBe('SELECT 1;');
+  });
+
   it('preserves unsaved scratch consoles across project switches', async () => {
     vi.mocked(api.getSqlFile).mockResolvedValueOnce({ file: projA.files[0], content: 'SELECT 1;' });
     await useWorkspaceStore.getState().selectProject('proj_a');

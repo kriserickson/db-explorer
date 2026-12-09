@@ -88,6 +88,7 @@ export function ResultsGrid() {
     goToResultPage,
     setGridPageSize,
     sortActiveResult,
+    updateTabSessionStatus,
     requestAiFixForError,
     openConnectionModal,
     setShowSshModal,
@@ -307,6 +308,7 @@ export function ResultsGrid() {
       inserts,
       deletes,
       database: resultTarget.database,
+      sessionId: resultTarget.sessionId ?? null,
     };
   };
 
@@ -387,6 +389,9 @@ export function ResultsGrid() {
     setApplying(true);
     try {
       const res = await api.applyGridChanges(cs);
+      if (res.session) {
+        updateTabSessionStatus(originTarget.projectId, originTabId, res.session);
+      }
       if (res.error) {
         setStatusMessage(`Grid apply failed: ${res.error}`);
       } else {
@@ -394,7 +399,12 @@ export function ResultsGrid() {
         setInsertDrafts({});
         setInsertErrors({});
         clearPendingEditsForResult(originTarget.projectId, originTabId, originTarget.queryId, originResultSetIndex);
-        setStatusMessage(`Committed ${res.affectedRows} row change(s) in transaction.`);
+        const appliedInOpenTx = Boolean(res.session?.inTransaction);
+        setStatusMessage(
+          appliedInOpenTx
+            ? `Applied ${res.affectedRows} row change(s) in active transaction (uncommitted).`
+            : `Committed ${res.affectedRows} row change(s) in transaction.`
+        );
 
         // Only auto-refresh if the original query was a single read-only SELECT statement
         if (originTarget.safeToRefresh) {
@@ -402,7 +412,9 @@ export function ResultsGrid() {
         } else {
           markResultStale(originTarget.projectId, originTabId, originTarget.queryId);
           setStatusMessage(
-            `Committed ${res.affectedRows} row change(s). Script not auto-re-executed because it contains multiple or non-SELECT statements.`
+            appliedInOpenTx
+              ? `Applied ${res.affectedRows} row change(s) in active transaction (uncommitted). Script not auto-re-executed because it contains multiple or non-SELECT statements.`
+              : `Committed ${res.affectedRows} row change(s). Script not auto-re-executed because it contains multiple or non-SELECT statements.`
           );
         }
       }

@@ -25,7 +25,12 @@ import {
   getDialectDisplayName,
   getMonacoLanguageForKind,
 } from '../utils/sqlDialectLanguages';
-import { findStatementAtLine, parseSqlStatements, type SqlStatement } from '../utils/sqlStatements';
+import {
+  findStatementAtLine,
+  findStatementAtOffset,
+  parseSqlStatements,
+  type SqlStatement,
+} from '../utils/sqlStatements';
 import { EditorTabs } from './EditorTabs';
 import { FlatSelect } from './FlatSelect';
 
@@ -101,7 +106,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
     }
   }, [activeTab, validSelectedIndices, setTabSelectedStatements]);
 
-  const [cursorLine, setCursorLine] = useState(1);
+  const [cursorOffset, setCursorOffset] = useState(0);
   const [editorMountSeq, setEditorMountSeq] = useState(0);
   const mountedEditor = useRef<{
     editor: Parameters<OnMount>[0];
@@ -115,7 +120,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
 
   useEffect(() => {
     lastClickedStmtRef.current = null;
-    setCursorLine(1);
+    setCursorOffset(0);
   }, [activeTab?.tabId]);
 
   const runQuery = useCallback(() => {
@@ -132,7 +137,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
 
     const { monaco, decorations } = mounted;
     const nextDecorations: monacoNs.editor.IModelDeltaDecoration[] = [];
-    const activeStmt = findStatementAtLine(statements, cursorLine);
+    const activeStmt = findStatementAtOffset(statements, cursorOffset);
 
     for (const stmt of statements) {
       const isSelected = selectedSet.has(stmt.index);
@@ -195,7 +200,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
     }
 
     decorations.set(nextDecorations);
-  }, [activeTab?.tabId, statements, selectedSet, cursorLine, editorMountSeq]);
+  }, [activeTab?.tabId, statements, selectedSet, cursorOffset, editorMountSeq]);
 
   const sessionTooltip = useMemo(() => {
     const dialect = getDialectDisplayName(dialectKind);
@@ -433,7 +438,8 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
               setEditorMountSeq((n) => n + 1);
 
               const cursorDisposable = editor.onDidChangeCursorPosition((ev) => {
-                setCursorLine(ev.position.lineNumber);
+                const m = editor.getModel();
+                setCursorOffset(m ? m.getOffsetAt(ev.position) : 0);
               });
 
               const mouseDisposable = editor.onMouseDown((ev) => {

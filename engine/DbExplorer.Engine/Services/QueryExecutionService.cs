@@ -49,21 +49,33 @@ public sealed partial class QueryExecutionService
             ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
 
         var session = await _sessions.GetOrOpenAsync(sessionId, project, config, req.Database, OpenConnectionAsync, ct);
-        await session.Gate.WaitAsync(ct);
+        if (!await session.TryEnterAsync(ct))
+        {
+            throw new OperationCanceledException("Database session was closed while acquiring transaction lock.");
+        }
+
+        var shouldInvalidate = false;
         try
         {
-            var status = await _sessions.ExecuteTransactionActionAsync(session, req.Action, req.AutoCommit, ct);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, session.ClosingToken);
+            var status = await _sessions.ExecuteTransactionActionAsync(session, req.Action, req.AutoCommit, linked.Token);
             return new SessionTransactionResponse(status);
         }
         catch (Exception ex)
         {
-            await _sessions.InvalidateBrokenSessionAsync(session);
-            var fallbackStatus = await _sessions.InspectStateAsync(session, CancellationToken.None);
+            shouldInvalidate = session.Connection.State != System.Data.ConnectionState.Open;
+            var fallbackStatus = session.IsClosing
+                ? session.ToStatus()
+                : await _sessions.InspectStateAsync(session, CancellationToken.None);
             return new SessionTransactionResponse(fallbackStatus, ex.Message);
         }
         finally
         {
-            session.Gate.Release();
+            session.Exit();
+            if (shouldInvalidate)
+            {
+                await _sessions.InvalidateBrokenSessionAsync(session);
+            }
         }
     }
 
@@ -341,6 +353,7 @@ public sealed partial class QueryExecutionService
 
         DatabaseSession? persistentSession = null;
         var sessionLockHeld = false;
+        CancellationTokenSource? sessionLinkedCts = null;
         DbConnection? ephemeralConn = null;
         TunnelLease? ephemeralTunnel = null;
 
@@ -349,6 +362,7 @@ public sealed partial class QueryExecutionService
             var cachedSchema = _appDb.GetCachedSchema(config.Id, effectiveDb);
             DbConnection conn;
             IDatabaseProvider provider;
+            CancellationToken execCt;
 
             if (!string.IsNullOrWhiteSpace(req.SessionId))
             {
@@ -359,8 +373,13 @@ public sealed partial class QueryExecutionService
                     req.Database,
                     OpenConnectionAsync,
                     linkedCts.Token);
-                await persistentSession.Gate.WaitAsync(linkedCts.Token);
+                if (!await persistentSession.TryEnterAsync(linkedCts.Token))
+                {
+                    throw new OperationCanceledException("Database session was closed before query execution began.");
+                }
                 sessionLockHeld = true;
+                sessionLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token, persistentSession.ClosingToken);
+                execCt = sessionLinkedCts.Token;
                 conn = persistentSession.Connection;
                 provider = persistentSession.Provider;
             }
@@ -369,6 +388,7 @@ public sealed partial class QueryExecutionService
                 var opened = await OpenConnectionAsync(project, config, linkedCts.Token, req.Database);
                 ephemeralConn = opened.Connection;
                 ephemeralTunnel = opened.Tunnel;
+                execCt = linkedCts.Token;
                 conn = opened.Connection;
                 provider = opened.Provider;
             }
@@ -377,7 +397,7 @@ public sealed partial class QueryExecutionService
             {
                 try
                 {
-                    cachedSchema = await provider.IntrospectSchemaAsync(conn, config, linkedCts.Token);
+                    cachedSchema = await provider.IntrospectSchemaAsync(conn, config, execCt);
                     _appDb.SaveSchemaCache(cachedSchema, effectiveDb ?? cachedSchema.DatabaseName);
                 }
                 catch { /* Schema cache warm-up is best-effort */ }
@@ -451,7 +471,7 @@ public sealed partial class QueryExecutionService
                     cmd.CommandText = sqlToExecute;
                     cmd.CommandTimeout = 60;
 
-                    await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, linkedCts.Token);
+                    await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, execCt);
                     do
                     {
                         var columns = ReadColumns(reader);
@@ -460,7 +480,7 @@ public sealed partial class QueryExecutionService
                         var rows = new List<object?[]>();
                         var truncated = false;
 
-                        while (await reader.ReadAsync(linkedCts.Token))
+                        while (await reader.ReadAsync(execCt))
                         {
                             if (rows.Count >= batchMaxRows)
                             {
@@ -496,7 +516,7 @@ public sealed partial class QueryExecutionService
                         ));
                         totalRows += rows.Count;
                     }
-                    while (await reader.NextResultAsync(linkedCts.Token));
+                    while (await reader.NextResultAsync(execCt));
 
                     // Read RecordsAffected once per command after draining all result sets (avoids double-counting cumulative counts)
                     if (reader.RecordsAffected > 0)
@@ -559,7 +579,7 @@ public sealed partial class QueryExecutionService
         {
             sw.Stop();
             SessionStatus? errorSessionStatus = null;
-            if (persistentSession is not null && sessionLockHeld)
+            if (persistentSession is not null && sessionLockHeld && !persistentSession.IsClosing)
             {
                 try
                 {
@@ -587,13 +607,15 @@ public sealed partial class QueryExecutionService
         finally
         {
             _activeQueries.TryRemove(queryId, out _);
+            sessionLinkedCts?.Dispose();
             var brokenSession = persistentSession is not null &&
+                !persistentSession.IsClosing &&
                 persistentSession.Connection.State != System.Data.ConnectionState.Open
                 ? persistentSession
                 : null;
             if (sessionLockHeld && persistentSession is not null)
             {
-                persistentSession.Gate.Release();
+                persistentSession.Exit();
             }
             if (brokenSession is not null)
             {
@@ -628,6 +650,64 @@ public sealed partial class QueryExecutionService
             var provider = _providers.Resolve(config.Kind);
             var stmts = _gridEdit.BuildStatements(provider, req);
             return new GridApplyResponse(false, 0, stmts);
+        }
+
+        // If the tab's persistent session has an active transaction (or manual autocommit=off),
+        // apply grid writes inside that session's transaction using a savepoint so Rollback/Commit stay consistent.
+        if (!string.IsNullOrWhiteSpace(req.SessionId))
+        {
+            var openSession = _sessions.TryGetOpenSession(req.SessionId, req.ProjectId, req.ConnectionId, req.Database, config);
+            if (openSession is not null && await openSession.TryEnterAsync(ct))
+            {
+                var shouldInvalidate = false;
+                try
+                {
+                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, openSession.ClosingToken);
+                    var currentStatus = await _sessions.InspectStateAsync(openSession, linked.Token);
+
+                    if (openSession.TransactionAborted)
+                    {
+                        var stmts = _gridEdit.BuildStatements(openSession.Provider, req);
+                        return new GridApplyResponse(
+                            false,
+                            0,
+                            stmts,
+                            "Active transaction is in an aborted state. Roll back the transaction before applying grid edits.",
+                            currentStatus);
+                    }
+
+                    if (openSession.InTransaction || !openSession.AutoCommit)
+                    {
+                        if (!openSession.InTransaction)
+                        {
+                            await _sessions.ExecuteTransactionActionAsync(openSession, "begin", null, linked.Token);
+                        }
+
+                        var txResult = await _gridEdit.ApplyChangesetInActiveTransactionAsync(
+                            openSession.Connection,
+                            openSession.Provider,
+                            config.Kind,
+                            openSession.ManagedTransaction,
+                            req,
+                            linked.Token);
+                        var updatedStatus = await _sessions.InspectStateAsync(openSession, CancellationToken.None);
+                        return txResult with { Session = updatedStatus };
+                    }
+                }
+                catch
+                {
+                    shouldInvalidate = openSession.Connection.State != System.Data.ConnectionState.Open;
+                    throw;
+                }
+                finally
+                {
+                    openSession.Exit();
+                    if (shouldInvalidate)
+                    {
+                        await _sessions.InvalidateBrokenSessionAsync(openSession);
+                    }
+                }
+            }
         }
 
         var (conn, resolvedProvider, tunnel) = await OpenConnectionAsync(project, config, ct, req.Database);

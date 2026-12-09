@@ -231,4 +231,176 @@ public sealed class SessionAndDialectTests : IDisposable
         inTx = SqlDialectLexer.UpdateTrackedTransactionState("COMMIT;", DatabaseKind.MySql, inTx, currentAutoCommit: true);
         Assert.False(inTx);
     }
+
+    [Fact]
+    public async Task ApplyGridChangesAsync_InsideActiveSessionTransaction_RollsBackWithOuterTransactionAndPreservesSavepointOnError()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-grid-tx"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        using var sessions = new DatabaseSessionManager();
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var exec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine(), sessions);
+
+        var proj = projects.CreateProject(new CreateProjectRequest("GridTx", Path.Combine(_tempDir, "proj-grid-tx")));
+        var dbPath = Path.Combine(_tempDir, "grid-tx.sqlite");
+        var conn = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig { Id = "", Name = "Local", Kind = DatabaseKind.Sqlite, FilePath = dbPath }, null));
+
+        const string sessionId = "tab_grid_tx";
+
+        await exec.ExecuteAsync(new ExecuteQueryRequest(
+            proj.Id, conn.Id,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO items VALUES (1, 'orig');",
+            SessionId: sessionId), CancellationToken.None);
+
+        // Start outer transaction via session API
+        var beginRes = await exec.ExecuteSessionTransactionAsync(
+            sessionId,
+            new SessionTransactionRequest(proj.Id, conn.Id, "begin"),
+            CancellationToken.None);
+        Assert.True(beginRes.Session.InTransaction);
+
+        // Apply a grid update inside the active transaction
+        var applyRes = await exec.ApplyGridChangesAsync(new GridChangesetRequest(
+            proj.Id,
+            conn.Id,
+            null,
+            "items",
+            ["id"],
+            [new GridRowUpdate(
+                new Dictionary<string, object?> { ["id"] = 1 },
+                new Dictionary<string, object?> { ["name"] = "edited-in-tx" })],
+            [],
+            [],
+            SessionId: sessionId), dryRun: false, CancellationToken.None);
+
+        Assert.Null(applyRes.Error);
+        Assert.True(applyRes.Applied);
+        Assert.Equal(1, applyRes.AffectedRows);
+        Assert.True(applyRes.Session?.InTransaction);
+
+        // Visible inside the same session
+        var inTxRead = await exec.ExecuteAsync(new ExecuteQueryRequest(
+            proj.Id, conn.Id, "SELECT name FROM items WHERE id = 1;", SessionId: sessionId), CancellationToken.None);
+        Assert.Equal("edited-in-tx", inTxRead.Rows[0][0]?.ToString());
+
+        // A failing grid edit (NOT NULL violation) rolls back ONLY to the savepoint, leaving earlier tx edit intact
+        var failRes = await exec.ApplyGridChangesAsync(new GridChangesetRequest(
+            proj.Id,
+            conn.Id,
+            null,
+            "items",
+            ["id"],
+            [new GridRowUpdate(
+                new Dictionary<string, object?> { ["id"] = 1 },
+                new Dictionary<string, object?> { ["name"] = null })],
+            [],
+            [],
+            SessionId: sessionId), dryRun: false, CancellationToken.None);
+        Assert.False(failRes.Applied);
+        Assert.NotNull(failRes.Error);
+        Assert.True(failRes.Session?.InTransaction);
+
+        var afterFailRead = await exec.ExecuteAsync(new ExecuteQueryRequest(
+            proj.Id, conn.Id, "SELECT name FROM items WHERE id = 1;", SessionId: sessionId), CancellationToken.None);
+        Assert.Equal("edited-in-tx", afterFailRead.Rows[0][0]?.ToString());
+
+        // Rolling back the outer transaction undoes the grid edit completely!
+        var rbRes = await exec.ExecuteSessionTransactionAsync(
+            sessionId,
+            new SessionTransactionRequest(proj.Id, conn.Id, "rollback"),
+            CancellationToken.None);
+        Assert.False(rbRes.Session.InTransaction);
+
+        var afterRbRead = await exec.ExecuteAsync(new ExecuteQueryRequest(
+            proj.Id, conn.Id, "SELECT name FROM items WHERE id = 1;", SessionId: sessionId), CancellationToken.None);
+        Assert.Equal("orig", afterRbRead.Rows[0][0]?.ToString());
+    }
+
+    [Fact]
+    public async Task CloseSessionAsync_CoordinatesWithInFlightGateHolderWithoutObjectDisposedException()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-close-race"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        using var sessions = new DatabaseSessionManager();
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var exec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine(), sessions);
+
+        var proj = projects.CreateProject(new CreateProjectRequest("CloseRace", Path.Combine(_tempDir, "proj-close-race")));
+        var dbPath = Path.Combine(_tempDir, "close-race.sqlite");
+        var conn = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig { Id = "", Name = "Local", Kind = DatabaseKind.Sqlite, FilePath = dbPath }, null));
+
+        const string sessionId = "tab_race_1";
+        await exec.ExecuteAsync(new ExecuteQueryRequest(proj.Id, conn.Id, "SELECT 1;", SessionId: sessionId), CancellationToken.None);
+
+        var session = sessions.TryGetOpenSession(sessionId, proj.Id, conn.Id, null, conn);
+        Assert.NotNull(session);
+
+        // Hold the session gate as an in-flight command would, then request CloseSessionAsync concurrently
+        Assert.True(await session!.TryEnterAsync(CancellationToken.None));
+        var closeTask = sessions.CloseSessionAsync(sessionId);
+
+        // Closing cancels ClosingToken immediately and waits for holder to Exit() before disposing
+        Assert.True(session.IsClosing);
+        Assert.True(session.ClosingToken.IsCancellationRequested);
+        Assert.False(closeTask.IsCompleted);
+
+        session.Exit();
+        Assert.True(await closeTask);
+        Assert.Null(sessions.TryGetStatus(sessionId));
+    }
+
+    [Fact]
+    public void SqlDialectLexer_PreservesFirebirdCompoundBlocksAndMySqlAttachedCustomDelimiters()
+    {
+        // Firebird SET TERM + EXECUTE BLOCK containing internal semicolons stays one statement
+        var fbWithSetTerm = """
+            SET TERM ^ ;
+            EXECUTE BLOCK AS
+            DECLARE VARIABLE i INT = 1;
+            BEGIN
+                i = i + 1;
+            END^
+            SET TERM ; ^
+            SELECT 1 FROM RDB$DATABASE;
+            """;
+        var fbStmts1 = SqlDialectLexer.SplitTopLevelStatements(fbWithSetTerm, DatabaseKind.Firebird);
+        Assert.Equal(2, fbStmts1.Count);
+        Assert.Contains("DECLARE VARIABLE i INT = 1;", fbStmts1[0]);
+        Assert.Contains("i = i + 1;", fbStmts1[0]);
+        Assert.Equal("SELECT 1 FROM RDB$DATABASE", fbStmts1[1]);
+
+        // Firebird bare EXECUTE BLOCK (already stripped of SET TERM by frontend gutter) stays one statement
+        var fbBareBlock = """
+            EXECUTE BLOCK AS
+            DECLARE VARIABLE i INT = 1;
+            BEGIN
+                i = i + 1;
+            END
+            """;
+        var fbStmts2 = SqlDialectLexer.SplitTopLevelStatements(fbBareBlock, DatabaseKind.Firebird);
+        Assert.Single(fbStmts2);
+        Assert.Contains("i = i + 1;", fbStmts2[0]);
+
+        // MySQL DELIMITER $$ with END$$ attached directly to keyword splits cleanly
+        var mysqlDelim = """
+            DELIMITER $$
+            CREATE PROCEDURE p()
+            BEGIN
+                SELECT 1;
+            END$$
+            DELIMITER ;
+            CALL p();
+            """;
+        var mysqlStmts = SqlDialectLexer.SplitTopLevelStatements(mysqlDelim, DatabaseKind.MySql);
+        Assert.Equal(2, mysqlStmts.Count);
+        Assert.Contains("SELECT 1;", mysqlStmts[0]);
+        Assert.DoesNotContain("DELIMITER", mysqlStmts[0]);
+        Assert.Equal("CALL p()", mysqlStmts[1]);
+    }
 }

@@ -27,9 +27,45 @@ public sealed class DatabaseSession : IAsyncDisposable
     public int TransactionDepth { get; set; }
     public bool TrackedInTransaction { get; set; }
     public DateTimeOffset LastUsedAt { get; set; } = DateTimeOffset.UtcNow;
-    public SemaphoreSlim Gate { get; } = new(1, 1);
 
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly CancellationTokenSource _closingCts = new();
+    private int _closing;
     private int _disposed;
+
+    public bool IsClosing => Volatile.Read(ref _closing) != 0;
+    public CancellationToken ClosingToken => _closingCts.Token;
+
+    public async Task<bool> TryEnterAsync(CancellationToken ct)
+    {
+        if (IsClosing) return false;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _closingCts.Token);
+        try
+        {
+            await _gate.WaitAsync(linked.Token);
+        }
+        catch (OperationCanceledException) when (IsClosing && !ct.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        if (IsClosing)
+        {
+            try { _gate.Release(); } catch (ObjectDisposedException) { }
+            return false;
+        }
+
+        return true;
+    }
+
+    public void Exit()
+    {
+        try { _gate.Release(); } catch (ObjectDisposedException) { }
+    }
 
     public SessionStatus ToStatus() => new(
         SessionId,
@@ -37,7 +73,7 @@ public sealed class DatabaseSession : IAsyncDisposable
         ConnectionId,
         Kind,
         CurrentDatabase ?? RequestedDatabase,
-        Connection.State == ConnectionState.Open && Volatile.Read(ref _disposed) == 0,
+        Connection.State == ConnectionState.Open && !IsClosing && Volatile.Read(ref _disposed) == 0,
         InTransaction,
         TransactionAborted,
         AutoCommit,
@@ -47,24 +83,52 @@ public sealed class DatabaseSession : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _closing, 1) != 0) return;
 
-        if (ManagedTransaction is not null)
+        // Cancel any in-flight command bound to this session so it unwinds promptly
+        try { _closingCts.Cancel(); } catch { }
+
+        // Drain any active command holding the session gate before disposing the connection and gate
+        var acquired = false;
+        try
         {
-            try { await ManagedTransaction.RollbackAsync(); } catch { }
-            try { await ManagedTransaction.DisposeAsync(); } catch { }
-            ManagedTransaction = null;
+            await _gate.WaitAsync();
+            acquired = true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
         }
 
-        try { await Connection.DisposeAsync(); } catch { }
-        if (Connection is SqliteConnection sqliteConn)
+        try
         {
-            // Microsoft.Data.Sqlite pools native handles without dropping TEMP tables on close;
-            // clearing the pool guarantees Reset/Close actually drops session-local TEMP objects.
-            try { SqliteConnection.ClearPool(sqliteConn); } catch { }
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+            if (ManagedTransaction is not null)
+            {
+                try { await ManagedTransaction.RollbackAsync(); } catch { }
+                try { await ManagedTransaction.DisposeAsync(); } catch { }
+                ManagedTransaction = null;
+            }
+
+            try { await Connection.DisposeAsync(); } catch { }
+            if (Connection is SqliteConnection sqliteConn)
+            {
+                // Microsoft.Data.Sqlite pools native handles without dropping TEMP tables on close;
+                // clearing the pool guarantees Reset/Close actually drops session-local TEMP objects.
+                try { SqliteConnection.ClearPool(sqliteConn); } catch { }
+            }
+            try { Tunnel?.Dispose(); } catch { }
         }
-        try { Tunnel?.Dispose(); } catch { }
-        Gate.Dispose();
+        finally
+        {
+            if (acquired)
+            {
+                try { _gate.Release(); } catch { }
+            }
+            try { _closingCts.Dispose(); } catch { }
+            try { _gate.Dispose(); } catch { }
+        }
     }
 }
 
@@ -75,11 +139,32 @@ public sealed class DatabaseSessionManager : IAsyncDisposable, IDisposable
 
     public SessionStatus? TryGetStatus(string sessionId)
     {
-        if (_sessions.TryGetValue(sessionId, out var session))
+        if (_sessions.TryGetValue(sessionId, out var session) && !session.IsClosing)
         {
             return session.ToStatus();
         }
         return null;
+    }
+
+    public DatabaseSession? TryGetOpenSession(
+        string sessionId,
+        string projectId,
+        string connectionId,
+        string? databaseOverride,
+        ConnectionConfig config)
+    {
+        if (!_sessions.TryGetValue(sessionId, out var session) || session.IsClosing) return null;
+        if (session.Connection.State != ConnectionState.Open) return null;
+        if (session.ProjectId != projectId || session.ConnectionId != connectionId || session.Kind != config.Kind)
+            return null;
+
+        var effectiveDb = QueryExecutionService.ResolveEffectiveDatabase(config, databaseOverride);
+        var dbMatches =
+            string.IsNullOrWhiteSpace(databaseOverride) ||
+            string.Equals(session.RequestedDatabase, effectiveDb, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(session.CurrentDatabase, effectiveDb, StringComparison.OrdinalIgnoreCase);
+
+        return dbMatches ? session : null;
     }
 
     public async Task<DatabaseSession> GetOrOpenAsync(
@@ -92,7 +177,7 @@ public sealed class DatabaseSessionManager : IAsyncDisposable, IDisposable
     {
         var effectiveDb = QueryExecutionService.ResolveEffectiveDatabase(config, databaseOverride);
 
-        if (_sessions.TryGetValue(sessionId, out var existing))
+        if (_sessions.TryGetValue(sessionId, out var existing) && !existing.IsClosing)
         {
             var sameTarget =
                 existing.ProjectId == project.Id &&
@@ -109,10 +194,11 @@ public sealed class DatabaseSessionManager : IAsyncDisposable, IDisposable
             }
         }
 
+        DatabaseSession? staleToDispose = null;
         await _registryGate.WaitAsync(ct);
         try
         {
-            if (_sessions.TryGetValue(sessionId, out existing))
+            if (_sessions.TryGetValue(sessionId, out existing) && !existing.IsClosing)
             {
                 var sameTarget =
                     existing.ProjectId == project.Id &&
@@ -127,11 +213,37 @@ public sealed class DatabaseSessionManager : IAsyncDisposable, IDisposable
                     existing.LastUsedAt = DateTimeOffset.UtcNow;
                     return existing;
                 }
+            }
 
-                if (_sessions.TryRemove(sessionId, out var stale))
-                {
-                    await stale.DisposeAsync();
-                }
+            if (_sessions.TryRemove(sessionId, out var stale))
+            {
+                staleToDispose = stale;
+            }
+        }
+        finally
+        {
+            _registryGate.Release();
+        }
+
+        if (staleToDispose is not null)
+        {
+            await staleToDispose.DisposeAsync();
+        }
+
+        await _registryGate.WaitAsync(ct);
+        try
+        {
+            if (_sessions.TryGetValue(sessionId, out existing) && !existing.IsClosing &&
+                existing.ProjectId == project.Id &&
+                existing.ConnectionId == config.Id &&
+                existing.Kind == config.Kind &&
+                existing.Connection.State == ConnectionState.Open &&
+                (string.IsNullOrWhiteSpace(databaseOverride) ||
+                 string.Equals(existing.RequestedDatabase, effectiveDb, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(existing.CurrentDatabase, effectiveDb, StringComparison.OrdinalIgnoreCase)))
+            {
+                existing.LastUsedAt = DateTimeOffset.UtcNow;
+                return existing;
             }
 
             var (conn, provider, tunnel) = await opener(project, config, ct, databaseOverride);
@@ -165,37 +277,46 @@ public sealed class DatabaseSessionManager : IAsyncDisposable, IDisposable
 
     public async Task<bool> CloseSessionAsync(string sessionId)
     {
+        DatabaseSession? removed;
         await _registryGate.WaitAsync();
         try
         {
-            if (_sessions.TryRemove(sessionId, out var session))
-            {
-                await session.DisposeAsync();
-                return true;
-            }
-            return false;
+            _sessions.TryRemove(sessionId, out removed);
         }
         finally
         {
             _registryGate.Release();
         }
+
+        if (removed is not null)
+        {
+            await removed.DisposeAsync();
+            return true;
+        }
+        return false;
     }
 
     public async Task InvalidateBrokenSessionAsync(DatabaseSession session)
     {
-        if (session.Connection.State == ConnectionState.Open) return;
+        if (session.IsClosing || session.Connection.State == ConnectionState.Open) return;
+
+        DatabaseSession? removed = null;
         await _registryGate.WaitAsync();
         try
         {
             if (_sessions.TryGetValue(session.SessionId, out var current) && ReferenceEquals(current, session))
             {
-                _sessions.TryRemove(session.SessionId, out _);
-                await session.DisposeAsync();
+                _sessions.TryRemove(session.SessionId, out removed);
             }
         }
         finally
         {
             _registryGate.Release();
+        }
+
+        if (removed is not null)
+        {
+            await removed.DisposeAsync();
         }
     }
 

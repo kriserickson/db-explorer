@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildExecutableSqlFromStatements,
   findStatementAtLine,
+  findStatementAtOffset,
   parseSqlStatements,
+  positionToOffset,
 } from '../utils/sqlStatements';
 
 describe('sqlStatements (dialect-aware statement parser)', () => {
@@ -126,7 +128,7 @@ describe('sqlStatements (dialect-aware statement parser)', () => {
     expect(stmts[2].sql).toBe('COMMIT;');
   });
 
-  it('handles Firebird q-quoting and joins selected statements safely', () => {
+  it('handles Firebird q-quoting, EXECUTE BLOCK with DECLARE VARIABLE, and joins selected statements safely', () => {
     const sql = [
       "SELECT q'{semi;colon}' FROM RDB$DATABASE;",
       'SELECT 2 FROM RDB$DATABASE;',
@@ -138,5 +140,68 @@ describe('sqlStatements (dialect-aware statement parser)', () => {
     expect(buildExecutableSqlFromStatements([stmts[0], stmts[1]], 'Firebird')).toBe(
       "SELECT q'{semi;colon}' FROM RDB$DATABASE;\n\nSELECT 2 FROM RDB$DATABASE;"
     );
+
+    const fbBlock = [
+      'EXECUTE BLOCK AS',
+      'DECLARE VARIABLE i INT = 1;',
+      'BEGIN',
+      '  i = i + 1;',
+      'END;',
+      'SELECT 1 FROM RDB$DATABASE;',
+    ].join('\n');
+    const fbStmts = parseSqlStatements(fbBlock, 'Firebird');
+    expect(fbStmts).toHaveLength(2);
+    expect(fbStmts[0].sql).toContain('DECLARE VARIABLE i INT = 1;');
+    expect(fbStmts[0].sql).toContain('i = i + 1;');
+    expect(fbStmts[1].sql).toBe('SELECT 1 FROM RDB$DATABASE;');
+  });
+
+  it('preserves SQL Server GO batch boundaries without splitting same-batch local variables', () => {
+    const sql = [
+      'DECLARE @n int = 1;',
+      'SELECT @n;',
+      'GO',
+      'SELECT 2;',
+    ].join('\n');
+
+    const stmts = parseSqlStatements(sql, 'SqlServer');
+    expect(stmts).toHaveLength(3);
+    expect(stmts[0].batchIndex).toBe(0);
+    expect(stmts[1].batchIndex).toBe(0);
+    expect(stmts[2].batchIndex).toBe(1);
+
+    const rebuilt = buildExecutableSqlFromStatements(stmts, 'SqlServer');
+    expect(rebuilt).toBe('DECLARE @n int = 1;\n\nSELECT @n;\nGO\nSELECT 2;');
+  });
+
+  it('handles MySQL custom delimiters attached directly to keywords such as END$$', () => {
+    const sql = [
+      'DELIMITER $$',
+      'CREATE PROCEDURE p()',
+      'BEGIN',
+      '  SELECT 1;',
+      'END$$',
+      'DELIMITER ;',
+      'CALL p();',
+    ].join('\n');
+
+    const stmts = parseSqlStatements(sql, 'MySql');
+    expect(stmts).toHaveLength(2);
+    expect(stmts[0].sql).toContain('SELECT 1;');
+    expect(stmts[0].sql).toMatch(/END$/);
+    expect(stmts[0].sql).not.toContain('DELIMITER');
+    expect(stmts[1].sql).toBe('CALL p();');
+  });
+
+  it('resolves same-line statements accurately using cursor column offset', () => {
+    const sql = 'DELETE FROM scratch; SELECT 1;';
+    const stmts = parseSqlStatements(sql, 'Sqlite');
+    expect(stmts).toHaveLength(2);
+
+    const colInDelete = positionToOffset(sql, 1, 5);
+    expect(findStatementAtOffset(stmts, colInDelete)?.sql).toBe('DELETE FROM scratch;');
+
+    const colInSelect = positionToOffset(sql, 1, 25);
+    expect(findStatementAtOffset(stmts, colInSelect)?.sql).toBe('SELECT 1;');
   });
 });

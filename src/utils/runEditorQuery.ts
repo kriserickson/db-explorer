@@ -4,7 +4,9 @@ import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import {
   buildExecutableSqlFromStatements,
   findStatementAtLine,
+  findStatementAtOffset,
   parseSqlStatements,
+  positionToOffset,
 } from './sqlStatements';
 
 export async function runEditorQuery(
@@ -52,8 +54,17 @@ export async function runEditorQuery(
   }
 
   // 3. Multiple statements with none checked in the gutter -> prompt Current Statement vs All Statements
-  const cursorLine = editorInstance.getPosition()?.lineNumber ?? 1;
-  const currentStmt = findStatementAtLine(statements, cursorLine);
+  const position = editorInstance.getPosition();
+  let currentStmt = null;
+  if (position) {
+    const offset =
+      typeof model.getOffsetAt === 'function'
+        ? model.getOffsetAt(position)
+        : positionToOffset(sql, position.lineNumber, position.column ?? 1);
+    currentStmt = findStatementAtOffset(statements, offset);
+  } else {
+    currentStmt = findStatementAtLine(statements, 1);
+  }
 
   const lineSpanLabel = currentStmt
     ? currentStmt.startLine === currentStmt.endLine

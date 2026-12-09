@@ -277,6 +277,103 @@ public sealed partial class GridEditEngine
         }
     }
 
+    /// <summary>
+    /// Applies a grid changeset inside an already-open session transaction using a dialect savepoint
+    /// so failures roll back only the grid batch without committing or rolling back the outer transaction.
+    /// </summary>
+    public async Task<GridApplyResponse> ApplyChangesetInActiveTransactionAsync(
+        DbConnection connection,
+        IDatabaseProvider provider,
+        DatabaseKind kind,
+        DbTransaction? managedTransaction,
+        GridChangesetRequest changeset,
+        CancellationToken ct)
+    {
+        var statements = BuildStatements(provider, changeset);
+        if (statements.Count == 0)
+        {
+            return new GridApplyResponse(false, 0, statements);
+        }
+
+        const string savepoint = "_dbexp_grid_apply";
+        var createSavepointSql = kind == DatabaseKind.SqlServer
+            ? $"SAVE TRANSACTION {savepoint};"
+            : $"SAVEPOINT {savepoint};";
+        var rollbackSavepointSql = kind == DatabaseKind.SqlServer
+            ? $"ROLLBACK TRANSACTION {savepoint};"
+            : $"ROLLBACK TO SAVEPOINT {savepoint};";
+        var releaseSavepointSql = kind == DatabaseKind.SqlServer
+            ? null
+            : $"RELEASE SAVEPOINT {savepoint};";
+
+        await ExecuteControlSqlAsync(connection, managedTransaction, createSavepointSql, ct);
+
+        var affected = 0;
+        try
+        {
+            foreach (var stmt in statements)
+            {
+                await using var cmd = connection.CreateCommand();
+                if (managedTransaction is not null) cmd.Transaction = managedTransaction;
+                cmd.CommandText = stmt.Sql;
+
+                foreach (var (pName, pVal) in stmt.Parameters)
+                {
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = pName;
+                    p.Value = pVal ?? DBNull.Value;
+                    cmd.Parameters.Add(p);
+                }
+
+                var stmtAffected = await cmd.ExecuteNonQueryAsync(ct);
+                var isSingleRowMutation =
+                    stmt.Sql.StartsWith("UPDATE ", StringComparison.OrdinalIgnoreCase) ||
+                    stmt.Sql.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase);
+
+                if (isSingleRowMutation && stmtAffected > 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Safety abort: single-row grid statement matched {stmtAffected} rows. Savepoint rolled back to prevent unintended mass modification.");
+                }
+
+                affected += stmtAffected;
+            }
+
+            if (releaseSavepointSql is not null)
+            {
+                await ExecuteControlSqlAsync(connection, managedTransaction, releaseSavepointSql, ct);
+            }
+
+            return new GridApplyResponse(true, affected, statements);
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                await ExecuteControlSqlAsync(connection, managedTransaction, rollbackSavepointSql, CancellationToken.None);
+                if (releaseSavepointSql is not null)
+                {
+                    await ExecuteControlSqlAsync(connection, managedTransaction, releaseSavepointSql, CancellationToken.None);
+                }
+            }
+            catch { }
+
+            return new GridApplyResponse(false, 0, statements, ex.Message);
+        }
+    }
+
+    private static async Task ExecuteControlSqlAsync(
+        DbConnection connection,
+        DbTransaction? tx,
+        string sql,
+        CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     private static readonly string[] SqliteRowIdNames = ["rowid", "_rowid_", "oid"];
 
     private static List<string> BuildWhereClauses(

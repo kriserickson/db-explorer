@@ -2,6 +2,7 @@ import type { DatabaseKind } from '../api/types';
 
 export interface SqlStatement {
   index: number;
+  batchIndex: number;
   sql: string;
   startOffset: number;
   endOffset: number;
@@ -171,6 +172,7 @@ export function parseSqlStatements(sql: string, kind?: DatabaseKind | null): Sql
 
   let delimiter = ';';
   let i = 0;
+  let batchIndex = 0;
   let stmtStart = -1;
   let lastCodeEnd = -1;
   let compoundDepth = 0;
@@ -196,6 +198,7 @@ export function parseSqlStatements(sql: string, kind?: DatabaseKind | null): Sql
       const endLine = offsetToLine(lineStarts, Math.max(stmtStart, effectiveEnd - 1));
       statements.push({
         index: statements.length,
+        batchIndex,
         sql: rawSlice,
         startOffset: stmtStart,
         endOffset: effectiveEnd,
@@ -224,6 +227,7 @@ export function parseSqlStatements(sql: string, kind?: DatabaseKind | null): Sql
 
       if (kind === 'SqlServer' && isStandaloneGoLine(lineText)) {
         finalizeStatement(lastCodeEnd);
+        batchIndex++;
         i = lineEnd < n ? lineEnd + 1 : n;
         continue;
       }
@@ -297,8 +301,8 @@ export function parseSqlStatements(sql: string, kind?: DatabaseKind | null): Sql
       continue;
     }
 
-    // Custom/default statement delimiter when not inside a compound block
-    if (compoundDepth === 0 && sql.startsWith(delimiter, i)) {
+    // Custom/default statement delimiter when not inside a compound block (or Firebird PSQL header declarations)
+    if (compoundDepth === 0 && !(kind === 'Firebird' && pendingRoutineTrigger) && sql.startsWith(delimiter, i)) {
       const delimEnd = i + delimiter.length;
       if (stmtStart >= 0) {
         finalizeStatement(delimiter === ';' ? delimEnd : lastCodeEnd);
@@ -373,14 +377,20 @@ export function parseSqlStatements(sql: string, kind?: DatabaseKind | null): Sql
       continue;
     }
 
-    // Keyword tracking for compound BEGIN...END blocks (triggers, procedures, T-SQL BEGIN/END)
+    // Keyword tracking for compound BEGIN...END blocks (triggers, procedures, Firebird blocks, T-SQL BEGIN/END)
     if (/[A-Za-z_]/.test(ch)) {
       const wordStart = i;
-      while (i < n && /[A-Za-z0-9_$]/.test(sql[i])) i++;
+      while (i < n && /[A-Za-z0-9_$]/.test(sql[i])) {
+        // Stop before a custom delimiter (e.g. `END$$` when `DELIMITER $$` is active)
+        if (delimiter !== ';' && sql.startsWith(delimiter, i)) {
+          break;
+        }
+        i++;
+      }
       const upper = sql.slice(wordStart, i).toUpperCase();
       lastCodeEnd = i;
 
-      // Look ahead for the next word when seeing BEGIN (to distinguish `BEGIN TRAN` / `BEGIN TRANSACTION`)
+      // Look ahead for the next word when seeing BEGIN/END
       if (upper === 'TRIGGER' && (kind === 'Sqlite' || kind === 'MySql')) {
         if (prevKeyword === 'CREATE' || prevKeyword === 'TEMP' || prevKeyword === 'TEMPORARY' || prevKeyword === 'EXISTS') {
           pendingRoutineTrigger = true;
@@ -391,6 +401,19 @@ export function parseSqlStatements(sql: string, kind?: DatabaseKind | null): Sql
         (prevKeyword === 'CREATE' || prevPrevKeyword === 'CREATE' || prevKeyword === 'EXISTS')
       ) {
         pendingRoutineTrigger = true;
+      } else if (
+        kind === 'Firebird' &&
+        ((upper === 'BLOCK' && prevKeyword === 'EXECUTE') ||
+          ((upper === 'PROCEDURE' || upper === 'TRIGGER' || upper === 'FUNCTION') &&
+            (prevKeyword === 'CREATE' ||
+              prevKeyword === 'RECREATE' ||
+              prevKeyword === 'ALTER' ||
+              prevKeyword === 'OR' ||
+              prevPrevKeyword === 'CREATE' ||
+              prevPrevKeyword === 'RECREATE' ||
+              prevPrevKeyword === 'ALTER')))
+      ) {
+        pendingRoutineTrigger = true;
       } else if (upper === 'BEGIN') {
         const lookahead = sql.slice(i).match(/^\s*([A-Za-z_]+)/);
         const nextWord = lookahead ? lookahead[1].toUpperCase() : '';
@@ -399,6 +422,9 @@ export function parseSqlStatements(sql: string, kind?: DatabaseKind | null): Sql
           if (nextWord !== 'TRAN' && nextWord !== 'TRANSACTION' && nextWord !== 'DISTRIBUTED') {
             compoundDepth++;
           }
+        } else if (kind === 'Firebird') {
+          compoundDepth++;
+          pendingRoutineTrigger = false;
         } else if (pendingRoutineTrigger || compoundDepth > 0) {
           compoundDepth++;
           pendingRoutineTrigger = false;
@@ -440,8 +466,32 @@ export function findStatementAtLine(statements: SqlStatement[], lineNumber: numb
   return null;
 }
 
+export function findStatementAtOffset(statements: SqlStatement[], offset: number): SqlStatement | null {
+  for (const stmt of statements) {
+    if (offset >= stmt.startOffset && offset <= stmt.endOffset) {
+      return stmt;
+    }
+  }
+  return null;
+}
+
+export function positionToOffset(sql: string, lineNumber: number, column: number): number {
+  const targetLine = Math.max(1, lineNumber);
+  let line = 1;
+  let idx = 0;
+  while (line < targetLine && idx < sql.length) {
+    if (sql[idx] === '\n') line++;
+    idx++;
+  }
+  const colOffset = Math.max(0, column - 1);
+  let lineEnd = sql.indexOf('\n', idx);
+  if (lineEnd < 0) lineEnd = sql.length;
+  return Math.min(idx + colOffset, lineEnd);
+}
+
 /**
- * Joins one or more parsed statements into an executable SQL string for the target dialect.
+ * Joins one or more parsed statements into an executable SQL string for the target dialect,
+ * preserving SQL Server `GO` batch boundaries rather than splitting statements that belong to the same batch.
  */
 export function buildExecutableSqlFromStatements(
   statements: SqlStatement[],
@@ -450,13 +500,22 @@ export function buildExecutableSqlFromStatements(
   if (statements.length === 0) return '';
   if (statements.length === 1) return statements[0].sql;
 
-  const sep = kind === 'SqlServer' ? '\nGO\n' : '\n\n';
-  return statements
-    .map((s, idx) => {
-      const trimmed = s.sql.trim();
-      if (kind === 'SqlServer') return trimmed;
-      const needsSemi = idx < statements.length - 1 && !trimmed.endsWith(';');
-      return needsSemi ? `${trimmed};` : trimmed;
-    })
-    .join(sep);
+  const parts: string[] = [];
+  for (let idx = 0; idx < statements.length; idx++) {
+    const stmt = statements[idx];
+    const trimmed = stmt.sql.trim();
+    const next = idx + 1 < statements.length ? statements[idx + 1] : null;
+    const crossingGoBatch = kind === 'SqlServer' && next !== null && stmt.batchIndex !== next.batchIndex;
+
+    if (next === null) {
+      parts.push(trimmed);
+    } else if (crossingGoBatch) {
+      parts.push(trimmed, '\nGO\n');
+    } else {
+      const needsSemi = !trimmed.endsWith(';');
+      parts.push(needsSemi ? `${trimmed};` : trimmed, '\n\n');
+    }
+  }
+
+  return parts.join('');
 }
