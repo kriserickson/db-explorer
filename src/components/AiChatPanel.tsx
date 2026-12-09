@@ -101,12 +101,19 @@ function renderMarkdownBlocks(text: string, onCopySql: (sql: string) => void) {
 
     return (
       <div key={idx} className="whitespace-pre-wrap leading-relaxed">
-        {part.content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((seg, sIdx) => {
+        {part.content.split(/(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`]+`)/g).map((seg, sIdx) => {
           if (seg.startsWith('**') && seg.endsWith('**')) {
             return (
               <strong key={sIdx} className="font-semibold text-zinc-100">
                 {seg.slice(2, -2)}
               </strong>
+            );
+          }
+          if (seg.startsWith('*') && seg.endsWith('*') && seg.length > 2) {
+            return (
+              <em key={sIdx} className="italic text-zinc-400">
+                {seg.slice(1, -1)}
+              </em>
             );
           }
           if (seg.startsWith('`') && seg.endsWith('`')) {
@@ -564,16 +571,18 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
         <div ref={scrollEndRef} />
       </div>
 
-      {/* Input */}
+      {/* Input (3+ line textarea; Enter sends, Shift+Enter inserts newline) */}
       <div className="border-t border-zinc-800 p-2.5">
-        <div className="flex gap-1.5">
-          <input
-            className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-sky-500"
-            placeholder="Ask about tables, joins, errors…"
+        <div className="flex items-end gap-1.5">
+          <textarea
+            rows={3}
+            className="min-h-[76px] max-h-48 flex-1 resize-y rounded border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs leading-relaxed text-zinc-100 outline-none focus:border-sky-500"
+            placeholder="Ask about tables, joins, errors… (Enter to send, Shift+Enter for new line)"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !busy && input.trim()) {
+              if (e.key === 'Enter' && !e.shiftKey && !busy && input.trim()) {
+                e.preventDefault();
                 const text = input;
                 setInput('');
                 void sendPrompt(text);
@@ -583,7 +592,7 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
           {busy ? (
             <button
               onClick={() => abortRef.current?.abort()}
-              className="rounded bg-red-600 px-2.5 py-1.5 text-white hover:bg-red-500"
+              className="flex h-9 shrink-0 items-center justify-center rounded bg-red-600 px-2.5 text-white hover:bg-red-500"
               title="Stop streaming"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
@@ -596,7 +605,8 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
                 void sendPrompt(text);
               }}
               disabled={!input.trim()}
-              className="rounded bg-sky-600 px-2.5 py-1.5 text-white hover:bg-sky-500 disabled:opacity-40"
+              className="flex h-9 shrink-0 items-center justify-center rounded bg-sky-600 px-2.5 text-white hover:bg-sky-500 disabled:opacity-40"
+              title="Send prompt (Enter)"
             >
               <Send className="h-3.5 w-3.5" />
             </button>

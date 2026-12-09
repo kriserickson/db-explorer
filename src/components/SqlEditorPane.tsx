@@ -1,5 +1,5 @@
 import Editor from '@monaco-editor/react';
-import { BookmarkPlus, FolderPlus, History, Play, Save, Search, Square } from 'lucide-react';
+import { AlignLeft, BookmarkPlus, FolderPlus, History, Play, Save, Search, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { getVisibleDatabases, isMultiDatabaseKind } from '../utils/databaseVisibility';
 import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
@@ -24,6 +24,7 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
     setActiveTabContent,
     setActiveTabConnection,
     setActiveTabDatabase,
+    formatActiveSql,
     saveActiveTab,
     runActiveQuery,
     cancelActiveQuery,
@@ -78,6 +79,16 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
           >
             <Save className="h-3.5 w-3.5" />
             Save{activeTab?.isDirty ? ' *' : ''}
+          </button>
+
+          <button
+            onClick={() => formatActiveSql()}
+            disabled={!activeTab || !activeTab.content.trim()}
+            className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700 hover:text-zinc-100 disabled:opacity-40"
+            title="Format SQL (Shift+Alt+F)"
+          >
+            <AlignLeft className="h-3.5 w-3.5 text-sky-400" />
+            Format
           </button>
 
           {activeTab?.fileId && (
@@ -164,6 +175,15 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
               });
               editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
                 void useWorkspaceStore.getState().saveActiveTab('save');
+              });
+              editor.addAction({
+                id: 'dbexplorer.formatSql',
+                label: 'Format SQL',
+                keybindings: [monaco.KeyMod.Alt | monaco.KeyMod.Shift | monaco.KeyCode.KeyF],
+                contextMenuGroupId: '1_modification',
+                run: () => {
+                  useWorkspaceStore.getState().formatActiveSql();
+                },
               });
             }}
             options={{

@@ -103,6 +103,9 @@ export function App() {
         case 'query-cancel':
           void st.cancelActiveQuery();
           break;
+        case 'query-format':
+          st.formatActiveSql();
+          break;
       }
     },
     [resetPaneSizes]
@@ -168,6 +171,12 @@ export function App() {
   // Global IDE keyboard shortcuts (works in both browser dev mode and Tauri desktop)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        dispatchMenuAction('query-format');
+        return;
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const key = e.key.toLowerCase();

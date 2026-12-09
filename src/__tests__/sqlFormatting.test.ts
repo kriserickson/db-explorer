@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildPreviewTableSql, formatQualifiedObject, quoteIdentifier } from '../utils/sqlFormatting';
+import { buildPreviewTableSql, formatQualifiedObject, formatSqlQuery, quoteIdentifier } from '../utils/sqlFormatting';
 
 describe('sqlFormatting', () => {
   it('quotes and escapes identifiers per dialect', () => {
@@ -30,5 +30,21 @@ describe('sqlFormatting', () => {
     expect(buildPreviewTableSql('Firebird', 'default', 'CUSTOMERS')).toBe(
       'SELECT * FROM "CUSTOMERS";'
     );
+  });
+
+  it('cleanly formats SQL across dialects', () => {
+    const formattedMySql = formatSqlQuery(
+      'select id,store,amount from `budget`.`payment` where amount>1000 order by amount desc;',
+      'MySql'
+    );
+    expect(formattedMySql).toContain('SELECT');
+    expect(formattedMySql).toContain('FROM');
+    expect(formattedMySql).toContain('WHERE');
+    expect(formattedMySql).toContain('ORDER BY');
+    expect(formattedMySql.split('\n').length).toBeGreaterThan(3);
+
+    const formattedTSql = formatSqlQuery('select top 10 [id],[name] from [dbo].[users] where active=1', 'SqlServer');
+    expect(formattedTSql).toContain('SELECT');
+    expect(formattedTSql).toContain('TOP 10');
   });
 });

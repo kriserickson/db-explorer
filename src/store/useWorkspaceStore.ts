@@ -10,6 +10,7 @@ import type {
 } from '../api/types';
 import { choiceDialog, confirmDialog, promptDialog } from './useDialogStore';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
+import { formatSqlQuery } from '../utils/sqlFormatting';
 
 export type SettingsTab = 'general' | 'ai';
 export type SqlFilesViewMode = 'list' | 'tree';
@@ -192,6 +193,7 @@ interface WorkspaceState {
   setActiveTabContent: (sql: string) => void;
   setActiveTabConnection: (connectionId: string | null, database?: string | null) => void;
   setActiveTabDatabase: (database: string | null) => void;
+  formatActiveSql: () => void;
   saveActiveTab: (trigger?: string, label?: string) => Promise<void>;
 
   // Connections, Databases & Schema
@@ -972,6 +974,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (tab.connectionId && !get().schemas[schemaCacheKey(tab.connectionId, database)]) {
         void get().refreshSchema(tab.connectionId, false, database);
       }
+    },
+
+    formatActiveSql: () => {
+      const { activeTabId, tabs, projects, activeProjectId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!tab || !tab.content.trim()) return;
+      const project = projects.find((p) => p.id === activeProjectId);
+      const conn = project?.connections.find((c) => c.id === tab.connectionId);
+      const formatted = formatSqlQuery(tab.content, conn?.kind ?? null);
+      if (formatted === tab.content) {
+        set({ statusMessage: 'SQL is already formatted' });
+        return;
+      }
+      updateTab(tab.tabId, (t) => ({
+        ...t,
+        content: formatted,
+        isDirty: formatted !== t.savedContent,
+      }));
+      set({ statusMessage: `Formatted SQL${conn ? ` (${conn.kind})` : ''}` });
     },
 
     saveActiveTab: async (trigger = 'save', label) => {

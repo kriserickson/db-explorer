@@ -35,6 +35,7 @@ import { DateTimePicker } from './DateTimePicker';
 import { QueryHistoryPanel } from './QueryHistoryPanel';
 
 const ROW_NUM_COL_WIDTH = 64;
+const ROW_HEIGHT = 28;
 const MIN_COL_WIDTH = 72;
 const MAX_COL_WIDTH = 800;
 const PAGE_SIZE_OPTIONS = [50, 100, 250, 500, 1000];
@@ -246,8 +247,9 @@ export function ResultsGrid() {
   const rowVirtualizer = useVirtualizer({
     count: displayedRows.length,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 28,
-    overscan: 20,
+    estimateSize: () => ROW_HEIGHT,
+    getItemKey: (index) => displayedRows[index]?.originalIndex ?? index,
+    overscan: 15,
   });
 
   const totalPendingCount =
@@ -824,204 +826,224 @@ export function ResultsGrid() {
             </div>
           )}
 
-          {/* Virtualized Fixed-Layout Grid */}
-          <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto">
-            <table
-              className="table-fixed border-collapse text-left font-mono text-xs"
-              style={{ width: `${totalTableWidth}px` }}
-            >
-              <colgroup>
-                <col style={{ width: `${ROW_NUM_COL_WIDTH}px` }} />
-                {currentSet.columns.map((col) => (
-                  <col key={col.ordinal} style={{ width: `${effectiveColumnWidths[col.ordinal] ?? 140}px` }} />
-                ))}
-              </colgroup>
-              <thead className="sticky top-0 z-10 bg-zinc-900 text-zinc-300">
-                <tr>
-                  <th className="border-b border-r border-zinc-800 px-2 py-1.5 text-right text-[10px] text-zinc-500">
-                    #
-                  </th>
+          {/* Virtualized Fixed-Layout Grid (absolute translateY rows + overflow-anchor: none prevents scroll jumps) */}
+          <div
+            ref={scrollContainerRef}
+            style={{ overflowAnchor: 'none' }}
+            className="min-h-0 flex-1 overflow-auto font-mono text-xs"
+          >
+            <div style={{ width: `${totalTableWidth}px` }} className="relative">
+              {/* Sticky Header */}
+              <div
+                role="row"
+                className="sticky top-0 z-20 flex bg-zinc-900 text-zinc-300"
+                style={{ width: `${totalTableWidth}px` }}
+              >
+                <div
+                  role="columnheader"
+                  style={{ width: `${ROW_NUM_COL_WIDTH}px` }}
+                  className="shrink-0 border-b border-r border-zinc-800 px-2 py-1.5 text-right text-[10px] text-zinc-500"
+                >
+                  #
+                </div>
+                {currentSet.columns.map((col) => {
+                  const canEdit = currentSet.editability.editable && editableColSet.has(col.name) && !isExecuting;
+                  const sorted = serverSortColumn === col.name ? serverSortDirection : null;
+                  const colW = effectiveColumnWidths[col.ordinal] ?? 140;
+                  return (
+                    <div
+                      key={col.ordinal}
+                      role="columnheader"
+                      style={{ width: `${colW}px` }}
+                      onClick={() => void handleServerSort(col.name)}
+                      title={
+                        canServerPageAndSort
+                          ? `Click to sort "${col.name}" on server`
+                          : 'Server-side sorting is available for single SELECT queries'
+                      }
+                      className={`relative shrink-0 select-none overflow-hidden border-b border-r border-zinc-800 px-2.5 py-1.5 font-medium ${
+                        canServerPageAndSort ? 'cursor-pointer hover:bg-zinc-800/70' : 'cursor-default'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 pr-1.5">
+                        <span className="flex min-w-0 items-center gap-1">
+                          <span className="truncate">{col.name}</span>
+                          {!canEdit && <Lock className="h-2.5 w-2.5 shrink-0 text-zinc-600" />}
+                        </span>
+                        {sorted === 'asc' && <ArrowUp className="h-3 w-3 shrink-0 text-sky-400" />}
+                        {sorted === 'desc' && <ArrowDown className="h-3 w-3 shrink-0 text-sky-400" />}
+                      </div>
+                      <div className="truncate text-[10px] font-normal text-zinc-500">{col.dataTypeName}</div>
+                      <div
+                        onMouseDown={(e) => startColumnResize(col.ordinal, e)}
+                        onClick={(e) => e.stopPropagation()}
+                        title="Drag to resize column"
+                        className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-sky-500/60"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Staged INSERT Rows (distinguishing omitted / DB default, explicit NULL, and typed value) */}
+              {pendingInserts.map((ins) => (
+                <div
+                  key={ins.insertId}
+                  role="row"
+                  style={{ width: `${totalTableWidth}px` }}
+                  className="flex border-b border-emerald-900/50 bg-emerald-950/30"
+                >
+                  <div
+                    style={{ width: `${ROW_NUM_COL_WIDTH}px` }}
+                    className="flex shrink-0 items-center justify-end gap-1 border-r border-zinc-800/80 px-2 py-1 text-[10px] text-emerald-400"
+                  >
+                    <span>NEW</span>
+                    <button
+                      onClick={() => {
+                        removePendingInsertRow(ins.insertId);
+                        setInsertErrors((prev) => {
+                          const next = { ...prev };
+                          for (const k of Object.keys(next)) {
+                            if (k.startsWith(`${ins.insertId}::`)) delete next[k];
+                          }
+                          return next;
+                        });
+                      }}
+                      className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
+                      title="Remove staged insert row"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
                   {currentSet.columns.map((col) => {
-                    const canEdit = currentSet.editability.editable && editableColSet.has(col.name) && !isExecuting;
-                    const sorted = serverSortColumn === col.name ? serverSortDirection : null;
+                    const colW = effectiveColumnWidths[col.ordinal] ?? 140;
+                    const canEdit = editableColSet.has(col.name) && !isExecuting;
+                    const draftKey = `${ins.insertId}::${col.name}`;
+                    const hasExplicitVal = Object.prototype.hasOwnProperty.call(ins.values, col.name);
+                    const isExplicitNull = hasExplicitVal && ins.values[col.name] === null;
+                    const draftText =
+                      draftKey in insertDrafts
+                        ? insertDrafts[draftKey]
+                        : hasExplicitVal && !isExplicitNull
+                          ? String(ins.values[col.name])
+                          : '';
+                    const fieldErr = insertErrors[draftKey];
+
                     return (
-                      <th
+                      <div
                         key={col.ordinal}
-                        onClick={() => void handleServerSort(col.name)}
-                        title={
-                          canServerPageAndSort
-                            ? `Click to sort "${col.name}" on server`
-                            : 'Server-side sorting is available for single SELECT queries'
-                        }
-                        className={`relative select-none overflow-hidden border-b border-r border-zinc-800 px-2.5 py-1.5 font-medium ${
-                          canServerPageAndSort ? 'cursor-pointer hover:bg-zinc-800/70' : 'cursor-default'
-                        }`}
+                        style={{ width: `${colW}px` }}
+                        className="flex shrink-0 items-center overflow-hidden border-r border-zinc-800/60 px-1.5 py-0.5"
                       >
-                        <div className="flex items-center justify-between gap-1 pr-1.5">
-                          <span className="flex min-w-0 items-center gap-1">
-                            <span className="truncate">{col.name}</span>
-                            {!canEdit && <Lock className="h-2.5 w-2.5 shrink-0 text-zinc-600" />}
-                          </span>
-                          {sorted === 'asc' && <ArrowUp className="h-3 w-3 shrink-0 text-sky-400" />}
-                          {sorted === 'desc' && <ArrowDown className="h-3 w-3 shrink-0 text-sky-400" />}
-                        </div>
-                        <div className="truncate text-[10px] font-normal text-zinc-500">{col.dataTypeName}</div>
-                        <div
-                          onMouseDown={(e) => startColumnResize(col.ordinal, e)}
-                          onClick={(e) => e.stopPropagation()}
-                          title="Drag to resize column"
-                          className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-sky-500/60"
-                        />
-                      </th>
+                        {canEdit ? (
+                          <div className="flex w-full min-w-0 items-center gap-1">
+                            <input
+                              className={`w-full min-w-0 flex-1 rounded bg-zinc-950/80 px-1.5 py-0.5 text-xs outline-none ${
+                                fieldErr
+                                  ? 'text-red-300 ring-1 ring-red-500'
+                                  : isExplicitNull
+                                    ? 'italic text-amber-300'
+                                    : 'text-emerald-200 focus:ring-1 focus:ring-emerald-500'
+                              }`}
+                              placeholder={isExplicitNull ? 'NULL' : `default (${col.dataTypeName})`}
+                              value={isExplicitNull ? '' : draftText}
+                              title={fieldErr ?? undefined}
+                              onChange={(e) =>
+                                handleInsertInputChange(ins.insertId, col.name, col.dataTypeName, e.target.value)
+                              }
+                            />
+                            {col.allowDbNull && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInsertErrors((prev) => {
+                                    const next = { ...prev };
+                                    delete next[draftKey];
+                                    return next;
+                                  });
+                                  setInsertDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[draftKey];
+                                    return next;
+                                  });
+                                  if (isExplicitNull) {
+                                    unsetPendingInsertCell(ins.insertId, col.name);
+                                  } else {
+                                    updatePendingInsertCell(ins.insertId, col.name, null);
+                                  }
+                                }}
+                                className={`shrink-0 rounded px-1 py-0.5 text-[9px] ${
+                                  isExplicitNull
+                                    ? 'bg-amber-600/40 text-amber-200'
+                                    : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'
+                                }`}
+                                title={isExplicitNull ? 'Click to omit (use DB default)' : 'Click to bind SQL NULL'}
+                              >
+                                NULL
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="px-1 text-[10px] italic text-zinc-500">auto</span>
+                        )}
+                      </div>
                     );
                   })}
-                </tr>
-              </thead>
+                </div>
+              ))}
 
-              <tbody>
-                {/* Staged INSERT Rows (distinguishing omitted / DB default, explicit NULL, and typed value) */}
-                {pendingInserts.map((ins) => (
-                  <tr key={ins.insertId} className="border-b border-emerald-900/50 bg-emerald-950/30">
-                    <td className="border-r border-zinc-800/80 px-2 py-1 text-right text-[10px] text-emerald-400">
-                      <div className="flex items-center justify-end gap-1">
-                        <span>NEW</span>
-                        <button
-                          onClick={() => {
-                            removePendingInsertRow(ins.insertId);
-                            setInsertErrors((prev) => {
-                              const next = { ...prev };
-                              for (const k of Object.keys(next)) {
-                                if (k.startsWith(`${ins.insertId}::`)) delete next[k];
-                              }
-                              return next;
-                            });
-                          }}
-                          className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-red-400"
-                          title="Remove staged insert row"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                    </td>
-                    {currentSet.columns.map((col) => {
-                      const canEdit = editableColSet.has(col.name) && !isExecuting;
-                      const draftKey = `${ins.insertId}::${col.name}`;
-                      const hasExplicitVal = Object.prototype.hasOwnProperty.call(ins.values, col.name);
-                      const isExplicitNull = hasExplicitVal && ins.values[col.name] === null;
-                      const draftText =
-                        draftKey in insertDrafts
-                          ? insertDrafts[draftKey]
-                          : hasExplicitVal && !isExplicitNull
-                            ? String(ins.values[col.name])
-                            : '';
-                      const fieldErr = insertErrors[draftKey];
-
-                      return (
-                        <td key={col.ordinal} className="border-r border-zinc-800/60 px-1.5 py-0.5">
-                          {canEdit ? (
-                            <div className="flex items-center gap-1">
-                              <input
-                                className={`min-w-0 flex-1 rounded bg-zinc-950/80 px-1.5 py-0.5 text-xs outline-none ${
-                                  fieldErr
-                                    ? 'text-red-300 ring-1 ring-red-500'
-                                    : isExplicitNull
-                                      ? 'italic text-amber-300'
-                                      : 'text-emerald-200 focus:ring-1 focus:ring-emerald-500'
-                                }`}
-                                placeholder={isExplicitNull ? 'NULL' : `default (${col.dataTypeName})`}
-                                value={isExplicitNull ? '' : draftText}
-                                title={fieldErr ?? undefined}
-                                onChange={(e) =>
-                                  handleInsertInputChange(ins.insertId, col.name, col.dataTypeName, e.target.value)
-                                }
-                              />
-                              {col.allowDbNull && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setInsertErrors((prev) => {
-                                      const next = { ...prev };
-                                      delete next[draftKey];
-                                      return next;
-                                    });
-                                    setInsertDrafts((prev) => {
-                                      const next = { ...prev };
-                                      delete next[draftKey];
-                                      return next;
-                                    });
-                                    if (isExplicitNull) {
-                                      unsetPendingInsertCell(ins.insertId, col.name);
-                                    } else {
-                                      updatePendingInsertCell(ins.insertId, col.name, null);
-                                    }
-                                  }}
-                                  className={`shrink-0 rounded px-1 py-0.5 text-[9px] ${
-                                    isExplicitNull
-                                      ? 'bg-amber-600/40 text-amber-200'
-                                      : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200'
-                                  }`}
-                                  title={isExplicitNull ? 'Click to omit (use DB default)' : 'Click to bind SQL NULL'}
-                                >
-                                  NULL
-                                </button>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="px-1 text-[10px] italic text-zinc-500">auto</span>
-                          )}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-
-                {/* Top Virtual Spacer */}
-                {rowVirtualizer.getVirtualItems().length > 0 && rowVirtualizer.getVirtualItems()[0].start > 0 && (
-                  <tr>
-                    <td
-                      colSpan={currentSet.columns.length + 1}
-                      style={{ height: `${rowVirtualizer.getVirtualItems()[0].start}px` }}
-                    />
-                  </tr>
-                )}
-
-                {/* Virtualized Data Rows */}
+              {/* Virtualized Data Rows (GPU-composited translateY, zero spacer rows) */}
+              <div
+                role="rowgroup"
+                style={{ height: `${rowVirtualizer.getTotalSize()}px`, width: `${totalTableWidth}px` }}
+                className="relative"
+              >
                 {rowVirtualizer.getVirtualItems().map((vRow) => {
                   const { row, originalIndex } = displayedRows[vRow.index];
                   const isDeleted = pendingDeletes.includes(originalIndex);
 
                   return (
-                    <tr
-                      key={originalIndex}
-                      style={{ height: `${vRow.size}px` }}
-                      className={`group border-b border-zinc-900 ${
+                    <div
+                      key={vRow.key}
+                      role="row"
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: `${totalTableWidth}px`,
+                        height: `${ROW_HEIGHT}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className={`group flex border-b border-zinc-900 ${
                         isDeleted ? 'bg-red-950/35 text-red-300 line-through opacity-75' : 'hover:bg-zinc-900/60'
                       }`}
                     >
-                      <td className="border-r border-zinc-800/80 px-2 py-1 text-right text-[10px] text-zinc-500">
-                        <div className="flex items-center justify-end gap-1">
-                          {currentSet.editability.editable && !isExecuting && (
-                            <button
-                              onClick={() => togglePendingDeleteRow(originalIndex)}
-                              className={`rounded p-0.5 ${
-                                isDeleted
-                                  ? 'text-red-400'
-                                  : 'text-zinc-600 opacity-0 hover:text-red-400 group-hover:opacity-100'
-                              }`}
-                              title={isDeleted ? 'Undo row delete' : 'Mark row for DELETE'}
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          )}
-                          <span>
-                            {canServerPageAndSort && !gridFilter
-                              ? (currentPage - 1) * currentPageSize + vRow.index + 1
-                              : vRow.index + 1}
-                          </span>
-                        </div>
-                      </td>
+                      <div
+                        style={{ width: `${ROW_NUM_COL_WIDTH}px` }}
+                        className="flex shrink-0 items-center justify-end gap-1 border-r border-zinc-800/80 px-2 text-[10px] text-zinc-500"
+                      >
+                        {currentSet.editability.editable && !isExecuting && (
+                          <button
+                            onClick={() => togglePendingDeleteRow(originalIndex)}
+                            className={`rounded p-0.5 ${
+                              isDeleted
+                                ? 'text-red-400'
+                                : 'text-zinc-600 opacity-0 hover:text-red-400 group-hover:opacity-100'
+                            }`}
+                            title={isDeleted ? 'Undo row delete' : 'Mark row for DELETE'}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                        <span>
+                          {canServerPageAndSort && !gridFilter
+                            ? (currentPage - 1) * currentPageSize + vRow.index + 1
+                            : vRow.index + 1}
+                        </span>
+                      </div>
 
                       {currentSet.columns.map((col) => {
+                        const colW = effectiveColumnWidths[col.ordinal] ?? 140;
                         const key = `${originalIndex}::${col.name}`;
                         const staged = pendingEdits[key];
                         const rawVal = staged ? staged.newValue : row[col.ordinal];
@@ -1047,8 +1069,10 @@ export function ResultsGrid() {
                         };
 
                         return (
-                          <td
+                          <div
                             key={col.ordinal}
+                            role="cell"
+                            style={{ width: `${colW}px` }}
                             onDoubleClick={() => {
                               if (!canEdit) return;
                               setCellValidationError(null);
@@ -1059,7 +1083,7 @@ export function ResultsGrid() {
                                 draft: rawVal === null || rawVal === undefined ? '' : String(rawVal),
                               });
                             }}
-                            className={`group/cell relative overflow-hidden border-r border-zinc-800/60 px-2.5 py-1 ${
+                            className={`group/cell relative flex shrink-0 items-center overflow-hidden border-r border-zinc-800/60 px-2.5 ${
                               staged && !isDeleted ? 'bg-amber-500/20 text-amber-200' : ''
                             } ${canEdit ? 'cursor-text' : 'text-zinc-400'}`}
                           >
@@ -1158,30 +1182,14 @@ export function ResultsGrid() {
                                 )}
                               </div>
                             )}
-                          </td>
+                          </div>
                         );
                       })}
-                    </tr>
+                    </div>
                   );
                 })}
-
-                {/* Bottom Virtual Spacer */}
-                {rowVirtualizer.getVirtualItems().length > 0 && (
-                  <tr>
-                    <td
-                      colSpan={currentSet.columns.length + 1}
-                      style={{
-                        height: `${Math.max(
-                          0,
-                          rowVirtualizer.getTotalSize() -
-                            rowVirtualizer.getVirtualItems()[rowVirtualizer.getVirtualItems().length - 1].end
-                        )}px`,
-                      }}
-                    />
-                  </tr>
-                )}
-              </tbody>
-            </table>
+              </div>
+            </div>
           </div>
         </>
       )}

@@ -25,44 +25,38 @@ interface ProviderPreset {
   label: string;
   description: string;
   baseUrl: string;
-  defaultModel: string;
   needsKey: boolean;
 }
 
 export const AI_PROVIDER_PRESETS: Record<string, ProviderPreset> = {
   openai: {
     label: 'OpenAI',
-    description: 'GPT-5, GPT-4.1, GPT-4o, o3 / o4-mini',
+    description: 'Uses OpenAI Responses API (/v1/responses) with tool calling',
     baseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4.1-mini',
     needsKey: true,
   },
   anthropic: {
     label: 'Anthropic (Claude)',
-    description: 'Claude Sonnet 4.5, Opus 4.1, Haiku',
+    description: 'Claude API (/v1/messages)',
     baseUrl: 'https://api.anthropic.com/v1',
-    defaultModel: 'claude-sonnet-4-5',
     needsKey: true,
   },
   gemini: {
     label: 'Google Gemini',
-    description: 'Gemini 2.5 Pro, 2.5 Flash',
+    description: 'Google Generative Language API (/v1beta)',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    defaultModel: 'gemini-2.5-flash',
     needsKey: true,
   },
   openrouter: {
     label: 'OpenRouter',
     description: 'Unified API for Claude, GPT, Gemini, DeepSeek, Llama & more',
     baseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'anthropic/claude-sonnet-4',
     needsKey: true,
   },
   custom: {
     label: 'OpenAI-Compatible (Ollama / LM Studio / Custom)',
     description: 'Any local or self-hosted OpenAI-compatible server',
     baseUrl: 'http://localhost:11434/v1',
-    defaultModel: 'llama3.2',
     needsKey: false,
   },
 };
@@ -133,7 +127,7 @@ export function SettingsModal() {
 
   const [provider, setProvider] = useState('openai');
   const [baseUrl, setBaseUrl] = useState(AI_PROVIDER_PRESETS.openai.baseUrl);
-  const [model, setModel] = useState(AI_PROVIDER_PRESETS.openai.defaultModel);
+  const [model, setModel] = useState('');
   const [hasApiKey, setHasApiKey] = useState(false);
   const [boundProvider, setBoundProvider] = useState('openai');
   const [boundOrigin, setBoundOrigin] = useState<string | null>(normalizeOrigin(AI_PROVIDER_PRESETS.openai.baseUrl));
@@ -155,9 +149,9 @@ export function SettingsModal() {
   });
   const [isMaximized, setIsMaximized] = useState(false);
 
-  // Dynamic model catalog state (sequence + abort guard prevents stale responses overwriting newer provider selections)
+  // Dynamic model catalog state (user refreshes explicitly; never shows a hardcoded default list)
   const [models, setModels] = useState<AiModelInfo[]>([]);
-  const [modelsSource, setModelsSource] = useState<string>('curated');
+  const [modelsSource, setModelsSource] = useState<string>('none');
   const [modelsWarning, setModelsWarning] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const modelsRequestSeqRef = useRef(0);
@@ -228,6 +222,9 @@ export function SettingsModal() {
     setSavedNotice(null);
     setAiTestResult(null);
     setApiKeyInput('');
+    setModels([]);
+    setModelsSource('none');
+    setModelsWarning(null);
     setModalSize((prev) => clampSettingsSize(prev.width, prev.height));
 
     let active = true;
@@ -246,7 +243,7 @@ export function SettingsModal() {
         const effectiveUrl =
           res.baseUrl ||
           (rawProvider === 'ollama' ? 'http://localhost:11434/v1' : AI_PROVIDER_PRESETS[effectiveProvider].baseUrl);
-        const effectiveModel = res.model || AI_PROVIDER_PRESETS[effectiveProvider].defaultModel;
+        const effectiveModel = res.model || '';
 
         setProvider(effectiveProvider);
         setBaseUrl(effectiveUrl);
@@ -254,7 +251,6 @@ export function SettingsModal() {
         setHasApiKey(res.hasApiKey);
         setBoundProvider(normalizedProvider);
         setBoundOrigin(res.boundOrigin ?? normalizeOrigin(effectiveUrl));
-        void fetchModels(effectiveProvider, effectiveUrl);
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : String(err));
       }
@@ -336,11 +332,16 @@ export function SettingsModal() {
     setProvider(next);
     setSavedNotice(null);
     setAiTestResult(null);
+    modelsRequestSeqRef.current += 1;
+    modelsAbortRef.current?.abort();
+    setLoadingModels(false);
+    setModels([]);
+    setModelsSource('none');
+    setModelsWarning(null);
     const preset = AI_PROVIDER_PRESETS[next];
     if (preset) {
       setBaseUrl(preset.baseUrl);
-      setModel(preset.defaultModel);
-      void fetchModels(next, preset.baseUrl, apiKeyInput);
+      setModel('');
     }
   };
 
@@ -394,10 +395,9 @@ export function SettingsModal() {
       setAiEndpointScopeKey(`${saved.provider}::${saved.boundOrigin ?? saved.baseUrl ?? ''}`);
       const msg = clearApiKey
         ? 'Cleared saved AI API key from encrypted vault.'
-        : `Saved AI settings (${AI_PROVIDER_PRESETS[saved.provider]?.label ?? saved.provider} · ${saved.model ?? 'default'}).`;
+        : `Saved AI settings (${AI_PROVIDER_PRESETS[saved.provider]?.label ?? saved.provider} · ${saved.model ?? 'no model selected'}).`;
       setStatusMessage(msg);
       setSavedNotice(msg);
-      void fetchModels(saved.provider, saved.baseUrl ?? baseUrl);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -685,7 +685,7 @@ export function SettingsModal() {
                     loading={loadingModels}
                     source={modelsSource}
                     warning={modelsWarning}
-                    placeholder={preset.defaultModel}
+                    placeholder="Click Refresh to load models, or type a model ID…"
                     onRefresh={() => void fetchModels(provider, baseUrl, apiKeyInput)}
                   />
                 </div>
@@ -701,7 +701,9 @@ export function SettingsModal() {
                             type="button"
                             onClick={() => {
                               setBaseUrl(sc.url);
-                              void fetchModels('custom', sc.url, apiKeyInput);
+                              setModels([]);
+                              setModelsSource('none');
+                              setModelsWarning(null);
                             }}
                             className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
                           >

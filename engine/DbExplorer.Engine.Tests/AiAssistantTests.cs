@@ -131,7 +131,7 @@ public sealed class AiAssistantTests : IDisposable
     }
 
     [Fact]
-    public async Task ListModelsAsync_SupportsOpenRouterLiveFetchAndCuratedFallbacks()
+    public async Task ListModelsAsync_ReturnsLiveModelsAndNoDefaultCuratedFallback()
     {
         var vault = new VaultService(null);
         var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-models"));
@@ -148,15 +148,17 @@ public sealed class AiAssistantTests : IDisposable
         Assert.Contains(openRouter.Models, m => m.Id == "anthropic/claude-sonnet-4");
         Assert.Contains(openRouter.Models, m => m.Id == "openai/gpt-4.1");
 
-        // Curated fallback for OpenAI when no API key is configured
+        // No API key for OpenAI -> returns empty list (forces user to enter key & refresh; never shows fake defaults)
         var openAi = await ai.ListModelsAsync(new AiModelsRequest("openai"), CancellationToken.None);
         Assert.Equal("openai", openAi.Provider);
-        Assert.Equal("curated", openAi.Source);
-        Assert.NotEmpty(openAi.Models);
+        Assert.Equal("none", openAi.Source);
+        Assert.Empty(openAi.Models);
+        Assert.Contains("Refresh", openAi.Warning ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
-        // Legacy "ollama" normalizes to "custom"
+        // Legacy "ollama" normalizes to "custom" and loads live models from the endpoint
         var legacyOllama = await ai.ListModelsAsync(new AiModelsRequest("ollama"), CancellationToken.None);
         Assert.Equal("custom", legacyOllama.Provider);
+        Assert.Equal("live", legacyOllama.Source);
         Assert.NotEmpty(legacyOllama.Models);
     }
 
@@ -199,27 +201,66 @@ public sealed class AiAssistantTests : IDisposable
 
     private sealed class FakeChatTestHttpHandler : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (request.RequestUri!.AbsoluteUri.Contains("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            var body = request.Content is not null
+                ? await request.Content.ReadAsStringAsync(cancellationToken)
+                : string.Empty;
+
+            if (request.RequestUri!.AbsoluteUri.Contains("/responses", StringComparison.OrdinalIgnoreCase))
             {
-                var json = """
+                if (body.Contains("\"stream\":true", StringComparison.Ordinal))
+                {
+                    if (!body.Contains("function_call_output", StringComparison.Ordinal))
                     {
-                      "choices": [
-                        { "message": { "role": "assistant", "content": "Hi! Ready to help." } }
+                        var sse1 = """
+                            event: response.output_item.done
+                            data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"list_tables","arguments":"{}"}}
+
+                            data: [DONE]
+
+                            """;
+                        return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(sse1, System.Text.Encoding.UTF8, "text/event-stream")
+                        };
+                    }
+
+                    var sse2 = """
+                        event: response.output_text.delta
+                        data: {"type":"response.output_text.delta","delta":"Here is your query:\n```sql\nSELECT 1;\n```"}
+
+                        data: [DONE]
+
+                        """;
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(sse2, System.Text.Encoding.UTF8, "text/event-stream")
+                    };
+                }
+
+                var respJson = """
+                    {
+                      "output": [
+                        {
+                          "type": "message",
+                          "content": [
+                            { "type": "output_text", "text": "Hi! Ready to help." }
+                          ]
+                        }
                       ]
                     }
                     """;
-                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
                 {
-                    Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
-                });
+                    Content = new StringContent(respJson, System.Text.Encoding.UTF8, "application/json")
+                };
             }
 
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
             {
                 Content = new StringContent("""{"error":{"message":"Unexpected endpoint"}}""", System.Text.Encoding.UTF8, "application/json")
-            });
+            };
         }
     }
 
@@ -229,7 +270,7 @@ public sealed class AiAssistantTests : IDisposable
     }
 
     [Fact]
-    public async Task TestConnectionAsync_SendsHiAndReturnsReplyPreviewOrValidatesKey()
+    public async Task TestConnectionAndChatAsync_UsesOpenAiResponsesApiWithTools()
     {
         var vault = new VaultService(null);
         var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-aitest"));
@@ -241,16 +282,43 @@ public sealed class AiAssistantTests : IDisposable
 
         // Missing API key for OpenAI fails cleanly
         var missingKey = await ai.TestConnectionAsync(
-            new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-4.1-mini", null),
+            new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-6-luna", null),
             CancellationToken.None);
         Assert.False(missingKey.Success);
         Assert.Contains("API key", missingKey.Message, StringComparison.OrdinalIgnoreCase);
 
-        // Valid API key sends "Hi" and extracts reply preview
+        // Missing model fails cleanly instead of falling back to a hardcoded default
+        var missingModel = await ai.TestConnectionAsync(
+            new AiTestRequest("openai", "https://api.openai.com/v1", "", "sk-test-123"),
+            CancellationToken.None);
+        Assert.False(missingModel.Success);
+        Assert.Contains("model", missingModel.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Valid OpenAI request uses /v1/responses and extracts reply preview
         var ok = await ai.TestConnectionAsync(
-            new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-4.1-mini", "sk-test-123"),
+            new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-6-luna", "sk-test-123"),
             CancellationToken.None);
         Assert.True(ok.Success);
         Assert.Equal("Hi! Ready to help.", ok.ReplyPreview);
+
+        // Chat with OpenAI reasoning model + function tools executes via /v1/responses across tool rounds
+        var proj = projects.CreateProject(new CreateProjectRequest("RespApi", Path.Combine(_tempDir, "proj-resp"), SeedSample: true));
+        var conn = proj.Connections[0];
+        await queryExec.GetSchemaAsync(proj.Id, conn.Id, forceRefresh: true, CancellationToken.None);
+
+        var chatRes = await ai.ChatAsync(new AiChatRequest(
+            proj.Id,
+            conn.Id,
+            "",
+            null,
+            AiExposureMode.SchemaOnly,
+            [new AiChatMessage("user", "List my tables")],
+            ProviderSettings: new AiProviderSettings("openai", "https://api.openai.com/v1", "gpt-6-luna", "sk-test-123")
+        ), CancellationToken.None);
+
+        Assert.False(chatRes.UsedLocalFallback);
+        Assert.NotNull(chatRes.ToolTraces);
+        Assert.Contains(chatRes.ToolTraces!, t => t.ToolName == "list_tables");
+        Assert.Equal("SELECT 1;", chatRes.SuggestedSql);
     }
 }

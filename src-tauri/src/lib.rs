@@ -201,9 +201,14 @@ fn build_app_menu<R: tauri::Runtime>(
 
     let run_query = MenuItemBuilder::with_id("query-run", "Run Query").build(app)?;
     let cancel_query = MenuItemBuilder::with_id("query-cancel", "Cancel Running Query").build(app)?;
+    let format_sql = MenuItemBuilder::with_id("query-format", "Format SQL")
+        .accelerator("Alt+Shift+F")
+        .build(app)?;
     let query_menu = SubmenuBuilder::new(app, "Query")
         .item(&run_query)
         .item(&cancel_query)
+        .separator()
+        .item(&format_sql)
         .build()?;
 
     let mut menu_builder = MenuBuilder::new(app);
