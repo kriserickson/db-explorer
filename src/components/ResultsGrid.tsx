@@ -622,11 +622,17 @@ export function ResultsGrid() {
             </span>
             {queryResult.unreadableCredential ? (
               <button
-                disabled={!boundConnection || resultTarget?.projectId !== activeProjectId}
+                disabled={
+                  resultTarget?.projectId !== activeProjectId ||
+                  (queryResult.unreadableCredential === 'DatabasePassword' && !boundConnection)
+                }
                 onClick={() => {
-                  if (!boundConnection) return;
-                  if (queryResult.unreadableCredential === 'DatabasePassword') openConnectionModal(boundConnection);
-                  else setShowSshModal(true);
+                  if (queryResult.unreadableCredential === 'DatabasePassword') {
+                    if (!boundConnection) return;
+                    openConnectionModal(boundConnection);
+                  } else {
+                    setShowSshModal(true, boundConnection?.sshProfileId ?? null);
+                  }
                 }}
                 className="flex items-center gap-1.5 rounded bg-sky-600 px-2.5 py-1 font-sans text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
               >

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FileKey2, KeyRound, Play, Plus, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { SshAuthType, SshProfile } from '../api/types';
@@ -12,6 +12,7 @@ export function SshProfileModal() {
     projects,
     activeProjectId,
     showSshModal,
+    editingSshProfileId,
     setShowSshModal,
     reloadProjects,
     deleteSshProfile,
@@ -28,8 +29,30 @@ export function SshProfileModal() {
   const [authType, setAuthType] = useState<SshAuthType>('PrivateKey');
   const [privateKeyPath, setPrivateKeyPath] = useState('');
   const [secret, setSecret] = useState('');
+  const [clearSecret, setClearSecret] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const editingProfile = activeProject?.sshProfiles.find((p) => p.id === editingId) ?? null;
+
+  useEffect(() => {
+    if (!showSshModal || !editingSshProfileId) return;
+    const state = useWorkspaceStore.getState();
+    const project = state.projects.find((p) => p.id === state.activeProjectId);
+    const match = project?.sshProfiles.find((p) => p.id === editingSshProfileId);
+    if (match) {
+      setEditingId(match.id);
+      setName(match.name);
+      setHost(match.host);
+      setPort(String(match.port));
+      setUsername(match.username);
+      setAuthType(match.authType);
+      setPrivateKeyPath(match.privateKeyPath ?? '');
+      setSecret('');
+      setClearSecret(false);
+      setFeedback(null);
+    }
+  }, [showSshModal, editingSshProfileId]);
 
   if (!showSshModal || !activeProject) return null;
 
@@ -42,6 +65,7 @@ export function SshProfileModal() {
     setAuthType('PrivateKey');
     setPrivateKeyPath('');
     setSecret('');
+    setClearSecret(false);
     setFeedback(null);
   };
 
@@ -54,6 +78,7 @@ export function SshProfileModal() {
     setAuthType(p.authType);
     setPrivateKeyPath(p.privateKeyPath ?? '');
     setSecret('');
+    setClearSecret(false);
     setFeedback(null);
   };
 
@@ -81,7 +106,8 @@ export function SshProfileModal() {
           authType,
           privateKeyPath: authType === 'PrivateKey' ? privateKeyPath.trim() || null : null,
         },
-        secret || undefined
+        clearSecret ? undefined : secret || undefined,
+        clearSecret
       );
       await reloadProjects();
       setStatusMessage(`Saved SSH profile "${saved.name}"`);
@@ -280,14 +306,35 @@ export function SshProfileModal() {
             <div>
               <label className="mb-1 block text-zinc-400">
                 {authType === 'PrivateKey' ? 'Key Passphrase (optional)' : 'SSH Password'}
-                {editingId ? ' — leave blank to keep saved' : ''}
+                {editingProfile?.secretRef
+                  ? clearSecret
+                    ? ' — saved credential will be removed'
+                    : ' — leave blank to keep saved'
+                  : ''}
               </label>
               <input
                 type="password"
                 className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-violet-500"
                 value={secret}
-                onChange={(e) => setSecret(e.target.value)}
+                onChange={(e) => {
+                  setSecret(e.target.value);
+                  if (e.target.value) setClearSecret(false);
+                }}
               />
+              {editingProfile?.secretRef && !secret && (
+                <button
+                  type="button"
+                  onClick={() => setClearSecret((prev) => !prev)}
+                  className="mt-1.5 flex items-center gap-1 text-[11px] text-red-400 hover:text-red-300"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  {clearSecret
+                    ? 'Keep saved credential instead'
+                    : authType === 'PrivateKey'
+                      ? 'Remove saved passphrase'
+                      : 'Remove saved password'}
+                </button>
+              )}
             </div>
 
             {feedback && (

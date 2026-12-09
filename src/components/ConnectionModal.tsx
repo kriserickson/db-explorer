@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Database, Eye, FolderOpen, KeyRound, Lock, PlugZap, RefreshCw, Search, X } from 'lucide-react';
+import { CheckCircle2, Database, Eye, FolderOpen, KeyRound, Lock, PlugZap, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { ConnectionConfig, DatabaseKind, SqlServerAuthMode } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
@@ -32,6 +32,7 @@ export function ConnectionModal() {
   const [filePath, setFilePath] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [clearPassword, setClearPassword] = useState(false);
   const [sqlServerAuthMode, setSqlServerAuthMode] = useState<SqlServerAuthMode>('WindowsIntegrated');
   const [sshProfileId, setSshProfileId] = useState<string>('');
   const [encrypt, setEncrypt] = useState(true);
@@ -53,6 +54,7 @@ export function ConnectionModal() {
     if (!showConnectionModal) return;
     setFeedback(null);
     setPassword('');
+    setClearPassword(false);
     setDbFilter('');
 
     if (editingConnection) {
@@ -172,7 +174,12 @@ export function ConnectionModal() {
     setLoadingDbs(true);
     setFeedback(null);
     try {
-      const res = await api.listAdHocDatabases(activeProject.id, buildConfig(), password || undefined);
+      const res = await api.listAdHocDatabases(
+        activeProject.id,
+        buildConfig(),
+        clearPassword ? undefined : password || undefined,
+        clearPassword
+      );
       setAvailableDatabases(res.databases);
       if (showAllDatabases) {
         setSelectedDatabases(res.databases);
@@ -202,7 +209,12 @@ export function ConnectionModal() {
     setFeedback(null);
     try {
       const cfg = buildConfig();
-      const test = await api.testConnectionConfig(activeProject.id, cfg, password || undefined);
+      const test = await api.testConnectionConfig(
+        activeProject.id,
+        cfg,
+        clearPassword ? undefined : password || undefined,
+        clearPassword
+      );
       if (test.success) {
         setFeedback({
           kind: 'success',
@@ -210,7 +222,7 @@ export function ConnectionModal() {
         });
         if (isMultiDb && availableDatabases.length === 0) {
           void api
-            .listAdHocDatabases(activeProject.id, cfg, password || undefined)
+            .listAdHocDatabases(activeProject.id, cfg, clearPassword ? undefined : password || undefined, clearPassword)
             .then((res) => {
               setAvailableDatabases(res.databases);
               if (showAllDatabases) setSelectedDatabases(res.databases);
@@ -233,7 +245,12 @@ export function ConnectionModal() {
     setSaving(true);
     setFeedback(null);
     try {
-      const saved = await api.upsertConnection(activeProject.id, buildConfig(), password || undefined);
+      const saved = await api.upsertConnection(
+        activeProject.id,
+        buildConfig(),
+        clearPassword ? undefined : password || undefined,
+        clearPassword
+      );
       await reloadProjects();
       setStatusMessage(`Saved connection "${saved.name}"`);
       void loadDatabases(saved.id);
@@ -383,14 +400,32 @@ export function ConnectionModal() {
                   {sqlServerAuthMode !== 'AzureActiveDirectoryInteractive' && (
                     <div>
                       <label className="mb-1 block text-zinc-400">
-                        Password{editingConnection?.secretRef ? ' (leave blank to keep)' : ''}
+                        Password
+                        {editingConnection?.secretRef
+                          ? clearPassword
+                            ? ' (will be removed on save)'
+                            : ' (leave blank to keep)'
+                          : ''}
                       </label>
                       <input
                         type="password"
                         className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (e.target.value) setClearPassword(false);
+                        }}
                       />
+                      {editingConnection?.secretRef && !password && (
+                        <button
+                          type="button"
+                          onClick={() => setClearPassword((prev) => !prev)}
+                          className="mt-1 flex items-center gap-1 text-[11px] text-red-400 hover:text-red-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          {clearPassword ? 'Keep saved password instead' : 'Remove saved password'}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

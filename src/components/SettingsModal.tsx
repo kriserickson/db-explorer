@@ -398,7 +398,9 @@ export function SettingsModal() {
       setAiEndpointScopeKey(`${saved.provider}::${saved.boundOrigin ?? saved.baseUrl ?? ''}`);
       const msg = clearApiKey
         ? 'Cleared saved AI API key from encrypted vault.'
-        : `Saved AI settings (${AI_PROVIDER_PRESETS[saved.provider]?.label ?? saved.provider} · ${saved.model ?? 'no model selected'}).`;
+        : saved.apiKeyUnreadable
+          ? `Saved AI settings (${AI_PROVIDER_PRESETS[saved.provider]?.label ?? saved.provider} · ${saved.model ?? 'no model selected'}), but the saved API key still could not be decrypted. Re-enter your key or select Remove Saved Key.`
+          : `Saved AI settings (${AI_PROVIDER_PRESETS[saved.provider]?.label ?? saved.provider} · ${saved.model ?? 'no model selected'}).`;
       setStatusMessage(msg);
       setSavedNotice(msg);
     } catch (err) {
@@ -831,7 +833,13 @@ export function SettingsModal() {
                   </div>
                 )}
                 {savedNotice && !error && (
-                  <div className="rounded border border-emerald-800/60 bg-emerald-950/30 p-2 text-emerald-300">
+                  <div
+                    className={`rounded border p-2 ${
+                      apiKeyUnreadable && !destinationChanged
+                        ? 'border-amber-800/60 bg-amber-950/30 text-amber-200'
+                        : 'border-emerald-800/60 bg-emerald-950/30 text-emerald-300'
+                    }`}
+                  >
                     {savedNotice}
                   </div>
                 )}

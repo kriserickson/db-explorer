@@ -136,6 +136,7 @@ interface WorkspaceState {
   editingConnection: ConnectionConfig | null;
   showProjectModal: boolean;
   showSshModal: boolean;
+  editingSshProfileId: string | null;
   showCommandPalette: boolean;
   showLeftSidebar: boolean;
   showBottomPanel: boolean;
@@ -227,7 +228,7 @@ interface WorkspaceState {
   openConnectionModal: (editing?: ConnectionConfig | null) => void;
   closeConnectionModal: () => void;
   setShowProjectModal: (open: boolean) => void;
-  setShowSshModal: (open: boolean) => void;
+  setShowSshModal: (open: boolean, profileId?: string | null) => void;
   setShowCommandPalette: (open: boolean) => void;
   setShowLeftSidebar: (open: boolean) => void;
   setShowBottomPanel: (open: boolean) => void;
@@ -401,6 +402,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     editingConnection: null,
     showProjectModal: false,
     showSshModal: false,
+    editingSshProfileId: null,
     showCommandPalette: false,
     showLeftSidebar: true,
     showBottomPanel: true,
@@ -1362,18 +1364,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
     closeConnectionModal: () => set({ showConnectionModal: false, editingConnection: null }),
     setShowProjectModal: (open) => set({ showProjectModal: open }),
-    setShowSshModal: (open) => {
+    setShowSshModal: (open, profileId = null) => {
       if (open) {
         const { projects, activeProjectId } = get();
         if (!activeProjectId || !projects.some((p) => p.id === activeProjectId)) {
           set({
             showSshModal: false,
+            editingSshProfileId: null,
             statusMessage: 'Create or select a project before managing SSH profiles.',
           });
           return;
         }
+        set({ showSshModal: true, editingSshProfileId: profileId });
+        return;
       }
-      set({ showSshModal: open });
+      set({ showSshModal: false, editingSshProfileId: null });
     },
     setShowCommandPalette: (open) => set({ showCommandPalette: open }),
     setShowLeftSidebar: (open) => set({ showLeftSidebar: open }),

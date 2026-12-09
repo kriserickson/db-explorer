@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::PredefinedMenuItem;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
@@ -276,7 +277,15 @@ pub fn run() {
 
             let session_token = generate_session_token();
             let vault_master_key = load_or_create_vault_key().map_err(|error| {
-                std::io::Error::other(format!("Could not access the DB Explorer vault key in the OS credential store: {error}"))
+                let message = format!(
+                    "Could not access the DB Explorer vault key in the OS credential store: {error}"
+                );
+                app.dialog()
+                    .message(&message)
+                    .title("DB Explorer Startup Error")
+                    .kind(MessageDialogKind::Error)
+                    .blocking_show();
+                std::io::Error::other(message)
             })?;
 
             let sidecar_cmd = app

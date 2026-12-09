@@ -336,12 +336,22 @@ public sealed class AiAssistantTests : IDisposable
         var ai = new AiAssistantService(db, projects, exec, new FakeChatTestHttpClientFactory(handler));
         var request = new AiTestRequest(settings.Provider, settings.BaseUrl, settings.Model);
         var chat = new AiChatRequest("test", null, null, null, AiExposureMode.SchemaOnly, [new AiChatMessage("user", "Write a query")]);
-        var chatError = await Assert.ThrowsAsync<InvalidOperationException>(() => ai.ChatAsync(chat, CancellationToken.None));
+        var chatError = await Assert.ThrowsAsync<UnreadableCredentialException>(() => ai.ChatAsync(chat, CancellationToken.None));
+        Assert.Equal(CredentialKind.AiApiKey, chatError.Kind);
         Assert.Contains("Save AI Settings", chatError.Message);
+        var models = await ai.ListModelsAsync(new AiModelsRequest(settings.Provider, settings.BaseUrl), CancellationToken.None);
+        Assert.Empty(models.Models);
+        Assert.Contains("re-enter", models.Warning);
         var failure = await ai.TestConnectionAsync(request, CancellationToken.None);
         Assert.False(failure.Success);
         Assert.Contains("re-enter", failure.Message);
         Assert.Empty(handler.CapturedBodies);
+
+        // Saving other fields without replacing the unreadable key must not crash and keeps ApiKeyUnreadable true
+        var unchangedKey = db.SaveAiSettings(new UpdateAiSettingsRequest(settings.Provider, settings.BaseUrl, "updated-model"));
+        Assert.True(unchangedKey.HasApiKey);
+        Assert.True(unchangedKey.ApiKeyUnreadable);
+        Assert.Equal("updated-model", unchangedKey.Model);
 
         Assert.True((await ai.TestConnectionAsync(request with { ApiKey = "replacement" }, CancellationToken.None)).Success);
         var saved = db.SaveAiSettings(settings with { ApiKey = "replacement" });
@@ -349,6 +359,23 @@ public sealed class AiAssistantTests : IDisposable
         Assert.Equal("replacement", db.GetAiSettingsWithKey().DecryptedApiKey);
         Assert.True((await ai.TestConnectionAsync(request, CancellationToken.None)).Success);
         Assert.Equal("SELECT 1;", (await ai.ChatAsync(chat, CancellationToken.None)).SuggestedSql);
+    }
+
+    [Fact]
+    public void UnreadableSavedKey_CanBeClearedForKeylessEndpoint()
+    {
+        var original = new AppDatabase(new VaultService(null), _tempDir);
+        var settings = new UpdateAiSettingsRequest("custom", "http://localhost:11434/v1", "llama3.2", "original");
+        original.SaveAiSettings(settings);
+
+        var otherKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        var db = new AppDatabase(new VaultService(otherKey), _tempDir);
+        Assert.True(db.GetAiSettingsWithKey().Public.ApiKeyUnreadable);
+
+        var cleared = db.SaveAiSettings(new UpdateAiSettingsRequest(settings.Provider, settings.BaseUrl, settings.Model, ClearApiKey: true));
+        Assert.False(cleared.HasApiKey);
+        Assert.False(cleared.ApiKeyUnreadable);
+        Assert.Null(db.GetAiSettingsWithKey().DecryptedApiKey);
     }
 
     [Fact]

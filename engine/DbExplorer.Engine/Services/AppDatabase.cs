@@ -7,7 +7,7 @@ using Microsoft.Data.Sqlite;
 
 namespace DbExplorer.Engine.Services;
 
-internal sealed class UnreadableCredentialException(CredentialKind kind, string message, CryptographicException cause)
+public sealed class UnreadableCredentialException(CredentialKind kind, string message, Exception? cause = null)
     : Exception(message, cause)
 {
     public CredentialKind Kind { get; } = kind;

@@ -429,7 +429,12 @@ public sealed partial class ProjectService
         var existingIdx = project.Connections.FindIndex(c => c.Id == conn.Id);
         var secretRef = existingIdx >= 0 ? project.Connections[existingIdx].SecretRef : conn.SecretRef;
 
-        if (!string.IsNullOrEmpty(req.Password))
+        if (req.ClearPassword)
+        {
+            _appDb.DeleteSecret(secretRef);
+            secretRef = null;
+        }
+        else if (!string.IsNullOrEmpty(req.Password))
         {
             secretRef = _appDb.SaveSecret(secretRef, req.Password);
         }
@@ -473,9 +478,16 @@ public sealed partial class ProjectService
         }
 
         var existingIdx = project.SshProfiles.FindIndex(s => s.Id == profile.Id);
-        var secretRef = existingIdx >= 0 ? project.SshProfiles[existingIdx].SecretRef : profile.SecretRef;
+        var existing = existingIdx >= 0 ? project.SshProfiles[existingIdx] : null;
+        var secretRef = existing?.SecretRef ?? profile.SecretRef;
+        var authTypeChanged = existing is not null && existing.AuthType != profile.AuthType;
 
-        if (!string.IsNullOrEmpty(req.Secret))
+        if (req.ClearSecret || (authTypeChanged && string.IsNullOrEmpty(req.Secret)))
+        {
+            _appDb.DeleteSecret(secretRef);
+            secretRef = null;
+        }
+        else if (!string.IsNullOrEmpty(req.Secret))
         {
             secretRef = _appDb.SaveSecret(secretRef, req.Secret);
         }

@@ -366,7 +366,7 @@ public sealed partial class AiAssistantService
         var (apiKey, credentialError) = ResolveApiKey(req.ProviderSettings?.ApiKey, provider, resolvedOrigin, stored);
         if (credentialError is not null)
         {
-            throw new InvalidOperationException(credentialError);
+            throw new UnreadableCredentialException(CredentialKind.AiApiKey, credentialError);
         }
 
         // Allow keyless requests for `custom` (e.g. local Ollama / LM Studio) when a valid baseUrl is configured
