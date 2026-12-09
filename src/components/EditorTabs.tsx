@@ -36,6 +36,22 @@ export function EditorTabs() {
               <Terminal className="h-3.5 w-3.5 shrink-0 text-amber-400" />
             )}
             <span className="truncate">{tab.title}</span>
+            {tab.sessionStatus?.inTransaction && (
+              <span
+                className={`shrink-0 rounded px-1 py-0.25 text-[9px] font-semibold uppercase ${
+                  tab.sessionStatus.transactionAborted
+                    ? 'bg-red-500/20 text-red-300'
+                    : 'bg-amber-500/20 text-amber-300'
+                }`}
+                title={
+                  tab.sessionStatus.transactionAborted
+                    ? 'Aborted transaction (ROLLBACK required)'
+                    : 'Active uncommitted transaction'
+                }
+              >
+                TX
+              </span>
+            )}
             {tab.isDirty && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" title="Unsaved changes" />}
             <button
               onClick={(e) => {

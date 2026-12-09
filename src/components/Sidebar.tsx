@@ -152,7 +152,6 @@ export function Sidebar({ width }: SidebarProps) {
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({ queries: true });
   const [dbPickerConnId, setDbPickerConnId] = useState<string | null>(null);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; fileId: string } | null>(null);
 
   const filteredFiles = useMemo(() => {
     const files = activeProject?.files ?? [];
@@ -265,6 +264,44 @@ export function Sidebar({ width }: SidebarProps) {
     await deleteFile(fileId, deleteDisk);
   };
 
+  const renderFileActions = (fileId: string) => (
+    <div className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          openHistoryModal(fileId);
+        }}
+        className="rounded p-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-zinc-100"
+        title="View file history & diffs"
+      >
+        <History className="h-3 w-3" />
+      </button>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleEditFileMeta(fileId);
+        }}
+        className="rounded p-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-zinc-100"
+        title="Rename / Folder / Tags"
+      >
+        <Pencil className="h-3 w-3" />
+      </button>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleDeleteFile(fileId);
+        }}
+        className="rounded p-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-red-400"
+        title="Delete SQL file"
+      >
+        <Trash2 className="h-3 w-3" />
+      </button>
+    </div>
+  );
+
   const renderTreeNodes = (nodes: SqlTreeNode[], depth = 0): React.ReactNode => {
     const forceExpand = fileFilter.trim().length > 0;
     return nodes.map((node) => {
@@ -301,10 +338,6 @@ export function Sidebar({ width }: SidebarProps) {
           key={`file:${file.id}`}
           style={{ paddingLeft: 20 + depth * 14 }}
           onClick={() => activeProject && void openFile(activeProject.id, file.id)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setContextMenu({ x: e.clientX, y: e.clientY, fileId: file.id });
-          }}
           title={`${file.displayName} (${file.relativePath})`}
           className={`group flex cursor-pointer items-center justify-between py-1 pr-2 ${
             isSelected ? 'bg-sky-500/15 text-sky-300' : 'text-zinc-300 hover:bg-zinc-800/70'
@@ -317,16 +350,7 @@ export function Sidebar({ width }: SidebarProps) {
               <span className="truncate text-[10px] text-zinc-500">· {file.displayName}</span>
             )}
           </div>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              openHistoryModal(file.id);
-            }}
-            className="rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-700 hover:text-zinc-100 group-hover:opacity-100"
-            title="View file history & diffs"
-          >
-            <History className="h-3 w-3" />
-          </button>
+          {renderFileActions(file.id)}
         </div>
       );
     });
@@ -336,7 +360,6 @@ export function Sidebar({ width }: SidebarProps) {
     <aside
       style={{ width }}
       className="flex h-full shrink-0 flex-col bg-zinc-900/90 text-xs select-none"
-      onClick={() => contextMenu && setContextMenu(null)}
     >
       {/* Project Selector */}
       <div className="border-b border-zinc-800 p-2.5">
@@ -453,10 +476,6 @@ export function Sidebar({ width }: SidebarProps) {
                     <div
                       key={file.id}
                       onClick={() => activeProject && void openFile(activeProject.id, file.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setContextMenu({ x: e.clientX, y: e.clientY, fileId: file.id });
-                      }}
                       className={`group flex cursor-pointer items-center justify-between py-1.5 pr-2 ${
                         folder ? 'pl-5' : 'pl-2.5'
                       } ${isSelected ? 'bg-sky-500/15 text-sky-300' : 'text-zinc-300 hover:bg-zinc-800/70'}`}
@@ -475,16 +494,7 @@ export function Sidebar({ width }: SidebarProps) {
                           </div>
                         </div>
                       </div>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openHistoryModal(file.id);
-                        }}
-                        className="rounded p-1 text-zinc-500 opacity-0 hover:bg-zinc-700 hover:text-zinc-100 group-hover:opacity-100"
-                        title="View file history & diffs"
-                      >
-                        <History className="h-3.5 w-3.5" />
-                      </button>
+                      {renderFileActions(file.id)}
                     </div>
                   );
                 })}
@@ -857,46 +867,6 @@ export function Sidebar({ width }: SidebarProps) {
           })}
         </div>
       </div>
-
-      {/* Right-click context menu for SQL files */}
-      {contextMenu && (
-        <div
-          className="fixed z-50 w-48 rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-        >
-          <button
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-sky-600 hover:text-white"
-            onClick={() => {
-              openHistoryModal(contextMenu.fileId);
-              setContextMenu(null);
-            }}
-          >
-            <History className="h-3.5 w-3.5" />
-            History &amp; Diffs…
-          </button>
-          <button
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-sky-600 hover:text-white"
-            onClick={() => {
-              void handleEditFileMeta(contextMenu.fileId);
-              setContextMenu(null);
-            }}
-          >
-            <Pencil className="h-3.5 w-3.5" />
-            Rename / Folder / Tags…
-          </button>
-          <div className="my-1 border-t border-zinc-800" />
-          <button
-            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-red-400 hover:bg-red-600 hover:text-white"
-            onClick={() => {
-              void handleDeleteFile(contextMenu.fileId);
-              setContextMenu(null);
-            }}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            Delete File…
-          </button>
-        </div>
-      )}
     </aside>
   );
 }

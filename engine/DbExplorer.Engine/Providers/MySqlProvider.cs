@@ -30,6 +30,7 @@ public sealed class MySqlProvider : IDatabaseProvider
             UserID = config.Username ?? "root",
             Password = password ?? string.Empty,
             SslMode = config.Encrypt ? MySqlSslMode.Preferred : MySqlSslMode.None,
+            AllowUserVariables = true,
             ConnectionTimeout = 15
         };
         return new MySqlConnection(builder.ConnectionString);

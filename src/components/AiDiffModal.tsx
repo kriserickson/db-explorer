@@ -53,6 +53,7 @@ export function AiDiffModal() {
             original={pendingAiDiff.originalSql}
             modified={pendingAiDiff.proposedSql}
             options={{
+              contextmenu: false,
               readOnly: true,
               renderSideBySide: true,
               minimap: { enabled: false },
