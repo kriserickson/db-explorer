@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import type { ConnectionConfig, DatabaseKind, SqlServerAuthMode } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { isMultiDatabaseKind, isSystemDatabase } from '../utils/databaseVisibility';
+import { offerAzureFirewallRule, retryWithAzureFirewall } from '../utils/azureFirewall';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
 import { FlatSelect } from './FlatSelect';
 
@@ -174,12 +175,12 @@ export function ConnectionModal() {
     setLoadingDbs(true);
     setFeedback(null);
     try {
-      const res = await api.listAdHocDatabases(
+      const res = await retryWithAzureFirewall(() => api.listAdHocDatabases(
         activeProject.id,
         buildConfig(),
         clearPassword ? undefined : password || undefined,
         clearPassword
-      );
+      ));
       setAvailableDatabases(res.databases);
       if (showAllDatabases) {
         setSelectedDatabases(res.databases);
@@ -209,12 +210,14 @@ export function ConnectionModal() {
     setFeedback(null);
     try {
       const cfg = buildConfig();
-      const test = await api.testConnectionConfig(
+      const testConnection = () => api.testConnectionConfig(
         activeProject.id,
         cfg,
         clearPassword ? undefined : password || undefined,
         clearPassword
       );
+      let test = await testConnection();
+      if (test.azureFirewall && await offerAzureFirewallRule(test.azureFirewall)) test = await testConnection();
       if (test.success) {
         setFeedback({
           kind: 'success',

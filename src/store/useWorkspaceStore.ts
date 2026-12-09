@@ -11,7 +11,11 @@ import type {
 } from '../api/types';
 import { choiceDialog, confirmDialog, promptDialog } from './useDialogStore';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
-import { formatSqlQueryWithResult } from '../utils/sqlFormatting';
+import { buildPreviewTableSql, formatSqlQueryWithResult } from '../utils/sqlFormatting';
+import { isMultiDatabaseKind } from '../utils/databaseVisibility';
+import { parseSqlStatements } from '../utils/sqlStatements';
+import { offerAzureFirewallRule, retryWithAzureFirewall } from '../utils/azureFirewall';
+import type { AppearanceMode, ColorTheme } from '../utils/appearance';
 
 export type SettingsTab = 'general' | 'ai';
 export type SqlFilesViewMode = 'list' | 'tree';
@@ -92,6 +96,7 @@ export interface EditorTab {
   sessionStatus?: SessionStatus | null;
   selectedStatementIndices?: number[];
   fileId: string | null; // null = scratch console or external SQL file
+  refreshSchemaAfterRun?: boolean;
   externalPath?: string | null; // non-null when opened directly from disk outside project
   title: string;
   relativePath?: string;
@@ -157,6 +162,9 @@ interface WorkspaceState {
   settingsTab: SettingsTab;
   showAiSettingsModal: boolean;
   sqlFilesViewMode: SqlFilesViewMode;
+  appearanceMode: AppearanceMode;
+  colorTheme: ColorTheme;
+  setAppearance: (mode: AppearanceMode, theme: ColorTheme) => void;
   editorFontSize: number;
   editorWordWrap: boolean;
   editorMinimap: boolean;
@@ -192,7 +200,9 @@ interface WorkspaceState {
     database?: string | null;
     externalPath?: string | null;
     projectId?: string | null;
+    refreshSchemaAfterRun?: boolean;
   }) => void;
+  openTableRows: (connection: ConnectionConfig, database: string | null, schema: string, table: string) => Promise<void>;
   promptNewSqlFile: () => Promise<void>;
   openSqlFileFromDisk: (explicitPath?: string) => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
@@ -342,7 +352,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       sessionId?: string | null;
     }
   ) => {
-    const queryId = generateQueryId();
+    let queryId = generateQueryId();
     const page = Math.max(1, queryOpts?.page ?? 1);
     const pageSize = queryOpts?.pageSize ?? get().gridPageSize;
     const sortColumn = queryOpts?.sortColumn ?? null;
@@ -350,6 +360,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     const currentTabs = get().activeProjectId === projectId ? get().tabs : (get().tabsByProject[projectId] ?? []);
     const targetTab = currentTabs.find((t) => t.tabId === tabId);
+    const kind = get().projects.find((project) => project.id === projectId)
+      ?.connections.find((connection) => connection.id === connectionId)?.kind;
     const isTabTarget = Boolean(
       targetTab &&
       targetTab.connectionId === connectionId &&
@@ -378,15 +390,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     set({ statusMessage: 'Executing query...' });
 
     try {
-      const result = await api.executeQuery(projectId, connectionId, sql, fileId, database, queryId, {
+      const execute = () => api.executeQuery(projectId, connectionId, sql, fileId, database, queryId, {
         page,
         pageSize,
         sortColumn,
         sortDirection,
         sessionId,
       });
+      let result = await execute();
+      if (result.azureFirewall && await offerAzureFirewallRule(result.azureFirewall)) {
+        const state = get();
+        const tab = (state.activeProjectId === projectId ? state.tabs : state.tabsByProject[projectId])
+          ?.find((item) => item.tabId === tabId);
+        if (tab?.activeQueryId === queryId && tab.isExecuting) {
+          queryId = generateQueryId();
+          updateProjectTab(projectId, tabId, (item) => ({ ...item, activeQueryId: queryId }));
+          result = await execute();
+        }
+      }
       const setCount = result.resultSets?.length ?? 1;
-      const liveDatabase = ownsTabSession ? (result.session?.database ?? database) : database;
+      const liveDatabase = ownsTabSession && kind && isMultiDatabaseKind(kind)
+        ? (result.session?.database ?? database)
+        : database;
       const target: ResultTarget = {
         projectId,
         connectionId,
@@ -406,7 +431,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           ? {
               ...t,
               isExecuting: false,
-              database: ownsTabSession && result.session?.database ? result.session.database : t.database,
+              database: ownsTabSession ? liveDatabase : t.database,
               sessionStatus: ownsTabSession ? (result.session ?? t.sessionStatus ?? null) : t.sessionStatus,
               queryResult: result,
               resultTarget: target,
@@ -416,13 +441,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             }
           : t
       );
-      if (ownsTabSession && result.session?.database && result.session.database !== database) {
-        if (!get().schemas[schemaCacheKey(connectionId, result.session.database)]) {
-          void get().refreshSchema(connectionId, false, result.session.database);
-        }
+      if (liveDatabase && liveDatabase !== database && !get().schemas[schemaCacheKey(connectionId, liveDatabase)]) {
+        void get().refreshSchema(connectionId, false, liveDatabase);
       }
       if (get().activeProjectId === projectId) {
         void get().loadQueryRuns();
+        if (!result.error && targetTab?.refreshSchemaAfterRun &&
+            get().tabs.some((tab) => tab.tabId === tabId && tab.activeQueryId === queryId)) {
+          const changesSchema = parseSqlStatements(sql, kind).some(({ sql: statement }) =>
+            /^(?:CREATE|ALTER|DROP|RENAME)\b|^EXEC(?:UTE)?\s+(?:sys\.)?sp_rename\b/i.test(statement));
+          if (changesSchema) void get().refreshSchema(connectionId, true, liveDatabase);
+        }
       }
       const txSuffix = ownsTabSession
         ? result.session?.transactionAborted
@@ -470,6 +499,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     settingsTab: 'general',
     showAiSettingsModal: false,
     sqlFilesViewMode: readStoredPref<SqlFilesViewMode>('dbexplorer.sqlFilesViewMode', 'list'),
+    appearanceMode: readStoredPref<AppearanceMode>('dbexplorer.appearanceMode', 'system'),
+    colorTheme: readStoredPref<ColorTheme>('dbexplorer.colorTheme', 'blue'),
+    setAppearance: (appearanceMode, colorTheme) => {
+      writeStoredPref('dbexplorer.appearanceMode', appearanceMode);
+      writeStoredPref('dbexplorer.colorTheme', colorTheme);
+      set({ appearanceMode, colorTheme });
+    },
     editorFontSize: readStoredPref<number>('dbexplorer.editorFontSize', 13),
     editorWordWrap: readStoredPref<boolean>('dbexplorer.editorWordWrap', false),
     editorMinimap: readStoredPref<boolean>('dbexplorer.editorMinimap', false),
@@ -691,6 +727,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
     },
 
+    openTableRows: async (connection, database, schema, table) => {
+      const state = get();
+      const sql = buildPreviewTableSql(connection.kind, schema, table);
+      const existing = state.tabs.find((tab) =>
+        !tab.fileId && !tab.externalPath && tab.content === sql &&
+        tab.connectionId === connection.id && tab.database === database
+      );
+      if (existing) {
+        state.setActiveTab(existing.tabId);
+        if (existing.isExecuting || (existing.resultTarget?.sql === sql &&
+            existing.resultTarget.connectionId === connection.id && existing.resultTarget.database === database &&
+            existing.queryResult && !existing.queryResult.error && !existing.resultStale)) return;
+      } else {
+        state.openScratchTab({ title: table, content: sql, connectionId: connection.id, database });
+      }
+      await get().runActiveQuery(sql, { connectionId: connection.id, database });
+    },
+
     openScratchTab: (opts) => {
       const state = get();
       const targetProjectId = opts?.projectId ?? state.activeProjectId;
@@ -724,6 +778,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         selectedStatementIndices: [],
         fileId: null,
         externalPath: opts?.externalPath ?? null,
+        refreshSchemaAfterRun: opts?.refreshSchemaAfterRun,
         title,
         content,
         savedContent: content,
@@ -1177,12 +1232,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { activeProjectId } = get();
       if (!activeProjectId) return [];
       try {
-        const res = await api.listDatabases(activeProjectId, connectionId);
+        const res = await retryWithAzureFirewall(() => api.listDatabases(activeProjectId, connectionId));
         set((s) => ({
           databasesByConn: { ...s.databasesByConn, [connectionId]: res.databases },
         }));
         return res.databases;
-      } catch {
+      } catch (error) {
+        set({ statusMessage: `Could not load databases: ${error instanceof Error ? error.message : String(error)}` });
         return [];
       }
     },
@@ -1191,7 +1247,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { activeProjectId } = get();
       if (!activeProjectId) return;
       try {
-        const schema = await api.getSchema(activeProjectId, connectionId, force, database);
+        const schema = await retryWithAzureFirewall(() => api.getSchema(activeProjectId, connectionId, force, database));
         const key = schemaCacheKey(connectionId, database ?? schema.databaseName);
         const fallbackKey = schemaCacheKey(connectionId, database);
         set((s) => ({
@@ -1361,6 +1417,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       if (!activeProjectId || !tab || !tab.connectionId || tab.isExecuting) return;
 
       const sessionId = tab.sessionId ?? tab.tabId;
+      const connectionId = tab.connectionId;
       updateProjectTab(activeProjectId, tab.tabId, (t) => ({
         ...t,
         sessionId: t.sessionId ?? sessionId,
@@ -1368,17 +1425,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }));
 
       try {
-        const res = await api.sessionTransaction(sessionId, {
+        const res = await retryWithAzureFirewall(() => api.sessionTransaction(sessionId, {
           projectId: activeProjectId,
-          connectionId: tab.connectionId,
+          connectionId,
           database: tab.database,
           action,
           autoCommit,
-        });
+        }));
         updateProjectTab(activeProjectId, tab.tabId, (t) => ({
           ...t,
           isExecuting: false,
-          database: res.session.database ? res.session.database : t.database,
+          database: isMultiDatabaseKind(res.session.kind) ? (res.session.database ?? t.database) : t.database,
           sessionStatus: res.session,
         }));
         if (res.error) {
@@ -1408,7 +1465,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           ? {
               ...t,
               sessionStatus: session,
-              database: session.database ? session.database : t.database,
+              database: isMultiDatabaseKind(session.kind) ? (session.database ?? t.database) : t.database,
             }
           : t
       );

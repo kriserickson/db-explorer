@@ -2,6 +2,11 @@
 
 :root {
   color-scheme: dark;
+  --sql-gutter-border: rgba(161, 161, 170, 0.55);
+  --sql-gutter-fill: rgba(24, 24, 27, 0.7);
+  --sql-gutter-hover: #34d399;
+  --sql-gutter-selected: #10b981;
+  --sql-gutter-indicator: rgba(56, 189, 248, 0.5);
 }
 
 * {
@@ -39,13 +44,13 @@ select {
   width: 13px;
   height: 13px;
   border-radius: 3px;
-  border: 1.5px solid rgba(161, 161, 170, 0.55);
-  background-color: rgba(24, 24, 27, 0.7);
+  border: 1.5px solid var(--sql-gutter-border);
+  background-color: var(--sql-gutter-fill);
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 
 .monaco-editor .sql-stmt-gutter-unselected:hover::before {
-  border-color: rgba(52, 211, 153, 0.9);
+  border-color: var(--sql-gutter-hover);
   background-color: rgba(16, 185, 129, 0.16);
 }
 
@@ -55,8 +60,8 @@ select {
   width: 13px;
   height: 13px;
   border-radius: 3px;
-  border: 1.5px solid rgb(16, 185, 129);
-  background-color: rgb(16, 185, 129);
+  border: 1.5px solid var(--sql-gutter-selected);
+  background-color: var(--sql-gutter-selected);
   background-repeat: no-repeat;
   background-position: center;
   background-size: 9px 9px;
@@ -84,11 +89,11 @@ select {
 }
 
 .monaco-editor .sql-stmt-gutter-span-unselected:hover::before {
-  background-color: rgba(52, 211, 153, 0.75);
+  background-color: var(--sql-gutter-hover);
 }
 
 .monaco-editor .sql-stmt-gutter-span-selected::before {
-  background-color: rgba(16, 185, 129, 0.85);
+  background-color: var(--sql-gutter-selected);
 }
 
 .monaco-editor .sql-stmt-line-selected {
@@ -96,11 +101,67 @@ select {
 }
 
 .monaco-editor .sql-stmt-margin-selected {
-  border-left: 2px solid rgb(16, 185, 129);
+  border-left: 2px solid var(--sql-gutter-selected);
   margin-left: 2px;
 }
 
 .monaco-editor .sql-stmt-margin-active {
-  border-left: 2px solid rgba(56, 189, 248, 0.5);
+  border-left: 2px solid var(--sql-gutter-indicator);
   margin-left: 2px;
+}
+
+:root[data-mode='light'] {
+  color-scheme: light;
+  --sql-gutter-border: #657387;
+  --sql-gutter-fill: #f6f7f9;
+  --sql-gutter-hover: #087049;
+  --sql-gutter-selected: #087049;
+  --sql-gutter-indicator: var(--color-sky-600);
+  --color-zinc-950: #ffffff;
+  --color-zinc-900: #f6f7f9;
+  --color-zinc-800: #e6e9ee;
+  --color-zinc-700: #b6c0ce;
+  --color-zinc-600: #626b79;
+  --color-zinc-500: #535d6d;
+  --color-zinc-400: #424c5b;
+  --color-zinc-300: #303949;
+  --color-zinc-200: #232c3a;
+  --color-zinc-100: #141b26;
+  --color-zinc-50: #080d15;
+  --color-sky-300: #07527e;
+  --color-sky-400: #075d8a;
+  --color-amber-300: #824400;
+  --color-amber-400: #8b4b00;
+  --color-emerald-300: #05623f;
+  --color-emerald-400: #087049;
+  --color-red-300: #9e202d;
+  --color-red-400: #ae2634;
+  --color-violet-300: #6030a3;
+  --color-violet-400: #6a34ad;
+}
+
+:root[data-theme='teal'] {
+  --color-sky-300: #83ead8;
+  --color-sky-400: #42d5ba;
+  --color-sky-500: #078778;
+  --color-sky-600: #076f64;
+  --color-sky-700: #075b53;
+}
+
+:root[data-theme='violet'] {
+  --color-sky-300: #dac3ff;
+  --color-sky-400: #c4a1fa;
+  --color-sky-500: #8850d4;
+  --color-sky-600: #7640bd;
+  --color-sky-700: #62329f;
+}
+
+:root[data-mode='light'][data-theme='teal'] {
+  --color-sky-300: #065a51;
+  --color-sky-400: #087166;
+}
+
+:root[data-mode='light'][data-theme='violet'] {
+  --color-sky-300: #56289b;
+  --color-sky-400: #6430ae;
 }

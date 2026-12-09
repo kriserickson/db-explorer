@@ -1,3 +1,4 @@
+import { useColorMode } from '../utils/appearance';
 import { useEffect, useRef, useState } from 'react';
 import { DiffEditor } from '@monaco-editor/react';
 import { BookmarkPlus, ExternalLink, History, RotateCcw, Trash2, X } from 'lucide-react';
@@ -8,6 +9,7 @@ import { FlatSelect } from './FlatSelect';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 export function FileHistoryModal() {
+  const editorTheme = useColorMode() === 'dark' ? 'vs-dark' : 'light';
   const {
     activeProjectId,
     historyFileId,
@@ -296,7 +298,7 @@ export function FileHistoryModal() {
                 <DiffEditor
                   height="100%"
                   language="sql"
-                  theme="vs-dark"
+                  theme={editorTheme}
                   original={loadedLeft.content}
                   modified={loadedRight.content}
                   options={{

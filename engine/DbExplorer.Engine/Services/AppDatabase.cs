@@ -580,6 +580,15 @@ public sealed class AppDatabase
         return json is null ? null : JsonSerializer.Deserialize<DatabaseSchemaResponse>(json);
     }
 
+    public void RemoveCachedSchema(string connectionId, string? effectiveDatabase)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM schema_cache WHERE connection_id = $cid;";
+        cmd.Parameters.AddWithValue("$cid", BuildSchemaCacheKey(connectionId, effectiveDatabase));
+        cmd.ExecuteNonQuery();
+    }
+
     private static string BuildSchemaCacheKey(string connectionId, string? databaseName)
         => string.IsNullOrWhiteSpace(databaseName) ? connectionId : $"{connectionId}::{databaseName}";
 

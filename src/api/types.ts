@@ -184,6 +184,7 @@ export interface ExecuteQueryResponse {
   sortColumn?: string | null;
   sortDirection?: 'asc' | 'desc' | null;
   canPageAndSort?: boolean;
+  azureFirewall?: AzureFirewallOffer | null;
   unreadableCredential?: 'DatabasePassword' | 'SshPassword' | 'SshKeyPassphrase' | null;
   session?: SessionStatus | null;
 }
@@ -331,7 +332,15 @@ export interface PruneHistoryResponse {
   remainingCount: number;
 }
 
+export interface AzureFirewallOffer {
+  ticket: string;
+  ipAddress: string;
+  server: string;
+  subscription: string;
+}
+
 export interface ConnectionTestResponse {
+  azureFirewall?: AzureFirewallOffer | null;
   success: boolean;
   message: string;
   latencyMs: number;

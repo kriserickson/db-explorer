@@ -271,7 +271,8 @@ public sealed record ExecuteQueryResponse(
     string? SortDirection = null,
     bool CanPageAndSort = false,
     CredentialKind? UnreadableCredential = null,
-    SessionStatus? Session = null
+    SessionStatus? Session = null,
+    AzureFirewallOffer? AzureFirewall = null
 );
 
 public enum CredentialKind { DatabasePassword, SshPassword, SshKeyPassphrase, AiApiKey }
@@ -394,7 +395,9 @@ public sealed record CreateCheckpointRequest(string Content, string Label);
 public sealed record RevertSqlFileRequest(string? CurrentBufferContent = null);
 public sealed record PruneHistoryResponse(int DeletedCount, int RemainingCount);
 
-public sealed record ConnectionTestResponse(bool Success, string Message, long LatencyMs, string? ServerVersion = null);
+public sealed record AzureFirewallOffer(string Ticket, string IpAddress, string Server, string Subscription);
+public sealed record AddAzureFirewallRequest(string Ticket);
+public sealed record ConnectionTestResponse(bool Success, string Message, long LatencyMs, string? ServerVersion = null, AzureFirewallOffer? AzureFirewall = null);
 
 public sealed record ExternalSqlFileInspectRequest(string FilePath);
 public sealed record ExternalSqlFileInspectResponse(

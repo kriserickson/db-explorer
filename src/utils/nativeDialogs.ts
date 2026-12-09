@@ -9,6 +9,16 @@ export async function pickDirectory(title = 'Select Folder'): Promise<string | n
   return typeof selected === 'string' ? selected : null;
 }
 
+export async function pickSaveFile(
+  title: string,
+  defaultPath: string,
+  filters: { name: string; extensions: string[] }[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  return await save({ title, defaultPath, filters });
+}
+
 export async function pickFile(
   title = 'Select File',
   filters?: { name: string; extensions: string[] }[]

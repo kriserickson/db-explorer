@@ -64,6 +64,12 @@ builder.Services.AddSingleton<IDatabaseProvider, FirebirdProvider>();
 builder.Services.AddSingleton<ProviderRegistry>();
 builder.Services.AddSingleton<DatabaseSessionManager>();
 builder.Services.AddSingleton<QueryExecutionService>();
+builder.Services.AddSingleton<DatabaseObjectService>();
+builder.Services.AddSingleton<DatabaseTransferService>();
+builder.Services.AddMemoryCache();
+builder.Services.AddHttpClient("azure-arm").ConfigurePrimaryHttpMessageHandler(() =>
+    new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton<AzureFirewallService>();
 builder.Services.AddHttpClient("ai");
 builder.Services.AddSingleton<AiAssistantService>();
 
@@ -102,6 +108,10 @@ api.AddEndpointFilter(async (context, next) =>
     try
     {
         return await next(context);
+    }
+    catch (AzureFirewallException ex)
+    {
+        return Results.Conflict(new { error = ex.Message, azureFirewall = ex.Offer });
     }
     catch (UnreadableCredentialException ex)
     {
@@ -228,6 +238,39 @@ api.MapGet("/projects/{projectId}/connections/{connectionId}/databases", (string
     => qsvc.ListDatabasesAsync(projectId, connectionId, ct));
 api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string projectId, string connectionId, bool? refresh, string? database, QueryExecutionService qsvc, CancellationToken ct)
     => qsvc.GetSchemaAsync(projectId, connectionId, refresh == true, ct, database));
+
+var databaseActions = api.MapGroup("").AddEndpointFilter(async (context, next) =>
+{
+    try { return await next(context); }
+    catch (TimeoutException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status504GatewayTimeout);
+    }
+    catch (Exception ex) when (ex is not (AzureFirewallException or UnreadableCredentialException or OperationCanceledException))
+    {
+        return Results.BadRequest(new { error = ex.GetBaseException().Message });
+    }
+});
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/ddl",
+    async (string projectId, string connectionId, DatabaseObjectRequest req, DatabaseObjectService svc, CancellationToken ct) =>
+        Results.Ok(new { sql = await svc.GetDdlAsync(projectId, connectionId, req, ct) }));
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/object",
+    async (string projectId, string connectionId, ChangeDatabaseObjectRequest req, DatabaseObjectService svc, CancellationToken ct) =>
+    {
+        await svc.ChangeAsync(projectId, connectionId, req, ct);
+        return Results.NoContent();
+    });
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/transfer",
+    async (string projectId, string connectionId, DatabaseTransferRequest req, DatabaseTransferService svc, CancellationToken ct) =>
+    {
+        await svc.TransferAsync(projectId, connectionId, req, ct);
+        return Results.NoContent();
+    });
+databaseActions.MapPost("/azure/firewall", async (AddAzureFirewallRequest req, AzureFirewallService svc, CancellationToken ct) =>
+{
+    await svc.AddRuleAsync(req.Ticket, ct);
+    return Results.NoContent();
+});
 
 // Query Execution, Persistent Sessions, Cancellation & History
 api.MapPost("/queries/execute", (ExecuteQueryRequest req, QueryExecutionService qsvc, CancellationToken ct)

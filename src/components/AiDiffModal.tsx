@@ -1,8 +1,10 @@
+import { useColorMode } from '../utils/appearance';
 import { DiffEditor } from '@monaco-editor/react';
 import { Check, GitCompare, X } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 export function AiDiffModal() {
+  const editorTheme = useColorMode() === 'dark' ? 'vs-dark' : 'light';
   const { pendingAiDiff, closeAiDiffModal, applyAiSqlToTab } = useWorkspaceStore();
 
   if (!pendingAiDiff) return null;
@@ -49,7 +51,7 @@ export function AiDiffModal() {
           <DiffEditor
             height="100%"
             language="sql"
-            theme="vs-dark"
+            theme={editorTheme}
             original={pendingAiDiff.originalSql}
             modified={pendingAiDiff.proposedSql}
             options={{
