@@ -90,31 +90,53 @@ export function CommandPalette() {
       }
     }
 
+    list.push({
+      id: 'act:console',
+      group: 'Actions',
+      label: 'New Scratch SQL Console',
+      subtitle: 'Open a new untitled query tab',
+      icon: 'console',
+      run: () => openScratchTab(),
+    });
+
+    if (activeProject) {
+      list.push(
+        {
+          id: 'act:new-file',
+          group: 'Actions',
+          label: 'New Named SQL File…',
+          subtitle: 'Create a tracked .sql file in the current project (Ctrl+N)',
+          icon: 'action',
+          run: () => void promptNewSqlFile(),
+        },
+        {
+          id: 'act:open-file',
+          group: 'Actions',
+          label: 'Open SQL File from Disk…',
+          subtitle: 'Open any .sql file (prompts to import if outside current project) (Ctrl+O)',
+          icon: 'open',
+          run: () => void openSqlFileFromDisk(),
+        },
+        {
+          id: 'act:new-conn',
+          group: 'Actions',
+          label: 'Add Database Connection…',
+          subtitle: 'SQL Server / LocalDB / Azure SQL, Postgres, MySQL, Firebird, SQLite',
+          icon: 'conn',
+          run: () => openConnectionModal(null),
+        },
+        {
+          id: 'act:ssh',
+          group: 'Actions',
+          label: 'Manage Reusable SSH Tunnel Profiles…',
+          subtitle: 'Create, test, or edit bastion SSH configs',
+          icon: 'ssh',
+          run: () => setShowSshModal(true),
+        }
+      );
+    }
+
     list.push(
-      {
-        id: 'act:console',
-        group: 'Actions',
-        label: 'New Scratch SQL Console',
-        subtitle: 'Open a new untitled query tab',
-        icon: 'console',
-        run: () => openScratchTab(),
-      },
-      {
-        id: 'act:new-file',
-        group: 'Actions',
-        label: 'New Named SQL File…',
-        subtitle: 'Create a tracked .sql file in the current project (Ctrl+N)',
-        icon: 'action',
-        run: () => void promptNewSqlFile(),
-      },
-      {
-        id: 'act:open-file',
-        group: 'Actions',
-        label: 'Open SQL File from Disk…',
-        subtitle: 'Open any .sql file (prompts to import if outside current project) (Ctrl+O)',
-        icon: 'open',
-        run: () => void openSqlFileFromDisk(),
-      },
       {
         id: 'act:settings',
         group: 'Actions',
@@ -130,22 +152,6 @@ export function CommandPalette() {
         subtitle: 'Configure OpenAI, Anthropic, Gemini, OpenRouter, or OpenAI-compatible models',
         icon: 'settings',
         run: () => openSettingsModal('ai'),
-      },
-      {
-        id: 'act:new-conn',
-        group: 'Actions',
-        label: 'Add Database Connection…',
-        subtitle: 'SQL Server / LocalDB / Azure SQL, Postgres, MySQL, Firebird, SQLite',
-        icon: 'conn',
-        run: () => openConnectionModal(null),
-      },
-      {
-        id: 'act:ssh',
-        group: 'Actions',
-        label: 'Manage Reusable SSH Tunnel Profiles…',
-        subtitle: 'Create, test, or edit bastion SSH configs',
-        icon: 'ssh',
-        run: () => setShowSshModal(true),
       },
       {
         id: 'act:project',

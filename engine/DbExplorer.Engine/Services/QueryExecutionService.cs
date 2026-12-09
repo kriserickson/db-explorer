@@ -138,6 +138,29 @@ public sealed partial class QueryExecutionService
         }
     }
 
+    public async Task<DatabaseListResponse> ListAdHocDatabasesAsync(string projectId, UpsertConnectionRequest req, CancellationToken ct)
+    {
+        var project = _projects.GetProject(projectId);
+        var config = req.Connection;
+
+        string? password = req.Password;
+        if (string.IsNullOrEmpty(password))
+        {
+            var secretRef = !string.IsNullOrWhiteSpace(config.Id)
+                ? project.Connections.FirstOrDefault(c => c.Id == config.Id)?.SecretRef ?? config.SecretRef
+                : config.SecretRef;
+            password = _appDb.GetSecret(secretRef);
+        }
+
+        var (conn, provider, tunnel) = await OpenConnectionWithPasswordAsync(project, config, password, ct);
+        using (tunnel)
+        await using (conn)
+        {
+            var dbs = await provider.ListDatabasesAsync(conn, config, ct);
+            return new DatabaseListResponse(config.Id, config.Kind, dbs);
+        }
+    }
+
     public async Task<SshTestResponse> TestSshProfileAsync(string projectId, string sshProfileId, CancellationToken ct)
     {
         var project = _projects.GetProject(projectId);
@@ -311,15 +334,53 @@ public sealed partial class QueryExecutionService
                 var resultSets = new List<QueryResultSet>();
                 var totalRows = 0;
                 var totalAffected = 0;
-                var maxRows = Math.Clamp(req.MaxRows, 1, 50_000);
+
+                var normalizedSortCol = string.IsNullOrWhiteSpace(req.SortColumn) ? null : req.SortColumn.Trim();
+                var normalizedSortDir = normalizedSortCol is null
+                    ? null
+                    : string.Equals(req.SortDirection, "desc", StringComparison.OrdinalIgnoreCase) ? "desc" : "asc";
+                var serverPagingRequested =
+                    req.PageSize.HasValue || req.Page > 1 || normalizedSortCol is not null;
+                var isSingleReadOnlySelect =
+                    nonEmptyBatches.Count == 1 && IsSingleReadOnlySelect(nonEmptyBatches[0]);
+                var applyServerPaging = serverPagingRequested && isSingleReadOnlySelect;
+
+                var effectivePage = applyServerPaging ? Math.Max(1, req.Page) : 1;
+                var effectivePageSize = applyServerPaging
+                    ? Math.Clamp(req.PageSize ?? 100, 1, 10_000)
+                    : Math.Clamp(req.MaxRows, 1, 50_000);
+                var serverPagingApplied = false;
 
                 foreach (var trimmedBatch in nonEmptyBatches)
                 {
                     var batchStatements = SplitTopLevelStatements(trimmedBatch);
                     var isSingleStatement = batchStatements.Count == 1;
+                    var sqlToExecute = trimmedBatch;
+                    var batchMaxRows = Math.Clamp(req.MaxRows, 1, 50_000);
+
+                    if (applyServerPaging && isSingleStatement)
+                    {
+                        var tieBreakers = ResolveStableOrderColumns(batchStatements[0], cachedSchema);
+                        var rewrite = TryBuildPagedSortedSql(
+                            batchStatements[0],
+                            config.Kind,
+                            provider,
+                            (long)(effectivePage - 1) * effectivePageSize,
+                            effectivePageSize + 1,
+                            normalizedSortCol,
+                            normalizedSortDir,
+                            tieBreakers);
+
+                        if (rewrite.Applied)
+                        {
+                            sqlToExecute = rewrite.Sql;
+                            batchMaxRows = effectivePageSize;
+                            serverPagingApplied = true;
+                        }
+                    }
 
                     await using var cmd = conn.CreateCommand();
-                    cmd.CommandText = trimmedBatch;
+                    cmd.CommandText = sqlToExecute;
                     cmd.CommandTimeout = 60;
 
                     await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, linkedCts.Token);
@@ -333,7 +394,7 @@ public sealed partial class QueryExecutionService
 
                         while (await reader.ReadAsync(linkedCts.Token))
                         {
-                            if (rows.Count >= maxRows)
+                            if (rows.Count >= batchMaxRows)
                             {
                                 truncated = true;
                                 break;
@@ -377,10 +438,7 @@ public sealed partial class QueryExecutionService
                 }
 
                 sw.Stop();
-                var safeToRefresh =
-                    nonEmptyBatches.Count == 1 &&
-                    resultSets.Count == 1 &&
-                    IsSingleReadOnlySelect(nonEmptyBatches[0]);
+                var safeToRefresh = isSingleReadOnlySelect && resultSets.Count == 1;
 
                 var primary = resultSets.FirstOrDefault() ?? new QueryResultSet(
                     0,
@@ -394,6 +452,8 @@ public sealed partial class QueryExecutionService
 
                 _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, effectiveDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, totalRows, null);
 
+                var canPageAndSort = serverPagingApplied && resultSets.Count == 1;
+
                 return new ExecuteQueryResponse(
                     queryId,
                     primary.Columns,
@@ -404,7 +464,13 @@ public sealed partial class QueryExecutionService
                     primary.Editability,
                     null,
                     resultSets,
-                    safeToRefresh
+                    safeToRefresh,
+                    canPageAndSort ? effectivePage : 1,
+                    effectivePageSize,
+                    canPageAndSort && primary.Truncated,
+                    canPageAndSort ? normalizedSortCol : null,
+                    canPageAndSort ? normalizedSortDir : null,
+                    canPageAndSort
                 );
             }
         }
@@ -708,10 +774,710 @@ public sealed partial class QueryExecutionService
         if (statements.Count != 1) return false;
 
         var stripped = StripCommentsAndLiterals(statements[0]).TrimStart();
-        if (!stripped.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)) return false;
-        if (stripped.Length > 6 && char.IsLetterOrDigit(stripped[6])) return false;
+        var startsWithSelect = stripped.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) &&
+            (stripped.Length == 6 || !char.IsLetterOrDigit(stripped[6]) && stripped[6] != '_');
+        var startsWithCte = stripped.StartsWith("WITH", StringComparison.OrdinalIgnoreCase) &&
+            (stripped.Length == 4 || !char.IsLetterOrDigit(stripped[4]) && stripped[4] != '_');
+
+        if (!startsWithSelect && !startsWithCte) return false;
 
         return !WriteOrDdlKeywordRegex().IsMatch(stripped);
+    }
+
+    private sealed record TopLevelSqlToken(string Text, int StartIndex, int EndIndex);
+
+    public sealed record PagedSqlRewriteResult(string Sql, bool Applied);
+
+    /// <summary>
+    /// Rewrites a single read-only SELECT/CTE query to apply server-side ORDER BY and pagination.
+    /// Returns Applied = false with the original SQL whenever a dialect-safe rewrite is unsupported
+    /// (for example SQL Server CTEs with TOP, or SQL Server derived tables with unnamed/duplicate columns).
+    /// </summary>
+    public static string BuildPagedSortedSql(
+        string sql,
+        DatabaseKind kind,
+        IDatabaseProvider provider,
+        long offset,
+        int fetchCount,
+        string? sortColumn,
+        string? sortDirection,
+        IReadOnlyList<string>? tieBreakerColumns = null)
+        => TryBuildPagedSortedSql(sql, kind, provider, offset, fetchCount, sortColumn, sortDirection, tieBreakerColumns).Sql;
+
+    public static PagedSqlRewriteResult TryBuildPagedSortedSql(
+        string sql,
+        DatabaseKind kind,
+        IDatabaseProvider provider,
+        long offset,
+        int fetchCount,
+        string? sortColumn,
+        string? sortDirection,
+        IReadOnlyList<string>? tieBreakerColumns = null)
+    {
+        var clean = sql.Trim().TrimEnd(';').Trim();
+        var tokens = TokenizeTopLevelWords(clean);
+
+        var hasSort = !string.IsNullOrWhiteSpace(sortColumn);
+        var dir = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";
+        var quotedSortCol = hasSort ? provider.QuoteIdentifier(sortColumn!) : null;
+
+        var extraTieBreakers = (tieBreakerColumns ?? [])
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(c => !hasSort || !c.Equals(sortColumn, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var startsWithWith = tokens.Count > 0 && tokens[0].Text.Equals("WITH", StringComparison.OrdinalIgnoreCase);
+        var hasSetOp = false;
+        var hasPagingClause = false;
+        var lastOrderByIndex = -1;
+
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var t = tokens[i].Text;
+            if (t.Equals("UNION", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("INTERSECT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("EXCEPT", StringComparison.OrdinalIgnoreCase))
+            {
+                hasSetOp = true;
+            }
+            else if (t.Equals("LIMIT", StringComparison.OrdinalIgnoreCase) ||
+                     t.Equals("OFFSET", StringComparison.OrdinalIgnoreCase) ||
+                     t.Equals("FETCH", StringComparison.OrdinalIgnoreCase) ||
+                     t.Equals("ROWS", StringComparison.OrdinalIgnoreCase))
+            {
+                hasPagingClause = true;
+            }
+            else if (t.Equals("TOP", StringComparison.OrdinalIgnoreCase) ||
+                     t.Equals("FIRST", StringComparison.OrdinalIgnoreCase) ||
+                     t.Equals("SKIP", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i > 0 && (tokens[i - 1].Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase) ||
+                              tokens[i - 1].Text.Equals("DISTINCT", StringComparison.OrdinalIgnoreCase) ||
+                              tokens[i - 1].Text.Equals("ALL", StringComparison.OrdinalIgnoreCase)))
+                {
+                    hasPagingClause = true;
+                }
+            }
+            else if (t.Equals("ORDER", StringComparison.OrdinalIgnoreCase) &&
+                     i + 1 < tokens.Count &&
+                     tokens[i + 1].Text.Equals("BY", StringComparison.OrdinalIgnoreCase))
+            {
+                lastOrderByIndex = tokens[i].StartIndex;
+            }
+        }
+
+        // Direct rewrite when there is no existing top-level paging clause and no set op (preserves KeyInfo editability!)
+        if (!hasPagingClause && !hasSetOp)
+        {
+            string baseSql;
+            bool hasOrderBy;
+            if (hasSort)
+            {
+                var withoutOrder = lastOrderByIndex >= 0 ? clean[..lastOrderByIndex].TrimEnd() : clean;
+                var orderExpr = BuildOrderByExpression(provider, quotedSortCol!, dir, extraTieBreakers);
+                baseSql = AppendClause(withoutOrder, $"ORDER BY {orderExpr}");
+                hasOrderBy = true;
+            }
+            else if (lastOrderByIndex >= 0)
+            {
+                baseSql = clean;
+                if (extraTieBreakers.Count > 0)
+                {
+                    var orderTailTokens = TokenizeTopLevelWords(clean[lastOrderByIndex..])
+                        .Select(tok => tok.Text)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    var missingTieBreakers = extraTieBreakers
+                        .Where(tb => !orderTailTokens.Contains(tb))
+                        .ToList();
+                    if (missingTieBreakers.Count > 0)
+                    {
+                        var extraExpr = string.Join(", ", missingTieBreakers.Select(tb => $"{provider.QuoteIdentifier(tb)} ASC"));
+                        baseSql = AppendClause(baseSql, $", {extraExpr}");
+                    }
+                }
+                hasOrderBy = true;
+            }
+            else if (extraTieBreakers.Count > 0)
+            {
+                var orderExpr = string.Join(", ", extraTieBreakers.Select(tb => $"{provider.QuoteIdentifier(tb)} ASC"));
+                baseSql = AppendClause(clean, $"ORDER BY {orderExpr}");
+                hasOrderBy = true;
+            }
+            else
+            {
+                baseSql = clean;
+                hasOrderBy = false;
+            }
+
+            return new PagedSqlRewriteResult(
+                AppendDialectPaging(baseSql, kind, offset, fetchCount, hasOrderBy),
+                Applied: true);
+        }
+
+        // Direct rewrite for set-op queries without existing paging clauses on dialects that allow trailing LIMIT/ROWS,
+        // or on SQL Server when an explicit ORDER BY is available (SQL Server rejects ORDER BY (SELECT NULL) on UNION).
+        if (!hasPagingClause && hasSetOp)
+        {
+            if (kind != DatabaseKind.SqlServer)
+            {
+                string baseSql;
+                if (hasSort)
+                {
+                    var withoutOrder = lastOrderByIndex >= 0 ? clean[..lastOrderByIndex].TrimEnd() : clean;
+                    baseSql = AppendClause(withoutOrder, $"ORDER BY {quotedSortCol} {dir}");
+                }
+                else
+                {
+                    baseSql = clean;
+                }
+
+                return new PagedSqlRewriteResult(
+                    AppendDialectPaging(baseSql, kind, offset, fetchCount, hasOrderBy: hasSort || lastOrderByIndex >= 0),
+                    Applied: true);
+            }
+
+            if (hasSort || lastOrderByIndex >= 0)
+            {
+                var baseSql = hasSort
+                    ? AppendClause(lastOrderByIndex >= 0 ? clean[..lastOrderByIndex].TrimEnd() : clean, $"ORDER BY {quotedSortCol} {dir}")
+                    : clean;
+                return new PagedSqlRewriteResult(
+                    AppendDialectPaging(baseSql, kind, offset, fetchCount, hasOrderBy: true),
+                    Applied: true);
+            }
+        }
+
+        // SQL Server does not permit a WITH CTE inside a derived table subquery
+        if (startsWithWith && kind == DatabaseKind.SqlServer)
+        {
+            return new PagedSqlRewriteResult(clean, Applied: false);
+        }
+
+        // Complex query (already has LIMIT/TOP/FIRST/OFFSET/FETCH or SQL Server unsorted UNION) -> wrap as derived table
+        // Strip top-level ORDER BY inside derived table on SQL Server if no TOP/OFFSET/FETCH is present
+        var innerSql = clean;
+        if (kind == DatabaseKind.SqlServer && !hasPagingClause && lastOrderByIndex >= 0)
+        {
+            innerSql = clean[..lastOrderByIndex].TrimEnd();
+        }
+
+        // SQL Server requires all derived table columns to have unique explicit names
+        if (kind == DatabaseKind.SqlServer && !CanWrapInSqlServerDerivedTable(innerSql))
+        {
+            return new PagedSqlRewriteResult(clean, Applied: false);
+        }
+
+        var wrapped = EndsInLineComment(innerSql)
+            ? $"SELECT * FROM ({innerSql}\n) _dbexp_page"
+            : $"SELECT * FROM ({innerSql}) _dbexp_page";
+
+        if (hasSort)
+        {
+            var orderExpr = BuildOrderByExpression(provider, quotedSortCol!, dir, extraTieBreakers);
+            wrapped = AppendClause(wrapped, $"ORDER BY {orderExpr}");
+            return new PagedSqlRewriteResult(
+                AppendDialectPaging(wrapped, kind, offset, fetchCount, hasOrderBy: true),
+                Applied: true);
+        }
+
+        if (extraTieBreakers.Count > 0)
+        {
+            var orderExpr = string.Join(", ", extraTieBreakers.Select(tb => $"{provider.QuoteIdentifier(tb)} ASC"));
+            wrapped = AppendClause(wrapped, $"ORDER BY {orderExpr}");
+            return new PagedSqlRewriteResult(
+                AppendDialectPaging(wrapped, kind, offset, fetchCount, hasOrderBy: true),
+                Applied: true);
+        }
+
+        return new PagedSqlRewriteResult(
+            AppendDialectPaging(wrapped, kind, offset, fetchCount, hasOrderBy: false),
+            Applied: true);
+    }
+
+    private static string BuildOrderByExpression(
+        IDatabaseProvider provider,
+        string quotedPrimaryColumn,
+        string direction,
+        IReadOnlyList<string> tieBreakers)
+    {
+        if (tieBreakers.Count == 0)
+        {
+            return $"{quotedPrimaryColumn} {direction}";
+        }
+        var extra = string.Join(", ", tieBreakers.Select(tb => $"{provider.QuoteIdentifier(tb)} ASC"));
+        return $"{quotedPrimaryColumn} {direction}, {extra}";
+    }
+
+    private static string AppendClause(string sql, string clause)
+        => EndsInLineComment(sql) ? $"{sql}\n{clause}" : $"{sql} {clause}";
+
+    private static string AppendDialectPaging(string sql, DatabaseKind kind, long offset, int fetchCount, bool hasOrderBy)
+    {
+        var pagingClause = kind switch
+        {
+            DatabaseKind.SqlServer => hasOrderBy
+                ? $"OFFSET {offset} ROWS FETCH NEXT {fetchCount} ROWS ONLY"
+                : $"ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {fetchCount} ROWS ONLY",
+            DatabaseKind.Firebird => $"ROWS {offset + 1} TO {offset + fetchCount}",
+            _ => $"LIMIT {fetchCount} OFFSET {offset}"
+        };
+        return AppendClause(sql, pagingClause);
+    }
+
+    private static bool EndsInLineComment(string sql)
+    {
+        var inSingle = false;
+        var inDouble = false;
+        var inBacktick = false;
+        var inBracket = false;
+        var inLineComment = false;
+        var blockDepth = 0;
+
+        for (var i = 0; i < sql.Length; i++)
+        {
+            var ch = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+
+            if (inLineComment) { if (ch == '\n') inLineComment = false; continue; }
+            if (blockDepth > 0)
+            {
+                if (ch == '/' && next == '*') { blockDepth++; i++; }
+                else if (ch == '*' && next == '/') { blockDepth--; i++; }
+                continue;
+            }
+            if (inSingle) { if (ch == '\'' && next == '\'') { i++; } else if (ch == '\'') inSingle = false; continue; }
+            if (inDouble) { if (ch == '"' && next == '"') { i++; } else if (ch == '"') inDouble = false; continue; }
+            if (inBacktick) { if (ch == '`' && next == '`') { i++; } else if (ch == '`') inBacktick = false; continue; }
+            if (inBracket) { if (ch == ']' && next == ']') { i++; } else if (ch == ']') inBracket = false; continue; }
+
+            if (ch == '-' && next == '-') { inLineComment = true; i++; continue; }
+            if (ch == '/' && next == '*') { blockDepth++; i++; continue; }
+            if (ch == '\'') { inSingle = true; continue; }
+            if (ch == '"') { inDouble = true; continue; }
+            if (ch == '`') { inBacktick = true; continue; }
+            if (ch == '[') { inBracket = true; continue; }
+        }
+
+        return inLineComment;
+    }
+
+    /// <summary>
+    /// Verifies that a SQL Server query can safely be wrapped as a derived table
+    /// (every projected column has an explicit, unique name — e.g. rejecting `SELECT 1 UNION ALL SELECT 2`
+    /// or multi-table `SELECT *` joins that can produce duplicate column names).
+    /// </summary>
+    public static bool CanWrapInSqlServerDerivedTable(string sql)
+    {
+        var clean = sql.Trim().TrimEnd(';').Trim();
+        var tokens = TokenizeTopLevelWords(clean);
+        if (tokens.Count == 0 || !tokens[0].Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var hasJoin = tokens.Any(t => t.Text.Equals("JOIN", StringComparison.OrdinalIgnoreCase));
+        var selectListSpan = ExtractFirstSelectProjectionSpan(clean, tokens);
+        if (string.IsNullOrWhiteSpace(selectListSpan)) return false;
+
+        var items = SplitTopLevelCommaItems(selectListSpan);
+        if (items.Count == 0) return false;
+
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawItem in items)
+        {
+            var item = StripComments(rawItem).Trim();
+            if (string.IsNullOrEmpty(item)) return false;
+
+            if (item == "*" || item.EndsWith(".*", StringComparison.Ordinal))
+            {
+                if (hasJoin || HasTopLevelCommaAfterFrom(clean, tokens)) return false;
+                continue;
+            }
+
+            var colName = TryExtractProjectedColumnName(item);
+            if (string.IsNullOrWhiteSpace(colName)) return false;
+            if (!seenNames.Add(colName)) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves primary key column(s) from the cached schema for a simple single-table SELECT
+    /// so offset pagination uses a deterministic order and breaks ties on duplicate sort values.
+    /// </summary>
+    public static List<string> ResolveStableOrderColumns(string sql, DatabaseSchemaResponse? cachedSchema)
+    {
+        if (cachedSchema is null || cachedSchema.Objects.Count == 0) return [];
+
+        var clean = sql.Trim().TrimEnd(';').Trim();
+        var tokens = TokenizeTopLevelWords(clean);
+        if (tokens.Count == 0 || !tokens[0].Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
+        {
+            return [];
+        }
+
+        var fromTokenIdx = -1;
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var t = tokens[i].Text;
+            if (t.Equals("DISTINCT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("JOIN", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("UNION", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("INTERSECT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("EXCEPT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("HAVING", StringComparison.OrdinalIgnoreCase))
+            {
+                return [];
+            }
+            if (t.Equals("GROUP", StringComparison.OrdinalIgnoreCase) &&
+                i + 1 < tokens.Count &&
+                tokens[i + 1].Text.Equals("BY", StringComparison.OrdinalIgnoreCase))
+            {
+                return [];
+            }
+            if (fromTokenIdx < 0 && t.Equals("FROM", StringComparison.OrdinalIgnoreCase))
+            {
+                fromTokenIdx = i;
+            }
+        }
+
+        if (fromTokenIdx < 0 || HasTopLevelCommaAfterFrom(clean, tokens))
+        {
+            return [];
+        }
+
+        var (targetSchema, targetTable) = ExtractSingleFromTable(clean, tokens[fromTokenIdx].EndIndex);
+        if (string.IsNullOrWhiteSpace(targetTable)) return [];
+
+        var schemaTable = cachedSchema.Objects.FirstOrDefault(o =>
+            o.Name.Equals(targetTable, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrWhiteSpace(targetSchema) || o.Schema.Equals(targetSchema, StringComparison.OrdinalIgnoreCase)));
+        if (schemaTable is null || schemaTable.ObjectType.Equals("VIEW", StringComparison.OrdinalIgnoreCase))
+        {
+            return [];
+        }
+
+        var pkCols = schemaTable.Columns
+            .Where(c => c.IsPrimaryKey)
+            .Select(c => c.Name)
+            .ToList();
+        if (pkCols.Count == 0) return [];
+
+        // Verify all PK columns are projected under their own column names (via * or explicit projection)
+        var selectSpan = ExtractFirstSelectProjectionSpan(clean, tokens);
+        if (string.IsNullOrWhiteSpace(selectSpan)) return [];
+        var items = SplitTopLevelCommaItems(selectSpan);
+
+        var hasWildcard = false;
+        var projectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawItem in items)
+        {
+            var item = StripComments(rawItem).Trim();
+            if (item == "*" || item.EndsWith(".*", StringComparison.Ordinal))
+            {
+                hasWildcard = true;
+                break;
+            }
+            var colName = TryExtractProjectedColumnName(item);
+            if (!string.IsNullOrWhiteSpace(colName))
+            {
+                projectedNames.Add(colName);
+            }
+        }
+
+        if (!hasWildcard && !pkCols.All(pk => projectedNames.Contains(pk)))
+        {
+            return [];
+        }
+
+        return pkCols;
+    }
+
+    private static string ExtractFirstSelectProjectionSpan(string sql, List<TopLevelSqlToken> tokens)
+    {
+        if (tokens.Count == 0 || !tokens[0].Text.Equals("SELECT", StringComparison.OrdinalIgnoreCase))
+            return string.Empty;
+
+        var startPos = tokens[0].EndIndex;
+        var idx = 1;
+
+        // Skip leading SELECT modifiers: DISTINCT / ALL / TOP n [PERCENT] [WITH TIES] / FIRST n / SKIP n
+        while (idx < tokens.Count)
+        {
+            var t = tokens[idx].Text;
+            if (t.Equals("DISTINCT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("ALL", StringComparison.OrdinalIgnoreCase))
+            {
+                startPos = tokens[idx].EndIndex;
+                idx++;
+                continue;
+            }
+            if (t.Equals("TOP", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("FIRST", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("SKIP", StringComparison.OrdinalIgnoreCase))
+            {
+                var afterKeyword = SkipLeadingCountExpression(sql, tokens[idx].EndIndex);
+                startPos = afterKeyword;
+                while (idx < tokens.Count && tokens[idx].StartIndex < startPos) idx++;
+                if (idx < tokens.Count && tokens[idx].Text.Equals("PERCENT", StringComparison.OrdinalIgnoreCase))
+                {
+                    startPos = tokens[idx].EndIndex;
+                    idx++;
+                }
+                if (idx + 1 < tokens.Count &&
+                    tokens[idx].Text.Equals("WITH", StringComparison.OrdinalIgnoreCase) &&
+                    tokens[idx + 1].Text.Equals("TIES", StringComparison.OrdinalIgnoreCase))
+                {
+                    startPos = tokens[idx + 1].EndIndex;
+                    idx += 2;
+                }
+                continue;
+            }
+            break;
+        }
+
+        var endPos = sql.Length;
+        for (var i = idx; i < tokens.Count; i++)
+        {
+            var t = tokens[i].Text;
+            if (t.Equals("FROM", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("UNION", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("INTERSECT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("EXCEPT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("WHERE", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("ORDER", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("GROUP", StringComparison.OrdinalIgnoreCase))
+            {
+                endPos = tokens[i].StartIndex;
+                break;
+            }
+        }
+
+        return endPos > startPos ? sql[startPos..endPos].Trim() : string.Empty;
+    }
+
+    private static int SkipLeadingCountExpression(string sql, int pos)
+    {
+        var i = pos;
+        while (i < sql.Length && char.IsWhiteSpace(sql[i])) i++;
+        if (i >= sql.Length) return i;
+        if (sql[i] == '(')
+        {
+            var depth = 0;
+            while (i < sql.Length)
+            {
+                if (sql[i] == '(') depth++;
+                else if (sql[i] == ')') { depth--; i++; if (depth == 0) break; continue; }
+                i++;
+            }
+            return i;
+        }
+        while (i < sql.Length && (char.IsDigit(sql[i]) || sql[i] == '.')) i++;
+        return i;
+    }
+
+    private static List<string> SplitTopLevelCommaItems(string segment)
+    {
+        var items = new List<string>();
+        var depth = 0;
+        var inSingle = false;
+        var inDouble = false;
+        var inBacktick = false;
+        var inBracket = false;
+        var start = 0;
+
+        for (var i = 0; i < segment.Length; i++)
+        {
+            var ch = segment[i];
+            var next = i + 1 < segment.Length ? segment[i + 1] : '\0';
+            if (inSingle) { if (ch == '\'' && next == '\'') i++; else if (ch == '\'') inSingle = false; continue; }
+            if (inDouble) { if (ch == '"' && next == '"') i++; else if (ch == '"') inDouble = false; continue; }
+            if (inBacktick) { if (ch == '`' && next == '`') i++; else if (ch == '`') inBacktick = false; continue; }
+            if (inBracket) { if (ch == ']' && next == ']') i++; else if (ch == ']') inBracket = false; continue; }
+
+            if (ch == '\'') { inSingle = true; continue; }
+            if (ch == '"') { inDouble = true; continue; }
+            if (ch == '`') { inBacktick = true; continue; }
+            if (ch == '[') { inBracket = true; continue; }
+            if (ch == '(') { depth++; continue; }
+            if (ch == ')') { depth = Math.Max(0, depth - 1); continue; }
+
+            if (depth == 0 && ch == ',')
+            {
+                items.Add(segment[start..i].Trim());
+                start = i + 1;
+            }
+        }
+
+        var tail = segment[start..].Trim();
+        if (!string.IsNullOrEmpty(tail)) items.Add(tail);
+        return items;
+    }
+
+    private static string? TryExtractProjectedColumnName(string projection)
+    {
+        // T-SQL `alias = expr`
+        var eqAlias = TSqlEqualsAliasRegex().Match(projection);
+        if (eqAlias.Success)
+        {
+            return UnquoteIdentifier(eqAlias.Groups["alias"].Value);
+        }
+
+        // Explicit `... AS alias` at top level
+        var asMatch = ExplicitAsAliasRegex().Match(projection);
+        if (asMatch.Success)
+        {
+            return UnquoteIdentifier(asMatch.Groups["alias"].Value);
+        }
+
+        // Bare or table-qualified column reference: `col`, `t.col`, `[dbo].[t].[col]`
+        var simpleCol = SimpleColumnRefRegex().Match(projection);
+        if (simpleCol.Success)
+        {
+            return UnquoteIdentifier(simpleCol.Groups["col"].Value);
+        }
+
+        // Implicit trailing alias after expression/literal: `1 col_name`, `COUNT(*) cnt`
+        var implicitAlias = ImplicitTrailingAliasRegex().Match(projection);
+        if (implicitAlias.Success)
+        {
+            var candidate = UnquoteIdentifier(implicitAlias.Groups["alias"].Value);
+            if (!SqlNonAliasKeywords.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static readonly HashSet<string> SqlNonAliasKeywords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "END", "NULL", "TRUE", "FALSE", "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE"
+    };
+
+    private static bool HasTopLevelCommaAfterFrom(string sql, List<TopLevelSqlToken> tokens)
+    {
+        var fromIdx = tokens.FindIndex(t => t.Text.Equals("FROM", StringComparison.OrdinalIgnoreCase));
+        if (fromIdx < 0) return false;
+        var fromEnd = tokens[fromIdx].EndIndex;
+        var clauseEnd = sql.Length;
+        for (var i = fromIdx + 1; i < tokens.Count; i++)
+        {
+            var t = tokens[i].Text;
+            if (t.Equals("WHERE", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("GROUP", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("ORDER", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("HAVING", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("LIMIT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("OFFSET", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("UNION", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("INTERSECT", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("EXCEPT", StringComparison.OrdinalIgnoreCase))
+            {
+                clauseEnd = tokens[i].StartIndex;
+                break;
+            }
+        }
+        return SplitTopLevelCommaItems(sql[fromEnd..clauseEnd]).Count > 1;
+    }
+
+    private static (string? Schema, string? Table) ExtractSingleFromTable(string sql, int afterFromPos)
+    {
+        var rest = StripComments(sql[afterFromPos..]).TrimStart();
+        if (string.IsNullOrEmpty(rest) || rest[0] == '(') return (null, null);
+
+        var match = FromTableIdentifierRegex().Match(rest);
+        if (!match.Success) return (null, null);
+
+        var parts = new List<string>();
+        foreach (Group g in new[] { match.Groups["p1"], match.Groups["p2"], match.Groups["p3"] })
+        {
+            if (g.Success && !string.IsNullOrWhiteSpace(g.Value))
+            {
+                parts.Add(UnquoteIdentifier(g.Value));
+            }
+        }
+
+        return parts.Count switch
+        {
+            1 => (null, parts[0]),
+            2 => (parts[0], parts[1]),
+            3 => (parts[1], parts[2]),
+            _ => (null, null)
+        };
+    }
+
+    private static string UnquoteIdentifier(string ident)
+    {
+        var s = ident.Trim();
+        if (s.Length >= 2)
+        {
+            if (s[0] == '[' && s[^1] == ']') return s[1..^1].Replace("]]", "]");
+            if (s[0] == '"' && s[^1] == '"') return s[1..^1].Replace("\"\"", "\"");
+            if (s[0] == '`' && s[^1] == '`') return s[1..^1].Replace("``", "`");
+        }
+        return s;
+    }
+
+    private static string StripComments(string sql)
+    {
+        var withoutBlock = BlockCommentRegex().Replace(sql, " ");
+        return LineCommentRegex().Replace(withoutBlock, " ");
+    }
+
+    private static List<TopLevelSqlToken> TokenizeTopLevelWords(string sql)
+    {
+        var tokens = new List<TopLevelSqlToken>();
+        var depth = 0;
+        var inSingle = false;
+        var inDouble = false;
+        var inBacktick = false;
+        var inBracket = false;
+        var inLineComment = false;
+        var blockDepth = 0;
+
+        for (var i = 0; i < sql.Length; i++)
+        {
+            var ch = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+
+            if (inLineComment) { if (ch == '\n') inLineComment = false; continue; }
+            if (blockDepth > 0)
+            {
+                if (ch == '/' && next == '*') { blockDepth++; i++; }
+                else if (ch == '*' && next == '/') { blockDepth--; i++; }
+                continue;
+            }
+            if (inSingle) { if (ch == '\'' && next == '\'') { i++; } else if (ch == '\'') inSingle = false; continue; }
+            if (inDouble) { if (ch == '"' && next == '"') { i++; } else if (ch == '"') inDouble = false; continue; }
+            if (inBacktick) { if (ch == '`' && next == '`') { i++; } else if (ch == '`') inBacktick = false; continue; }
+            if (inBracket) { if (ch == ']' && next == ']') { i++; } else if (ch == ']') inBracket = false; continue; }
+
+            if (ch == '-' && next == '-') { inLineComment = true; i++; continue; }
+            if (ch == '/' && next == '*') { blockDepth++; i++; continue; }
+            if (ch == '\'') { inSingle = true; continue; }
+            if (ch == '"') { inDouble = true; continue; }
+            if (ch == '`') { inBacktick = true; continue; }
+            if (ch == '[') { inBracket = true; continue; }
+
+            if (ch == '(') { depth++; continue; }
+            if (ch == ')') { depth = Math.Max(0, depth - 1); continue; }
+
+            if (depth == 0 && (char.IsLetter(ch) || ch == '_'))
+            {
+                var start = i;
+                while (i + 1 < sql.Length && (char.IsLetterOrDigit(sql[i + 1]) || sql[i + 1] == '_'))
+                {
+                    i++;
+                }
+                tokens.Add(new TopLevelSqlToken(sql[start..(i + 1)], start, i + 1));
+            }
+        }
+
+        return tokens;
     }
 
     private static bool IsCommentsOnly(string sql)
@@ -764,4 +1530,19 @@ public sealed partial class QueryExecutionService
 
     [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|EXEC|EXECUTE|CALL|INTO)\b", RegexOptions.IgnoreCase)]
     private static partial Regex WriteOrDdlKeywordRegex();
+
+    [GeneratedRegex(@"^(?<alias>\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\s*=\s*.+$", RegexOptions.Singleline)]
+    private static partial Regex TSqlEqualsAliasRegex();
+
+    [GeneratedRegex(@"\s+AS\s+(?<alias>\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\s*$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex ExplicitAsAliasRegex();
+
+    [GeneratedRegex(@"^(?:(?:\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\s*\.\s*)*(?<col>\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)$")]
+    private static partial Regex SimpleColumnRefRegex();
+
+    [GeneratedRegex(@"[\)\]\""`'0-9A-Za-z_]\s+(?<alias>\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\s*$", RegexOptions.Singleline)]
+    private static partial Regex ImplicitTrailingAliasRegex();
+
+    [GeneratedRegex(@"^(?<p1>\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)(?:\s*\.\s*(?<p2>\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*))?(?:\s*\.\s*(?<p3>\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*))?")]
+    private static partial Regex FromTableIdentifierRegex();
 }

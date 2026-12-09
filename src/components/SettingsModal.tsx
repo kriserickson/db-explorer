@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   KeyRound,
+  Maximize2,
+  Minimize2,
+  PlugZap,
   RefreshCw,
   Shield,
   ShieldCheck,
@@ -69,6 +73,37 @@ const LOCAL_ENDPOINT_SHORTCUTS = [
   { label: 'vLLM (8000)', url: 'http://localhost:8000/v1' },
 ];
 
+const SETTINGS_SIZE_STORAGE_KEY = 'dbexplorer.settingsModalSize';
+const DEFAULT_SETTINGS_SIZE = { width: 768, height: 580 };
+const MIN_SETTINGS_WIDTH = 540;
+const MIN_SETTINGS_HEIGHT = 400;
+
+function readSavedSettingsSize(): { width: number; height: number } {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_SETTINGS_SIZE;
+    const raw = window.localStorage.getItem(SETTINGS_SIZE_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS_SIZE;
+    const parsed = JSON.parse(raw) as { width?: unknown; height?: unknown };
+    if (typeof parsed.width === 'number' && typeof parsed.height === 'number') {
+      return { width: parsed.width, height: parsed.height };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return DEFAULT_SETTINGS_SIZE;
+}
+
+function clampSettingsSize(width: number, height: number): { width: number; height: number } {
+  const maxW = typeof window !== 'undefined' ? Math.max(MIN_SETTINGS_WIDTH, window.innerWidth - 32) : 1400;
+  const maxH = typeof window !== 'undefined' ? Math.max(MIN_SETTINGS_HEIGHT, window.innerHeight - 32) : 900;
+  return {
+    width: Math.max(MIN_SETTINGS_WIDTH, Math.min(maxW, Math.round(width))),
+    height: Math.max(MIN_SETTINGS_HEIGHT, Math.min(maxH, Math.round(height))),
+  };
+}
+
+type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
 function normalizeOrigin(url: string): string | null {
   try {
     return new URL(url.trim()).origin.toLowerCase();
@@ -104,8 +139,21 @@ export function SettingsModal() {
   const [boundOrigin, setBoundOrigin] = useState<string | null>(normalizeOrigin(AI_PROVIDER_PRESETS.openai.baseUrl));
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [saving, setSaving] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    replyPreview?: string | null;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  // Resizable modal dimensions
+  const [modalSize, setModalSize] = useState<{ width: number; height: number }>(() => {
+    const saved = readSavedSettingsSize();
+    return clampSettingsSize(saved.width, saved.height);
+  });
+  const [isMaximized, setIsMaximized] = useState(false);
 
   // Dynamic model catalog state (sequence + abort guard prevents stale responses overwriting newer provider selections)
   const [models, setModels] = useState<AiModelInfo[]>([]);
@@ -178,7 +226,9 @@ export function SettingsModal() {
     }
     setError(null);
     setSavedNotice(null);
+    setAiTestResult(null);
     setApiKeyInput('');
+    setModalSize((prev) => clampSettingsSize(prev.width, prev.height));
 
     let active = true;
     void isAppUpdaterAvailable().then((avail) => {
@@ -218,16 +268,105 @@ export function SettingsModal() {
     };
   }, [showSettingsModal, fetchModels]);
 
+  useEffect(() => {
+    if (!showSettingsModal) return;
+    const onResize = () => {
+      setModalSize((prev) => clampSettingsSize(prev.width, prev.height));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [showSettingsModal]);
+
+  const startModalResize = (dir: ResizeDirection, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (isMaximized) setIsMaximized(false);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startSize = modalSize;
+    let latestSize = startSize;
+
+    const cursorMap: Record<ResizeDirection, string> = {
+      n: 'ns-resize',
+      s: 'ns-resize',
+      e: 'ew-resize',
+      w: 'ew-resize',
+      ne: 'nesw-resize',
+      sw: 'nesw-resize',
+      nw: 'nwse-resize',
+      se: 'nwse-resize',
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      // Centered flex dialog grows equally on both sides, so 2x delta tracks the cursor 1:1
+      let nextW = startSize.width;
+      let nextH = startSize.height;
+      if (dir.includes('e')) nextW = startSize.width + dx * 2;
+      if (dir.includes('w')) nextW = startSize.width - dx * 2;
+      if (dir.includes('s')) nextH = startSize.height + dy * 2;
+      if (dir.includes('n')) nextH = startSize.height - dy * 2;
+
+      latestSize = clampSettingsSize(nextW, nextH);
+      setModalSize(latestSize);
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        window.localStorage.setItem(SETTINGS_SIZE_STORAGE_KEY, JSON.stringify(latestSize));
+      } catch {
+        // Ignore storage write errors
+      }
+    };
+
+    document.body.style.cursor = cursorMap[dir];
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  };
+
   if (!showSettingsModal) return null;
 
   const handleProviderChange = (next: string) => {
     setProvider(next);
     setSavedNotice(null);
+    setAiTestResult(null);
     const preset = AI_PROVIDER_PRESETS[next];
     if (preset) {
       setBaseUrl(preset.baseUrl);
       setModel(preset.defaultModel);
       void fetchModels(next, preset.baseUrl, apiKeyInput);
+    }
+  };
+
+  const handleTestAi = async () => {
+    setTestingAi(true);
+    setError(null);
+    setAiTestResult(null);
+    try {
+      const res = await api.testAiConnection({
+        provider,
+        baseUrl: baseUrl.trim() || null,
+        model: model.trim() || null,
+        apiKey: apiKeyInput.trim() || null,
+      });
+      setAiTestResult({
+        ok: res.success,
+        message: res.message,
+        replyPreview: res.replyPreview,
+      });
+    } catch (err) {
+      setAiTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingAi(false);
     }
   };
 
@@ -289,25 +428,83 @@ export function SettingsModal() {
       onClick={closeSettingsModal}
     >
       <div
-        className="flex h-[560px] max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl"
+        style={
+          isMaximized
+            ? { width: '94vw', height: '90vh' }
+            : { width: `${modalSize.width}px`, height: `${modalSize.height}px` }
+        }
+        className="relative flex max-h-[94vh] max-w-[96vw] flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key === 'Escape') closeSettingsModal();
         }}
       >
+        {/* Edge & Corner Resize Handles */}
+        <div
+          onMouseDown={(e) => startModalResize('n', e)}
+          className="absolute top-0 right-2 left-2 z-20 h-1.5 cursor-ns-resize"
+        />
+        <div
+          onMouseDown={(e) => startModalResize('s', e)}
+          className="absolute right-2 bottom-0 left-2 z-20 h-1.5 cursor-ns-resize"
+        />
+        <div
+          onMouseDown={(e) => startModalResize('e', e)}
+          className="absolute top-2 right-0 bottom-2 z-20 w-1.5 cursor-ew-resize"
+        />
+        <div
+          onMouseDown={(e) => startModalResize('w', e)}
+          className="absolute top-2 bottom-2 left-0 z-20 w-1.5 cursor-ew-resize"
+        />
+        <div
+          onMouseDown={(e) => startModalResize('nw', e)}
+          className="absolute top-0 left-0 z-30 h-3 w-3 cursor-nwse-resize"
+        />
+        <div
+          onMouseDown={(e) => startModalResize('ne', e)}
+          className="absolute top-0 right-0 z-30 h-3 w-3 cursor-nesw-resize"
+        />
+        <div
+          onMouseDown={(e) => startModalResize('sw', e)}
+          className="absolute bottom-0 left-0 z-30 h-3 w-3 cursor-nesw-resize"
+        />
+        <div
+          onMouseDown={(e) => startModalResize('se', e)}
+          title="Drag to resize Settings"
+          className="absolute right-0 bottom-0 z-30 flex h-4 w-4 cursor-nwse-resize items-end justify-end p-0.5 text-zinc-600 hover:text-sky-400"
+        >
+          <svg viewBox="0 0 10 10" className="h-2.5 w-2.5" stroke="currentColor" strokeWidth="1.2">
+            <line x1="9" y1="3" x2="3" y2="9" />
+            <line x1="9" y1="6.5" x2="6.5" y2="9" />
+          </svg>
+        </div>
+
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-4 py-3">
+        <div
+          onDoubleClick={() => setIsMaximized((v) => !v)}
+          className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-4 py-3 select-none"
+        >
           <div className="flex items-center gap-2 text-sm font-medium text-zinc-100">
             <SlidersHorizontal className="h-4 w-4 text-sky-400" />
             Settings
           </div>
-          <button
-            onClick={closeSettingsModal}
-            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            title="Close Settings (Esc)"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setIsMaximized((v) => !v)}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              title={isMaximized ? 'Restore Settings size' : 'Maximize Settings'}
+            >
+              {isMaximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              onClick={closeSettingsModal}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              title="Close Settings (Esc)"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Body: Left Nav + Right Content */}
@@ -601,6 +798,29 @@ export function SettingsModal() {
                 {error && (
                   <div className="rounded border border-red-800/60 bg-red-950/30 p-2 text-red-300">{error}</div>
                 )}
+                {aiTestResult && (
+                  <div
+                    className={`flex items-start gap-2 rounded border p-2.5 ${
+                      aiTestResult.ok
+                        ? 'border-emerald-800/70 bg-emerald-950/35 text-emerald-300'
+                        : 'border-red-800/60 bg-red-950/30 text-red-300'
+                    }`}
+                  >
+                    {aiTestResult.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    ) : (
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
+                    )}
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-medium">{aiTestResult.message}</div>
+                      {aiTestResult.replyPreview && (
+                        <div className="text-[11px] text-emerald-200/90">
+                          Response to &ldquo;Hi&rdquo;: <span className="font-mono">{aiTestResult.replyPreview}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {savedNotice && !error && (
                   <div className="rounded border border-emerald-800/60 bg-emerald-950/30 p-2 text-emerald-300">
                     {savedNotice}
@@ -610,7 +830,17 @@ export function SettingsModal() {
                 <div className="flex justify-end gap-2 pt-1">
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={testingAi || saving}
+                    onClick={() => void handleTestAi()}
+                    className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    title='Send a quick "Hi" test message to verify this provider, URL, model, and API key'
+                  >
+                    <PlugZap className={`h-3.5 w-3.5 text-sky-400 ${testingAi ? 'animate-pulse' : ''}`} />
+                    {testingAi ? 'Testing…' : 'Test AI'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving || testingAi}
                     onClick={() => void handleSaveAi(false)}
                     className="rounded bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
                   >

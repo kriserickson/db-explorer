@@ -149,11 +149,13 @@ export function TopBar({ onResetSizes }: TopBarProps) {
             <div className="absolute left-0 top-full z-[150] mt-1 w-60 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl">
               <button
                 type="button"
+                disabled={!activeProject}
                 onClick={() => {
                   setFileMenuOpen(false);
                   void promptNewSqlFile();
                 }}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+                title={activeProject ? undefined : 'Create or select a project first'}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
               >
                 <span className="flex items-center gap-2">
                   <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
@@ -177,11 +179,13 @@ export function TopBar({ onResetSizes }: TopBarProps) {
               </button>
               <button
                 type="button"
+                disabled={!activeProject}
                 onClick={() => {
                   setFileMenuOpen(false);
                   void openSqlFileFromDisk();
                 }}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+                title={activeProject ? undefined : 'Create or select a project first'}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
               >
                 <span className="flex items-center gap-2">
                   <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
@@ -219,11 +223,13 @@ export function TopBar({ onResetSizes }: TopBarProps) {
               </button>
               <button
                 type="button"
+                disabled={!activeProject}
                 onClick={() => {
                   setFileMenuOpen(false);
                   openConnectionModal(null);
                 }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+                title={activeProject ? undefined : 'Create or select a project first'}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
               >
                 <Plus className="h-3.5 w-3.5 text-emerald-400" />
                 New Connection…

@@ -196,4 +196,61 @@ public sealed class AiAssistantTests : IDisposable
         Assert.False(missingRes.Success);
         Assert.False(File.Exists(missingPath));
     }
+
+    private sealed class FakeChatTestHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsoluteUri.Contains("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            {
+                var json = """
+                    {
+                      "choices": [
+                        { "message": { "role": "assistant", "content": "Hi! Ready to help." } }
+                      ]
+                    }
+                    """;
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("""{"error":{"message":"Unexpected endpoint"}}""", System.Text.Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class FakeChatTestHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new FakeChatTestHttpHandler());
+    }
+
+    [Fact]
+    public async Task TestConnectionAsync_SendsHiAndReturnsReplyPreviewOrValidatesKey()
+    {
+        var vault = new VaultService(null);
+        var appDb = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-aitest"));
+        var projects = new ProjectService(appDb);
+        using var tunnels = new SshTunnelManager(appDb);
+        var registry = new ProviderRegistry([new SqliteProvider()]);
+        var queryExec = new QueryExecutionService(projects, appDb, registry, tunnels, new GridEditEngine());
+        var ai = new AiAssistantService(appDb, projects, queryExec, new FakeChatTestHttpClientFactory());
+
+        // Missing API key for OpenAI fails cleanly
+        var missingKey = await ai.TestConnectionAsync(
+            new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-4.1-mini", null),
+            CancellationToken.None);
+        Assert.False(missingKey.Success);
+        Assert.Contains("API key", missingKey.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Valid API key sends "Hi" and extracts reply preview
+        var ok = await ai.TestConnectionAsync(
+            new AiTestRequest("openai", "https://api.openai.com/v1", "gpt-4.1-mini", "sk-test-123"),
+            CancellationToken.None);
+        Assert.True(ok.Success);
+        Assert.Equal("Hi! Ready to help.", ok.ReplyPreview);
+    }
 }

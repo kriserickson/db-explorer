@@ -21,6 +21,8 @@ const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(ma
 
 export function App() {
   const {
+    projects,
+    activeProjectId,
     bootstrap,
     showLeftSidebar,
     showBottomPanel,
@@ -28,6 +30,8 @@ export function App() {
     statusMessage,
     setStatusMessage,
   } = useWorkspaceStore();
+
+  const hasActiveProject = Boolean(activeProjectId && projects.some((p) => p.id === activeProjectId));
 
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [aiWidth, setAiWidth] = useState(330);
@@ -117,6 +121,16 @@ export function App() {
       active = false;
     };
   }, []);
+
+  // Keep native Tauri menu items (New Connection, New/Open SQL File) enabled only when a project is active
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke('set_project_menu_items_enabled', { enabled: hasActiveProject }))
+      .catch(() => {
+        // Ignore if command is unavailable
+      });
+  }, [hasActiveProject]);
 
   // Listen for native Tauri menu events (macOS & Windows)
   useEffect(() => {

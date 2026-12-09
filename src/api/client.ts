@@ -7,6 +7,7 @@ import type {
   AiProviderSettings,
   AiSamplingApprovalRequest,
   AiSettingsResponse,
+  AiTestResponse,
   AiToolTrace,
   ConnectionConfig,
   ConnectionTestResponse,
@@ -223,6 +224,12 @@ export const api = {
       body: JSON.stringify({ connection, password }),
     }),
 
+  listAdHocDatabases: (projectId: string, connection: ConnectionConfig, password?: string) =>
+    request<DatabaseListResponse>(`/api/projects/${projectId}/connections/databases`, {
+      method: 'POST',
+      body: JSON.stringify({ connection, password }),
+    }),
+
   testConnection: (projectId: string, connectionId: string) =>
     request<ConnectionTestResponse>(`/api/projects/${projectId}/connections/${connectionId}/test`, {
       method: 'POST',
@@ -246,11 +253,28 @@ export const api = {
     sql: string,
     fileId?: string | null,
     database?: string | null,
-    queryId?: string
+    queryId?: string,
+    opts?: {
+      page?: number;
+      pageSize?: number;
+      sortColumn?: string | null;
+      sortDirection?: 'asc' | 'desc' | null;
+    }
   ) =>
     request<ExecuteQueryResponse>('/api/queries/execute', {
       method: 'POST',
-      body: JSON.stringify({ projectId, connectionId, sql, fileId, database, queryId }),
+      body: JSON.stringify({
+        projectId,
+        connectionId,
+        sql,
+        fileId,
+        database,
+        queryId,
+        page: opts?.page ?? 1,
+        pageSize: opts?.pageSize,
+        sortColumn: opts?.sortColumn ?? null,
+        sortDirection: opts?.sortDirection ?? null,
+      }),
     }),
 
   cancelQuery: (queryId: string) =>
@@ -285,6 +309,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
       signal,
+    }),
+
+  testAiConnection: (payload: {
+    provider: string;
+    baseUrl?: string | null;
+    model?: string | null;
+    apiKey?: string | null;
+  }) =>
+    request<AiTestResponse>('/api/ai/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   resolveAiApproval: (approvalId: string, approved: boolean) =>

@@ -21,11 +21,5 @@ export function formatQualifiedObject(kind: DatabaseKind, schema: string | null 
 
 export function buildPreviewTableSql(kind: DatabaseKind, schema: string | null | undefined, table: string): string {
   const target = formatQualifiedObject(kind, schema, table);
-  if (kind === 'SqlServer') {
-    return `SELECT TOP 100 * FROM ${target};`;
-  }
-  if (kind === 'Firebird') {
-    return `SELECT FIRST 100 * FROM ${target};`;
-  }
-  return `SELECT * FROM ${target} LIMIT 100;`;
+  return `SELECT * FROM ${target};`;
 }

@@ -4,6 +4,10 @@ import type { ProjectManifest } from '../api/types';
 vi.mock('../api/client', () => ({
   api: {
     listProjects: vi.fn(),
+    updateProject: vi.fn(),
+    upsertConnection: vi.fn(),
+    executeQuery: vi.fn(),
+    getAiSettings: vi.fn().mockResolvedValue(null),
     getSqlFile: vi.fn(),
     createSqlFile: vi.fn(),
     deleteSqlFile: vi.fn(),
@@ -22,6 +26,7 @@ import { filterOutboundTurns } from '../components/AiChatPanel';
 import { buildSqlFileTree } from '../components/Sidebar';
 import { useDialogStore } from '../store/useDialogStore';
 import { stagedResultKey, useWorkspaceStore } from '../store/useWorkspaceStore';
+import { getVisibleDatabases, isSystemDatabase } from '../utils/databaseVisibility';
 
 const projA: ProjectManifest = {
   id: 'proj_a',
@@ -57,6 +62,11 @@ describe('useWorkspaceStore', () => {
       databasesByConn: {},
       schemas: {},
       queryRuns: [],
+      showProjectModal: false,
+      showConnectionModal: false,
+      showSshModal: false,
+      bootstrapCompleted: false,
+      engineError: null,
     });
   });
 
@@ -365,5 +375,168 @@ describe('useWorkspaceStore', () => {
     expect(useWorkspaceStore.getState().settingsTab).toBe('ai');
     useWorkspaceStore.getState().closeSettingsModal();
     expect(useWorkspaceStore.getState().showSettingsModal).toBe(false);
+  });
+
+  it('opens New Project modal on bootstrap when no projects exist or engine is unreachable', async () => {
+    useWorkspaceStore.setState({ projects: [], activeProjectId: null, showProjectModal: false });
+    vi.mocked(api.listProjects).mockResolvedValueOnce([]);
+    await useWorkspaceStore.getState().bootstrap();
+
+    expect(useWorkspaceStore.getState().bootstrapCompleted).toBe(true);
+    expect(useWorkspaceStore.getState().engineError).toBeNull();
+    expect(useWorkspaceStore.getState().activeProjectId).toBeNull();
+    expect(useWorkspaceStore.getState().showProjectModal).toBe(true);
+
+    // Engine failure with no loaded projects also surfaces error and opens New Project modal
+    useWorkspaceStore.setState({ projects: [], activeProjectId: null, showProjectModal: false, engineError: null });
+    vi.mocked(api.listProjects).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await useWorkspaceStore.getState().bootstrap();
+
+    expect(useWorkspaceStore.getState().engineError).toBe('Failed to fetch');
+    expect(useWorkspaceStore.getState().showProjectModal).toBe(true);
+  });
+
+  it('blocks opening connection and SSH modals when there is no active project and resets when last project is removed', async () => {
+    useWorkspaceStore.setState({ projects: [], activeProjectId: null, showConnectionModal: false, showSshModal: false });
+
+    useWorkspaceStore.getState().openConnectionModal(null);
+    expect(useWorkspaceStore.getState().showConnectionModal).toBe(false);
+
+    useWorkspaceStore.getState().setShowSshModal(true);
+    expect(useWorkspaceStore.getState().showSshModal).toBe(false);
+
+    // Once a project is active, modals open normally
+    useWorkspaceStore.setState({ projects: [projA], activeProjectId: 'proj_a' });
+    useWorkspaceStore.getState().openConnectionModal(null);
+    expect(useWorkspaceStore.getState().showConnectionModal).toBe(true);
+    useWorkspaceStore.getState().setShowSshModal(true);
+    expect(useWorkspaceStore.getState().showSshModal).toBe(true);
+
+    // Removing the last project closes connection/SSH modals and shows the New Project screen
+    vi.mocked(api.listProjects).mockResolvedValueOnce([]);
+    await useWorkspaceStore.getState().reloadProjects();
+    expect(useWorkspaceStore.getState().activeProjectId).toBeNull();
+    expect(useWorkspaceStore.getState().showConnectionModal).toBe(false);
+    expect(useWorkspaceStore.getState().showSshModal).toBe(false);
+    expect(useWorkspaceStore.getState().showProjectModal).toBe(true);
+  });
+
+  it('renames a project and reloads projects list', async () => {
+    vi.mocked(api.updateProject).mockResolvedValueOnce({ ...projA, name: 'Renamed A' });
+    vi.mocked(api.listProjects).mockResolvedValueOnce([{ ...projA, name: 'Renamed A' }, projB]);
+
+    await useWorkspaceStore.getState().renameProject('proj_a', '  Renamed A  ');
+
+    expect(api.updateProject).toHaveBeenCalledWith('proj_a', 'Renamed A');
+    expect(useWorkspaceStore.getState().projects[0].name).toBe('Renamed A');
+  });
+
+  it('pages and sorts results on the server via executeQuery', async () => {
+    const mkResponse = (page: number, pageSize: number, sortColumn: string | null, sortDirection: 'asc' | 'desc' | null) => ({
+      queryId: `q_p${page}`,
+      columns: [{ ordinal: 0, name: 'id', dataTypeName: 'INT', isKey: true, isUnique: true, isReadOnly: false, isAutoIncrement: true, allowDbNull: false }],
+      rows: [[page]],
+      rowsAffected: 0,
+      durationMs: 5,
+      truncated: true,
+      editability: { editable: true, targetTable: 'payment', keyColumns: ['id'], editableColumns: [] },
+      safeToRefresh: true,
+      page,
+      pageSize,
+      hasMore: true,
+      sortColumn,
+      sortDirection,
+      canPageAndSort: true,
+    });
+
+    useWorkspaceStore.setState({
+      activeProjectId: 'proj_a',
+      activeTabId: 't1',
+      gridPageSize: 100,
+      tabs: [
+        {
+          tabId: 't1',
+          fileId: null,
+          title: 'payment',
+          content: 'SELECT * FROM payment;',
+          savedContent: 'SELECT * FROM payment;',
+          isDirty: false,
+          connectionId: 'c1',
+          database: 'budget',
+          isExecuting: false,
+          activeQueryId: 'q_p1',
+          queryResult: mkResponse(1, 100, null, null),
+          resultTarget: {
+            projectId: 'proj_a',
+            connectionId: 'c1',
+            database: 'budget',
+            sql: 'SELECT * FROM payment;',
+            queryId: 'q_p1',
+            safeToRefresh: true,
+            page: 1,
+            pageSize: 100,
+            sortColumn: null,
+            sortDirection: null,
+            canPageAndSort: true,
+          },
+          resultStale: false,
+          activeResultSetIndex: 0,
+          stagedByResult: {},
+        },
+      ],
+    });
+
+    vi.mocked(api.executeQuery).mockResolvedValueOnce(mkResponse(2, 100, null, null));
+    await useWorkspaceStore.getState().goToResultPage(2);
+    expect(api.executeQuery).toHaveBeenLastCalledWith(
+      'proj_a',
+      'c1',
+      'SELECT * FROM payment;',
+      null,
+      'budget',
+      expect.any(String),
+      { page: 2, pageSize: 100, sortColumn: null, sortDirection: null }
+    );
+    expect(useWorkspaceStore.getState().tabs[0].resultTarget?.page).toBe(2);
+
+    vi.mocked(api.executeQuery).mockResolvedValueOnce(mkResponse(1, 100, 'amount', 'desc'));
+    await useWorkspaceStore.getState().sortActiveResult('amount', 'desc');
+    expect(api.executeQuery).toHaveBeenLastCalledWith(
+      'proj_a',
+      'c1',
+      'SELECT * FROM payment;',
+      null,
+      'budget',
+      expect.any(String),
+      { page: 1, pageSize: 100, sortColumn: 'amount', sortDirection: 'desc' }
+    );
+    expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortColumn).toBe('amount');
+    expect(useWorkspaceStore.getState().tabs[0].resultTarget?.sortDirection).toBe('desc');
+
+    // When backend reports canPageAndSort: false (e.g. SQL Server CTE with TOP), paging & sorting are blocked
+    vi.mocked(api.executeQuery).mockClear();
+    useWorkspaceStore.setState((s) => ({
+      tabs: s.tabs.map((t) => ({
+        ...t,
+        resultTarget: t.resultTarget ? { ...t.resultTarget, canPageAndSort: false } : null,
+      })),
+    }));
+    await useWorkspaceStore.getState().goToResultPage(2);
+    await useWorkspaceStore.getState().sortActiveResult('id', 'asc');
+    expect(api.executeQuery).not.toHaveBeenCalled();
+  });
+
+  it('filters visible databases (defaulting to all) and identifies system databases', () => {
+    const allMySqlDbs = ['budget', 'information_schema', 'mysql', 'performance_schema', 'silver', 'sys'];
+    const defaultConn = { id: 'm1', name: 'MySQL', kind: 'MySql' as const, database: 'budget' };
+    expect(getVisibleDatabases(defaultConn, allMySqlDbs)).toEqual(allMySqlDbs);
+
+    const filteredConn = { ...defaultConn, visibleDatabases: ['budget', 'information_schema'] };
+    expect(getVisibleDatabases(filteredConn, allMySqlDbs)).toEqual(['budget', 'information_schema']);
+    expect(getVisibleDatabases(filteredConn, allMySqlDbs, 'silver')).toEqual(['budget', 'information_schema', 'silver']);
+
+    expect(isSystemDatabase('MySql', 'information_schema')).toBe(true);
+    expect(isSystemDatabase('MySql', 'budget')).toBe(false);
+    expect(isSystemDatabase('SqlServer', 'master')).toBe(true);
   });
 });

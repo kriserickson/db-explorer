@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Database, FolderOpen, KeyRound, Lock, PlugZap, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Database, Eye, FolderOpen, KeyRound, Lock, PlugZap, RefreshCw, Search, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { ConnectionConfig, DatabaseKind, SqlServerAuthMode } from '../api/types';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { isMultiDatabaseKind, isSystemDatabase } from '../utils/databaseVisibility';
 import { isTauriRuntime, pickFile } from '../utils/nativeDialogs';
 import { FlatSelect } from './FlatSelect';
 
@@ -10,6 +11,7 @@ export function ConnectionModal() {
   const {
     projects,
     activeProjectId,
+    databasesByConn,
     showConnectionModal,
     editingConnection,
     closeConnectionModal,
@@ -34,14 +36,24 @@ export function ConnectionModal() {
   const [sshProfileId, setSshProfileId] = useState<string>('');
   const [encrypt, setEncrypt] = useState(true);
   const [trustServerCertificate, setTrustServerCertificate] = useState(true);
+  const [showAllDatabases, setShowAllDatabases] = useState(true);
+  const [selectedDatabases, setSelectedDatabases] = useState<string[]>([]);
+  const [availableDatabases, setAvailableDatabases] = useState<string[]>([]);
+  const [dbFilter, setDbFilter] = useState('');
+  const [loadingDbs, setLoadingDbs] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const editingConnId = editingConnection?.id ?? null;
+  const cachedDatabasesForEditing = editingConnId ? databasesByConn[editingConnId] : undefined;
+
+  // Initialize form draft ONLY when opening the modal or switching which connection is edited
   useEffect(() => {
     if (!showConnectionModal) return;
     setFeedback(null);
     setPassword('');
+    setDbFilter('');
 
     if (editingConnection) {
       setName(editingConnection.name);
@@ -55,6 +67,11 @@ export function ConnectionModal() {
       setSshProfileId(editingConnection.sshProfileId ?? '');
       setEncrypt(editingConnection.encrypt ?? true);
       setTrustServerCertificate(editingConnection.trustServerCertificate ?? true);
+      const vis = editingConnection.visibleDatabases;
+      setShowAllDatabases(vis === null || vis === undefined);
+      setSelectedDatabases(vis ? [...vis] : []);
+      const cached = useWorkspaceStore.getState().databasesByConn[editingConnection.id] ?? [];
+      setAvailableDatabases(Array.from(new Set([...cached, ...(vis ?? [])])));
     } else {
       setName('LocalDB (SQL Server)');
       setKind('SqlServer');
@@ -67,10 +84,29 @@ export function ConnectionModal() {
       setSshProfileId('');
       setEncrypt(true);
       setTrustServerCertificate(true);
+      setShowAllDatabases(true);
+      setSelectedDatabases([]);
+      setAvailableDatabases([]);
     }
   }, [showConnectionModal, editingConnection]);
 
+  // Merge newly loaded server databases independently so background sidebar loads never wipe form edits or password
+  useEffect(() => {
+    if (!showConnectionModal || !editingConnId || !cachedDatabasesForEditing || cachedDatabasesForEditing.length === 0) {
+      return;
+    }
+    setAvailableDatabases((prev) => Array.from(new Set([...prev, ...cachedDatabasesForEditing])));
+  }, [showConnectionModal, editingConnId, cachedDatabasesForEditing]);
+
+  const filteredAvailableDbs = useMemo(() => {
+    const q = dbFilter.trim().toLowerCase();
+    if (!q) return availableDatabases;
+    return availableDatabases.filter((d) => d.toLowerCase().includes(q));
+  }, [availableDatabases, dbFilter]);
+
   if (!showConnectionModal || !activeProject) return null;
+
+  const isMultiDb = isMultiDatabaseKind(kind);
 
   const handleKindChange = (next: DatabaseKind) => {
     setKind(next);
@@ -128,18 +164,61 @@ export function ConnectionModal() {
     encrypt,
     trustServerCertificate,
     sshProfileId: kind === 'Sqlite' ? null : sshProfileId || null,
+    visibleDatabases: isMultiDb ? (showAllDatabases ? null : selectedDatabases) : null,
   });
+
+  const handleLoadServerDatabases = async () => {
+    if (!isMultiDb) return;
+    setLoadingDbs(true);
+    setFeedback(null);
+    try {
+      const res = await api.listAdHocDatabases(activeProject.id, buildConfig(), password || undefined);
+      setAvailableDatabases(res.databases);
+      if (showAllDatabases) {
+        setSelectedDatabases(res.databases);
+      }
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: `Could not load databases: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setLoadingDbs(false);
+    }
+  };
+
+  const toggleDatabaseVisibility = (dbName: string) => {
+    const baseList = showAllDatabases ? availableDatabases : selectedDatabases;
+    const exists = baseList.some((d) => d.toLowerCase() === dbName.toLowerCase());
+    const next = exists
+      ? baseList.filter((d) => d.toLowerCase() !== dbName.toLowerCase())
+      : [...baseList, dbName];
+    setShowAllDatabases(false);
+    setSelectedDatabases(next);
+  };
 
   const handleTest = async () => {
     setTesting(true);
     setFeedback(null);
     try {
-      const test = await api.testConnectionConfig(activeProject.id, buildConfig(), password || undefined);
+      const cfg = buildConfig();
+      const test = await api.testConnectionConfig(activeProject.id, cfg, password || undefined);
       if (test.success) {
         setFeedback({
           kind: 'success',
           text: `Connection succeeded (${test.latencyMs} ms${test.serverVersion ? ` · ${test.serverVersion}` : ''})`,
         });
+        if (isMultiDb && availableDatabases.length === 0) {
+          void api
+            .listAdHocDatabases(activeProject.id, cfg, password || undefined)
+            .then((res) => {
+              setAvailableDatabases(res.databases);
+              if (showAllDatabases) setSelectedDatabases(res.databases);
+            })
+            .catch(() => {
+              // Best-effort database preload after successful test
+            });
+        }
       } else {
         setFeedback({ kind: 'error', text: `Connection test failed: ${test.message}` });
       }
@@ -169,8 +248,8 @@ export function ConnectionModal() {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+      <div className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-medium text-zinc-100">
             <Database className="h-4 w-4 text-emerald-400" />
             {editingConnection ? `Edit Connection: ${editingConnection.name}` : 'Add Database Connection'}
@@ -183,7 +262,7 @@ export function ConnectionModal() {
           </button>
         </div>
 
-        <div className="space-y-3 p-4">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="mb-1 block text-zinc-400">Connection Name</label>
@@ -335,6 +414,125 @@ export function ConnectionModal() {
                 )}
               </div>
 
+              {/* Visible Databases Picker (Multi-DB Engines) */}
+              {isMultiDb && (
+                <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-medium text-zinc-200">
+                      <Eye className="h-3.5 w-3.5 text-sky-400" />
+                      Visible Databases
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingDbs}
+                      onClick={() => void handleLoadServerDatabases()}
+                      className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingDbs ? 'animate-spin' : ''}`} />
+                      {loadingDbs ? 'Loading…' : 'Load Databases'}
+                    </button>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center gap-2 text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={showAllDatabases}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setShowAllDatabases(checked);
+                        if (!checked && selectedDatabases.length === 0 && availableDatabases.length > 0) {
+                          setSelectedDatabases([...availableDatabases]);
+                        }
+                      }}
+                      className="accent-sky-500"
+                    />
+                    <span>Show all databases (default)</span>
+                  </label>
+
+                  {!showAllDatabases && (
+                    <div className="mt-2.5 space-y-2">
+                      {availableDatabases.length === 0 ? (
+                        <div className="text-[11px] text-zinc-500">
+                          Click &ldquo;Load Databases&rdquo; to fetch databases from the server and pick which ones to display.
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex min-w-0 flex-1 items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1">
+                              <Search className="h-3 w-3 text-zinc-500" />
+                              <input
+                                value={dbFilter}
+                                onChange={(e) => setDbFilter(e.target.value)}
+                                placeholder="Filter databases…"
+                                className="w-full bg-transparent text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600"
+                              />
+                            </div>
+                            <div className="flex items-center gap-1 text-[10px]">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedDatabases([...availableDatabases])}
+                                className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
+                              >
+                                All
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedDatabases(availableDatabases.filter((d) => !isSystemDatabase(kind, d)))
+                                }
+                                className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
+                              >
+                                User Only
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedDatabases([])}
+                                className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800"
+                              >
+                                None
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="max-h-36 space-y-0.5 overflow-y-auto rounded border border-zinc-800 bg-zinc-950 p-1.5">
+                            {filteredAvailableDbs.map((dbName) => {
+                              const checked = selectedDatabases.some(
+                                (d) => d.toLowerCase() === dbName.toLowerCase()
+                              );
+                              const isSys = isSystemDatabase(kind, dbName);
+                              return (
+                                <label
+                                  key={dbName}
+                                  className="flex cursor-pointer items-center justify-between rounded px-1.5 py-1 hover:bg-zinc-900"
+                                >
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleDatabaseVisibility(dbName)}
+                                      className="accent-sky-500"
+                                    />
+                                    <span className="truncate font-mono text-[11px] text-zinc-200">{dbName}</span>
+                                  </span>
+                                  {isSys && (
+                                    <span className="ml-2 shrink-0 rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-400">
+                                      system
+                                    </span>
+                                  )}
+                                </label>
+                              );
+                            })}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            {selectedDatabases.length} of {availableDatabases.length} database(s) selected
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="rounded border border-zinc-800 bg-zinc-900/50 p-3">
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="flex items-center gap-1.5 text-zinc-200">
@@ -380,7 +578,7 @@ export function ConnectionModal() {
           )}
         </div>
 
-        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+        <div className="flex shrink-0 justify-end gap-2 border-t border-zinc-800 px-4 py-3">
           <button
             type="button"
             onClick={closeConnectionModal}

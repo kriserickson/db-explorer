@@ -1,6 +1,7 @@
 import Editor from '@monaco-editor/react';
-import { BookmarkPlus, History, Play, Save, Search, Square } from 'lucide-react';
+import { BookmarkPlus, FolderPlus, History, Play, Save, Search, Square } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { getVisibleDatabases, isMultiDatabaseKind } from '../utils/databaseVisibility';
 import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
 import { EditorTabs } from './EditorTabs';
 import { FlatSelect } from './FlatSelect';
@@ -29,17 +30,17 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
     openHistoryModal,
     createManualCheckpoint,
     setShowCommandPalette,
+    setShowProjectModal,
     openScratchTab,
   } = useWorkspaceStore();
 
   const activeProject = projects.find((p) => p.id === activeProjectId);
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
   const activeConn = activeProject?.connections.find((c) => c.id === activeTab?.connectionId) ?? null;
-  const availableDbs = activeConn ? (databasesByConn[activeConn.id] ?? []) : [];
-  const showDbPicker =
-    activeConn &&
-    (activeConn.kind === 'SqlServer' || activeConn.kind === 'Postgres' || activeConn.kind === 'MySql') &&
-    availableDbs.length > 0;
+  const availableDbs = activeConn
+    ? getVisibleDatabases(activeConn, databasesByConn[activeConn.id], activeTab?.database)
+    : [];
+  const showDbPicker = activeConn && isMultiDatabaseKind(activeConn.kind) && availableDbs.length > 0;
 
   return (
     <div style={fillHeight ? undefined : { height }} className={`flex min-h-36 flex-col ${fillHeight ? 'min-h-0 flex-1' : 'shrink-0'}`}>
@@ -175,6 +176,18 @@ export function SqlEditorPane({ height, fillHeight = false }: SqlEditorPaneProps
               padding: { top: 8, bottom: 8 },
             }}
           />
+        ) : !activeProject ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2.5 text-xs text-zinc-400">
+            <div>No project open. Create or open a project to manage SQL files and connections.</div>
+            <button
+              type="button"
+              onClick={() => setShowProjectModal(true)}
+              className="flex items-center gap-1.5 rounded bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              Create / Open Project
+            </button>
+          </div>
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-zinc-500">
             <div>No open SQL tabs.</div>
