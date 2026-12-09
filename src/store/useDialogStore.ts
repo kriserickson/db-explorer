@@ -4,7 +4,7 @@ export interface ConfirmDialogOptions {
   title: string;
   message: string;
   confirmLabel?: string;
-  cancelLabel?: string;
+  cancelLabel?: string | null;
   destructive?: boolean;
 }
 
@@ -104,6 +104,8 @@ export const useDialogStore = create<DialogStoreState>((set, get) => ({
 }));
 
 export const confirmDialog = (options: ConfirmDialogOptions) => useDialogStore.getState().openConfirm(options);
+export const alertDialog = (options: { title: string; message: string }) =>
+  confirmDialog({ ...options, confirmLabel: 'Close', cancelLabel: null });
 export const promptDialog = (options: PromptDialogOptions) => useDialogStore.getState().openPrompt(options);
 export const choiceDialog = <T extends string>(options: ChoiceDialogOptions<T>) =>
   useDialogStore.getState().openChoice<T>(options);

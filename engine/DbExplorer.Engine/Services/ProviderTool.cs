@@ -6,19 +6,33 @@ namespace DbExplorer.Engine.Services;
 
 internal static class ProviderTool
 {
+    private static readonly string[] MacToolDirectories =
+    [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/opt/libpq/bin",
+        "/usr/local/bin",
+        "/usr/local/opt/libpq/bin",
+        "/Library/Frameworks/Firebird.framework/Resources/bin"
+    ];
+
     public static string? FindOnPath(string name, bool allowWindowsBatch = false)
     {
         var extensions = OperatingSystem.IsWindows()
             ? (allowWindowsBatch ? new[] { ".exe", ".cmd", ".bat" } : new[] { ".exe" })
             : new[] { "" };
-        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        IEnumerable<string> directories = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator);
+        if (OperatingSystem.IsMacOS()) directories = directories.Concat(MacToolDirectories);
+        foreach (var directory in directories)
         {
             var path = directory.Trim().Trim('"');
             if (!Path.IsPathFullyQualified(path)) continue;
             foreach (var extension in extensions)
             {
                 var file = Path.Combine(path, name + extension);
-                if (File.Exists(file)) return file;
+                if (!File.Exists(file)) continue;
+                if (OperatingSystem.IsWindows() ||
+                    (File.GetUnixFileMode(file) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0)
+                    return file;
             }
         }
         return null;

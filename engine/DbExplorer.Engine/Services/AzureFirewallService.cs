@@ -22,7 +22,7 @@ public sealed partial class AzureFirewallService(IHttpClientFactory clients, IMe
 
     private sealed record Cloud(string Suffix, string Management, string Resource);
     private sealed record Grant(string Server, string Address, Guid Subscription, string ResourceId, Cloud Cloud);
-    private sealed record Account(Guid Id, string Name, string State, string CloudName);
+    private sealed record Account(Guid Id, string Name, string State, string CloudName, bool IsDefault);
 
     private readonly object _ticketLock = new();
 
@@ -74,7 +74,7 @@ public sealed partial class AzureFirewallService(IHttpClientFactory clients, IMe
             var accounts = accountsJson.RootElement.Deserialize<List<Account>>(new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [];
             var cloud = Clouds[cloudName];
             using var client = clients.CreateClient("azure-arm");
-            foreach (var account in accounts.Where(a => a.State == "Enabled" && a.CloudName == cloudName))
+            foreach (var account in accounts.Where(a => a.State == "Enabled" && a.CloudName == cloudName).OrderByDescending(a => a.IsDefault))
             {
                 try
                 {
@@ -130,14 +130,26 @@ public sealed partial class AzureFirewallService(IHttpClientFactory clients, IMe
             ?? throw new InvalidOperationException("Azure CLI is no longer available on PATH.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(40));
-        var token = await GetTokenAsync(cli, grant.Cloud, grant.Subscription, timeout.Token);
+        try
+        {
+            await PutRuleAsync(cli, grant, ticket, timeout.Token);
+        }
+        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("Azure did not confirm the firewall rule within 40 seconds. Check the server's firewall rules before trying again.", ex);
+        }
+    }
+
+    private async Task PutRuleAsync(string cli, Grant grant, string ticket, CancellationToken ct)
+    {
+        var token = await GetTokenAsync(cli, grant.Cloud, grant.Subscription, ct);
         var name = $"DbExplorer-{grant.Address.Replace('.', '-')}-{ticket[..8]}";
         var url = $"{grant.Cloud.Management}{grant.ResourceId}/firewallRules/{name}?api-version={SqlApiVersion}";
         using var client = clients.CreateClient("azure-arm");
         using var request = new HttpRequestMessage(HttpMethod.Put, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         request.Content = JsonContent.Create(new { properties = new { startIpAddress = grant.Address, endIpAddress = grant.Address } });
-        using var response = await client.SendAsync(request, timeout.Token);
+        using var response = await client.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
             throw new InvalidOperationException($"Azure could not add the firewall rule (HTTP {(int)response.StatusCode}). Check the account permissions and server networking settings.");
     }

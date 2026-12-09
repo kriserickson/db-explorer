@@ -2,6 +2,7 @@
 using System.Data.Common;
 using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using DbExplorer.Engine.Models;
 using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
@@ -9,6 +10,7 @@ using Microsoft.SqlServer.Dac;
 using Npgsql;
 using MySqlConnector;
 using FirebirdSql.Data.FirebirdClient;
+using SQLitePCL;
 
 namespace DbExplorer.Engine.Services;
 
@@ -34,9 +36,6 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
         if (!export && (azure || serverSide || config.Kind == DatabaseKind.Firebird) && string.IsNullOrWhiteSpace(target))
             throw new ArgumentException("Enter a new destination database name or path.");
 
-        if (!serverSide && !export && !File.Exists(request.Path))
-            throw new FileNotFoundException("The source file could not be found.", request.Path);
-
         if (serverSide)
         {
             await TransferSqlServerAsync(project, config, database, target, request.Path, export, ct);
@@ -45,14 +44,19 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
 
         // Write exports next to the destination and publish only after the provider completes.
         var path = Path.GetFullPath(request.Path);
+        var directory = Path.GetDirectoryName(path);
+        if (directory is null || string.IsNullOrEmpty(Path.GetFileName(path)) || Directory.Exists(path))
+            throw new ArgumentException("Choose a database file rather than a directory.");
+        if (!export && !File.Exists(path)) throw new FileNotFoundException("The source file could not be found.", path);
+
         if (config.Kind == DatabaseKind.Sqlite)
         {
             var sqlitePath = config.FilePath ?? request.Database ?? config.Database;
-            if (sqlitePath is null or ":memory:" || SameLocalPath(sqlitePath, path))
+            if (string.IsNullOrWhiteSpace(sqlitePath) || IsSqliteMemory(sqlitePath) || SameLocalPath(sqlitePath, path))
                 throw new InvalidOperationException("Choose a different file for this SQLite transfer.");
         }
         var staged = export
-            ? Path.Combine(Path.GetDirectoryName(path)!, $".dbexplorer-{Guid.NewGuid():N}{Path.GetExtension(path)}")
+            ? Path.Combine(directory, $".dbexplorer-{Guid.NewGuid():N}{Path.GetExtension(path)}")
             : path;
         try
         {
@@ -64,10 +68,10 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
                 switch (connection)
                 {
                     case SqliteConnection sqlite:
-                        TransferSqlite(sqlite, staged, export, ct);
+                        await Task.Run(() => TransferSqliteAsync(sqlite, staged, export, ct), ct);
                         break;
                     case NpgsqlConnection postgres:
-                        await TransferPostgresAsync(new NpgsqlConnectionStringBuilder(postgres.ConnectionString), staged, export, ct);
+                        await TransferPostgresAsync(postgres, staged, export, ct);
                         break;
                     case MySqlConnection mysql:
                         var mysqlConfig = new MySqlConnectionStringBuilder(mysql.ConnectionString);
@@ -80,7 +84,7 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
                         await TransferFirebirdAsync(new FbConnectionStringBuilder(firebird.ConnectionString), staged, target, export, ct);
                         break;
                     case SqlConnection sql when azure:
-                        await TransferBacpacAsync(project, config, sql, database, staged, target, export, ct);
+                        await TransferBacpacAsync(config, sql, database, staged, target, export, ct);
                         break;
                     default:
                         throw new NotSupportedException("This database provider has no transfer format.");
@@ -96,10 +100,10 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
         }
     }
 
-    private static void TransferSqlite(SqliteConnection database, string path, bool export, CancellationToken ct)
+    private static async Task TransferSqliteAsync(SqliteConnection database, string path, bool export, CancellationToken ct)
     {
         var configuredPath = new SqliteConnectionStringBuilder(database.ConnectionString).DataSource;
-        if (configuredPath == ":memory:" || !File.Exists(configuredPath))
+        if (IsSqliteMemory(configuredPath) || !File.Exists(configuredPath))
             throw new InvalidOperationException("Choose a file-backed SQLite database before importing or exporting.");
         database.ConnectionString = new SqliteConnectionStringBuilder(database.ConnectionString)
         {
@@ -115,39 +119,107 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
         database.Open();
         file.Open();
         ct.ThrowIfCancellationRequested();
-        if (export)
-        {
-            database.BackupDatabase(file);
-        }
-        else
+        if (!export)
         {
             if (new FileInfo(path).Length < 100) throw new InvalidOperationException("The source is not a SQLite backup.");
             using var check = file.CreateCommand();
             check.CommandText = "PRAGMA quick_check(1);";
             if (!string.Equals(check.ExecuteScalar() as string, "ok", StringComparison.Ordinal))
                 throw new InvalidOperationException("The source SQLite file did not pass its integrity check.");
-            file.BackupDatabase(database);
+        }
+        await CopySqlitePagesAsync(export ? database : file, export ? file : database, ct);
+    }
+
+    private static async Task CopySqlitePagesAsync(SqliteConnection source, SqliteConnection destination, CancellationToken ct)
+    {
+        var sourceHandle = source.Handle!;
+        var destinationHandle = destination.Handle!;
+        using var backup = raw.sqlite3_backup_init(destinationHandle, "main", sourceHandle, "main");
+        if (backup.IsInvalid)
+            SqliteException.ThrowExceptionForRC(raw.sqlite3_errcode(destinationHandle), destinationHandle);
+
+        var wait = new Stopwatch();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var result = raw.sqlite3_backup_step(backup, 128);
+            if (result == raw.SQLITE_DONE) return;
+            if (result == raw.SQLITE_OK)
+            {
+                wait.Reset();
+                continue;
+            }
+            if (result is not (raw.SQLITE_BUSY or raw.SQLITE_LOCKED))
+                SqliteException.ThrowExceptionForRC(result, destinationHandle);
+
+            wait.Start();
+            if (destination.DefaultTimeout > 0 && wait.Elapsed.TotalSeconds >= destination.DefaultTimeout)
+                SqliteException.ThrowExceptionForRC(result, destinationHandle);
+            await Task.Delay(50, ct);
         }
     }
+
+    private static bool IsSqliteMemory(string value) => value.Equals(":memory:", StringComparison.OrdinalIgnoreCase);
 
     private static bool SameLocalPath(string left, string right)
         => string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
-    private static async Task TransferPostgresAsync(NpgsqlConnectionStringBuilder config, string path, bool export, CancellationToken ct)
+    private static async Task TransferPostgresAsync(NpgsqlConnection connection, string path, bool export, CancellationToken ct)
     {
+        var config = new NpgsqlConnectionStringBuilder(connection.ConnectionString);
         var start = Tool(export ? "pg_dump" : "pg_restore");
         start.Environment["PGHOST"] = config.Host;
         start.Environment["PGPORT"] = config.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         start.Environment["PGUSER"] = config.Username;
         start.Environment["PGDATABASE"] = config.Database;
         start.Environment["PGPASSWORD"] = config.Password;
-        start.Environment["PGSSLMODE"] = config.SslMode.ToString().ToLowerInvariant();
+        start.Environment["PGSSLMODE"] = config.SslMode switch
+        {
+            SslMode.VerifyCA => "verify-ca",
+            SslMode.VerifyFull => "verify-full",
+            _ => config.SslMode.ToString().ToLowerInvariant()
+        };
         start.Environment["PGCONNECT_TIMEOUT"] = "15";
-        AddArgs(start, export
-            ? ["--no-password", "--format=custom", "--file", path]
-            : ["--no-password", "--single-transaction", "--dbname", PostgresConnectionOption(config.Database!), "--", path]);
-        await ProviderTool.RunAsync(start, ct);
+        if (export)
+        {
+            AddArgs(start, ["--no-password", "--format=custom", "--file", path]);
+            await ProviderTool.RunAsync(start, ct);
+            return;
+        }
+
+        await connection.OpenAsync(ct);
+        await using var check = new NpgsqlCommand("SELECT to_regnamespace('public') IS NOT NULL;", connection);
+        var hasPublicSchema = (bool)(await check.ExecuteScalarAsync(ct))!;
+        await connection.CloseAsync();
+        AddArgs(start, ["--no-password", "--single-transaction", "--no-owner", "--no-privileges",
+            "--dbname", PostgresConnectionOption(config.Database!)]);
+        if (!hasPublicSchema)
+        {
+            AddArgs(start, ["--", path]);
+            await ProviderTool.RunAsync(start, ct);
+            return;
+        }
+
+        // Keep the public schema's objects, but omit its CREATE entry when the target already has it.
+        var list = new ProcessStartInfo(start.FileName);
+        AddArgs(list, ["--list", "--", path]);
+        var contents = await ProviderTool.RunAsync(list, ct);
+        var directory = Directory.CreateTempSubdirectory("dbexplorer-pgrestore-");
+        var listPath = Path.Combine(directory.FullName, "restore.list");
+        try
+        {
+            var entries = contents.Split('\n').Select(line =>
+                Regex.IsMatch(line, @"^\d+;\s+\d+\s+\d+\s+SCHEMA\s+-\s+public(?:\s|$)") ? ";" + line : line);
+            await File.WriteAllTextAsync(listPath, string.Join('\n', entries), new UTF8Encoding(false), ct);
+            AddArgs(start, ["--use-list", listPath, "--", path]);
+            await ProviderTool.RunAsync(start, ct);
+        }
+        finally
+        {
+            File.Delete(listPath);
+            directory.Delete();
+        }
     }
 
     private static string PostgresConnectionOption(string database)
@@ -155,7 +227,22 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
 
     private static async Task TransferMySqlAsync(MySqlConnectionStringBuilder config, string path, bool export, bool mariaDb, CancellationToken ct)
     {
-        var start = Tool(mariaDb ? (export ? "mariadb-dump" : "mariadb") : (export ? "mysqldump" : "mysql"));
+        var primary = export ? "mariadb-dump" : "mariadb";
+        var legacy = export ? "mysqldump" : "mysql";
+        var mariaPath = mariaDb ? ProviderTool.FindOnPath(primary) : null;
+        var executable = mariaPath ?? ProviderTool.FindOnPath(legacy)
+            ?? throw new InvalidOperationException($"Install {(mariaDb ? $"{primary} or {legacy}" : legacy)} to use this transfer.");
+
+        // Older MariaDB distributions may only have the MySQL-compatible binary names.
+        var mariaClient = mariaPath is not null;
+        if (!mariaClient && mariaDb)
+        {
+            var version = new ProcessStartInfo(executable);
+            version.ArgumentList.Add("--version");
+            mariaClient = (await ProviderTool.RunAsync(version, ct)).Contains("MariaDB", StringComparison.OrdinalIgnoreCase);
+        }
+
+        var start = new ProcessStartInfo(executable);
         var directory = Directory.CreateTempSubdirectory("dbexplorer-mysql-");
         try
         {
@@ -166,10 +253,13 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
             AddArgs(start, [$"--defaults-file={optionsPath}", "--protocol=TCP", $"--host={config.Server}",
                 $"--port={config.Port}", $"--user={config.UserID}", "--default-character-set=utf8mb4"]);
             var useTls = config.SslMode != MySqlSslMode.None;
-            start.ArgumentList.Add(mariaDb ? (useTls ? "--ssl" : "--skip-ssl") : $"--ssl-mode={(useTls ? "PREFERRED" : "DISABLED")}");
+            if (mariaClient)
+                AddArgs(start, useTls ? ["--ssl", "--skip-ssl-verify-server-cert"] : ["--skip-ssl"]);
+            else
+                start.ArgumentList.Add($"--ssl-mode={(useTls ? "PREFERRED" : "DISABLED")}");
             if (export)
             {
-                if (!mariaDb) start.ArgumentList.Add("--set-gtid-purged=OFF");
+                if (!mariaClient) start.ArgumentList.Add("--set-gtid-purged=OFF");
                 AddArgs(start, ["--single-transaction", "--quick", "--hex-blob", "--routines", "--events", "--triggers", "--no-tablespaces",
                     $"--result-file={path}", "--", config.Database]);
             }
@@ -203,26 +293,25 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
         await ProviderTool.RunAsync(start, ct);
     }
 
-    private async Task TransferBacpacAsync(ProjectManifest project, ConnectionConfig config, SqlConnection prepared,
+    private async Task TransferBacpacAsync(ConnectionConfig config, SqlConnection prepared,
         string database, string path, string? target, bool export, CancellationToken ct)
     {
-        var (connection, _, tunnel) = await queries.OpenConnectionAsync(project, config, ct, export ? database : "master");
-        using (tunnel)
-        await using (connection)
+        // Keep credentials before opening and hold the prepared connection's tunnel throughout the transfer.
+        var connectionString = prepared.ConnectionString;
+        await queries.OpenPreparedConnectionAsync(prepared, config, ct);
+        if (!export) await CheckNewSqlServerDatabase(prepared, target!, ct);
+        await prepared.CloseAsync();
+        await Task.Run(() =>
         {
-            if (!export) await CheckNewSqlServerDatabase(connection, target!, ct);
-            // Keep the connection string from before authentication, when credentials are still available.
-            var dac = new DacServices(prepared.ConnectionString);
+            var dac = new DacServices(connectionString);
             if (export)
-            {
-                await Task.Run(() => dac.ExportBacpac(path, database, new DacExportOptions(), null, ct), ct);
-            }
+                dac.ExportBacpac(path, database, new DacExportOptions(), null, ct);
             else
             {
                 using var package = BacPackage.Load(path);
-                await Task.Run(() => dac.ImportBacpac(package, target!, new DacImportOptions(), ct), ct);
+                dac.ImportBacpac(package, target!, new DacImportOptions(), ct);
             }
-        }
+        }, ct);
     }
 
     private async Task TransferSqlServerAsync(ProjectManifest project, ConnectionConfig config, string database,
@@ -302,13 +391,14 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
         var moves = new List<string>();
         var prefix = $"dbexplorer_{Guid.NewGuid():N}";
         await using var reader = await command.ExecuteReaderAsync(ct);
+        var fileIdOrdinal = reader.GetOrdinal("FileId");
         while (await reader.ReadAsync(ct))
         {
             var logical = reader.GetString(0);
             var kind = reader.GetString(2);
             var directory = kind == "L" ? logPath : dataPath;
             var separator = directory.Contains('\\') ? '\\' : '/';
-            var extension = kind switch { "L" => ".ldf", "D" when moves.Count == 0 => ".mdf", "D" => ".ndf", _ => "" };
+            var extension = kind switch { "L" => ".ldf", "D" when Convert.ToInt64(reader.GetValue(fileIdOrdinal)) == 1 => ".mdf", "D" => ".ndf", _ => "" };
             var destination = $"{directory.TrimEnd('\\', '/')}{separator}{prefix}_{moves.Count}{extension}";
             moves.Add($"MOVE N'{logical.Replace("'", "''")}' TO N'{destination.Replace("'", "''")}'");
         }

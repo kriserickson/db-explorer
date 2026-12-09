@@ -28,7 +28,7 @@ type Change = 'add' | 'rename' | 'drop';
 export function TableDesigner({ kind, schema: initialSchema, table, close, openScript }: TableDesignerProps) {
   const [schema, setSchema] = useState(initialSchema);
   const [name, setName] = useState('');
-  const [columns, setColumns] = useState<DraftColumn[]>([{ id: 1, name: table ? '' : 'id', type: 'INTEGER', nullable: false, key: !table }]);
+  const [columns, setColumns] = useState<DraftColumn[]>([{ id: 1, name: table ? '' : 'id', type: 'INTEGER', nullable: Boolean(table), key: !table }]);
   const [change, setChange] = useState<Change>('add');
   const [oldColumn, setOldColumn] = useState(table?.columns[0]?.name ?? '');
   const [error, setError] = useState('');

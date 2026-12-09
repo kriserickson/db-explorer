@@ -26,7 +26,7 @@ public sealed class DatabaseObjectService(ProjectService projects, QueryExecutio
                 DatabaseKind.Sqlite => await SqliteDdl(connection, request, ct),
                 DatabaseKind.MySql => await MySqlDdl(connection, provider.FormatQualifiedTable(request.Schema, request.Name), ct),
                 DatabaseKind.Postgres => await PostgresDdl(connection, provider, request, ct),
-                DatabaseKind.SqlServer => SqlServerDdl((SqlConnection)connection, request),
+                DatabaseKind.SqlServer => await Task.Run(() => SqlServerDdl((SqlConnection)connection, request, ct), ct),
                 DatabaseKind.Firebird => await FirebirdDdl(connection, provider, request, ct),
                 _ => throw new NotSupportedException("DDL scripting is unavailable for this provider.")
             };
@@ -116,10 +116,12 @@ public sealed class DatabaseObjectService(ProjectService projects, QueryExecutio
         return Terminate(reader.GetString(1));
     }
 
-    private static string SqlServerDdl(SqlConnection connection, DatabaseObjectRequest request)
+    private static string SqlServerDdl(SqlConnection connection, DatabaseObjectRequest request, CancellationToken ct)
     {
-        var server = new Server(new ServerConnection(connection));
+        ct.ThrowIfCancellationRequested();
+        var server = new Server(new ServerConnection(connection) { StatementTimeout = 15 });
         var database = server.Databases[connection.Database] ?? throw new KeyNotFoundException("Database metadata is unavailable.");
+        ct.ThrowIfCancellationRequested();
         TableViewTableTypeBase? target = database.Tables[request.Name, request.Schema];
         target ??= database.Views[request.Name, request.Schema];
         if (target is null) throw new KeyNotFoundException("Object definition was not found.");
@@ -132,7 +134,10 @@ public sealed class DatabaseObjectService(ProjectService projects, QueryExecutio
             Triggers = true,
             Permissions = false
         };
-        return string.Join("\n\nGO\n\n", target.Script(options).Cast<string>());
+        ct.ThrowIfCancellationRequested();
+        var script = target.Script(options);
+        ct.ThrowIfCancellationRequested();
+        return string.Join("\n\nGO\n\n", script.Cast<string>());
     }
 
     private static async Task<string> PostgresDdl(DbConnection connection, IDatabaseProvider provider,
@@ -199,7 +204,7 @@ public sealed class DatabaseObjectService(ProjectService projects, QueryExecutio
         var columns = await ReadStrings(command, ct);
         command.CommandText = """
             SELECT 'CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid)
-            FROM pg_constraint WHERE conrelid = @oid AND contype IN ('p', 'u', 'f', 'c', 'x', 't') ORDER BY conname;
+            FROM pg_constraint WHERE conrelid = @oid AND contype IN ('p', 'u', 'f', 'c', 'x') ORDER BY conname;
             """;
         columns.AddRange(await ReadStrings(command, ct));
         command.CommandText = """

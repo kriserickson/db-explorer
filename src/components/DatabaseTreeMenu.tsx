@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { api } from '../api/client';
 import type { ConnectionConfig, DatabaseKind, SchemaTableInfo } from '../api/types';
-import { confirmDialog, promptDialog } from '../store/useDialogStore';
+import { alertDialog, confirmDialog, promptDialog } from '../store/useDialogStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { retryWithAzureFirewall } from '../utils/azureFirewall';
 import { isTauriRuntime, pickFile, pickSaveFile } from '../utils/nativeDialogs';
@@ -62,7 +62,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
     void action().catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
       setStatusMessage(message);
-      return confirmDialog({ title: 'Database action failed', message, confirmLabel: 'Close' });
+      return alertDialog({ title: 'Database action failed', message });
     });
   };
 
@@ -93,7 +93,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
       const fields = [{ key: 'path', label: fileLabel, required: true }];
       if (importing && format.newDestination) fields.push({ key: 'target', label: destinationLabel, required: true });
       const values = await promptDialog({
-        title, message: format.tool ? `Requires ${format.tool} on PATH.` : undefined,
+        title, message: format.tool ? `Requires ${format.tool}.` : undefined,
         fields, confirmLabel: 'Continue',
       });
       if (!values) return;
@@ -161,17 +161,17 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
     const drop = `DROP ${isView ? 'VIEW' : 'TABLE'} ${qualified};`;
     const fetchDdl = async () =>
       (await retryWithAzureFirewall(() => api.getObjectDdl(projectId, connection.id, database, object.schema, object.name))).sql;
-    const script = (label: string, sql: string): MenuItem => ({
-      label, action: () => openScript(target, `${label} ${object.name}`, sql),
+    const script = (label: string, sql: string, refreshSchemaAfterRun = false): MenuItem => ({
+      label, action: () => openScript(target, `${label} ${object.name}`, sql, refreshSchemaAfterRun),
     });
     const columns = object.columns.filter((column) => !column.isAutoIncrement)
       .map((column) => quoteIdentifier(connection.kind, column.name));
     const scripts: MenuItem[] = [
-      { label: 'CREATE', action: task(async () => openScript(target, `CREATE ${object.name}`, await fetchDdl())) },
-      script('DROP', drop),
+      { label: 'CREATE', action: task(async () => openScript(target, `CREATE ${object.name}`, await fetchDdl(), true)) },
+      script('DROP', drop, true),
       { label: 'DROP and CREATE', action: task(async () => {
         const separator = connection.kind === 'SqlServer' ? '\nGO\n\n' : '\n\n';
-        openScript(target, `DROP and CREATE ${object.name}`, drop + separator + await fetchDdl());
+        openScript(target, `DROP and CREATE ${object.name}`, drop + separator + await fetchDdl(), true);
       }) },
       script('SELECT', buildPreviewTableSql(connection.kind, object.schema, object.name)),
     ];
@@ -247,7 +247,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
             <div className="mt-3 flex justify-end gap-2">
               <button type="button" className="rounded px-3 py-1.5 hover:bg-zinc-800" onClick={() => setDdl(null)}>Close</button>
               <button type="button" className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white"
-                onClick={() => { openScript(ddl.target, `DDL ${ddl.title}`, ddl.sql); setDdl(null); }}>Open in Console</button>
+                onClick={() => { openScript(ddl.target, `DDL ${ddl.title}`, ddl.sql, true); setDdl(null); }}>Open in Console</button>
             </div>
           </section>
         </div>

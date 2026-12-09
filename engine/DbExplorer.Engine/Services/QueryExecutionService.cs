@@ -51,7 +51,7 @@ public sealed partial class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
             ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
 
-        var session = await _sessions.GetOrOpenAsync(sessionId, project, config, req.Database, OpenConnectionAsync, ct);
+        var session = await GetOrOpenSessionAsync(sessionId, project, config, req.Database, ct);
         if (!await session.TryEnterAsync(ct))
         {
             throw new OperationCanceledException("Database session was closed while acquiring transaction lock.");
@@ -142,18 +142,46 @@ public sealed partial class QueryExecutionService
         ConnectionConfig config,
         string? password,
         CancellationToken ct,
-        string? databaseOverride = null)
+        string? databaseOverride = null,
+        bool checkFirewall = true)
     {
         var (conn, provider, lease) = await PrepareConnectionWithPasswordAsync(project, config, password, ct, databaseOverride);
         try
         {
-            await conn.OpenAsync(ct);
+            if (checkFirewall) await OpenPreparedConnectionAsync(conn, config, ct);
+            else await conn.OpenAsync(ct);
             return (conn, provider, lease);
         }
-        catch (Exception ex)
+        catch
         {
             await conn.DisposeAsync();
             lease?.Dispose();
+            throw;
+        }
+    }
+
+    internal async Task OpenPreparedConnectionAsync(DbConnection connection, ConnectionConfig config, CancellationToken ct)
+    {
+        try { await connection.OpenAsync(ct); }
+        catch (Microsoft.Data.SqlClient.SqlException ex)
+        {
+            var offer = _azureFirewall is null ? null : await _azureFirewall.FindOfferAsync(config, ex, ct);
+            if (offer is not null) throw new AzureFirewallException(ex, offer);
+            throw;
+        }
+    }
+
+    private async Task<DatabaseSession> GetOrOpenSessionAsync(
+        string sessionId, ProjectManifest project, ConnectionConfig config, string? database, CancellationToken ct)
+    {
+        try
+        {
+            return await _sessions.GetOrOpenAsync(sessionId, project, config, database,
+                (p, c, token, db) => OpenConnectionWithPasswordAsync(p, c, _appDb.GetDatabasePassword(c), token, db, checkFirewall: false), ct);
+        }
+        catch (Microsoft.Data.SqlClient.SqlException ex)
+        {
+            // Do the CLI and ARM lookup after the session manager releases its registry lock.
             var offer = _azureFirewall is null ? null : await _azureFirewall.FindOfferAsync(config, ex, ct);
             if (offer is not null) throw new AzureFirewallException(ex, offer);
             throw;
@@ -394,13 +422,8 @@ public sealed partial class QueryExecutionService
 
             if (!string.IsNullOrWhiteSpace(req.SessionId))
             {
-                persistentSession = await _sessions.GetOrOpenAsync(
-                    req.SessionId,
-                    project,
-                    config,
-                    req.Database,
-                    OpenConnectionAsync,
-                    linkedCts.Token);
+                persistentSession = await GetOrOpenSessionAsync(
+                    req.SessionId, project, config, req.Database, linkedCts.Token);
                 if (!await persistentSession.TryEnterAsync(linkedCts.Token))
                 {
                     throw new OperationCanceledException("Database session was closed before query execution began.");

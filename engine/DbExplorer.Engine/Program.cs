@@ -242,6 +242,10 @@ api.MapGet("/projects/{projectId}/connections/{connectionId}/schema", (string pr
 var databaseActions = api.MapGroup("").AddEndpointFilter(async (context, next) =>
 {
     try { return await next(context); }
+    catch (TimeoutException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status504GatewayTimeout);
+    }
     catch (Exception ex) when (ex is not (AzureFirewallException or UnreadableCredentialException or OperationCanceledException))
     {
         return Results.BadRequest(new { error = ex.GetBaseException().Message });

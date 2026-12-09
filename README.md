@@ -25,13 +25,15 @@ Use the database context menu to choose a transfer. For SQLite and Firebird, rig
 | Provider | Format | Requirements |
 | --- | --- | --- |
 | SQLite | SQLite database file | Import replaces the selected database contents. |
-| PostgreSQL | Custom-format archive | `pg_dump` and `pg_restore` on PATH. Import into an existing database. |
+| PostgreSQL | Custom-format archive | `pg_dump` and `pg_restore` on PATH. Import into an existing database as the connected role. Source ownership and grants are omitted. |
 | MySQL / MariaDB | SQL dump | The corresponding MySQL or MariaDB command-line tools on PATH. Import runs against the selected database. |
 | Firebird | `.fbk` | `gbak` on PATH. Restore to a new database path or alias on the Firebird server. |
 | SQL Server | `.bak` | A path accessible to the SQL Server service. Restore creates a new database. |
 | Azure SQL Database | `.bacpac` | Import creates a new database on the Azure SQL server. |
 
-An Azure SQL IP rejection can offer to add a server-level rule for that one IP. This uses the signed-in Azure CLI on PATH and checks the account's firewall write permission on the matching server.
+On macOS, DB Explorer also checks standard Homebrew and Firebird installation paths for command-line tools.
+
+An Azure SQL IP rejection can offer to add a server-level rule for that one IP. This uses the signed-in Azure CLI and checks the account's firewall write permission on the matching server.
 
 ## Quick Start (Browser Dev Mode — No Rust Needed Yet)
 

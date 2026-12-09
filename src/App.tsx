@@ -15,6 +15,7 @@ import { SqlEditorPane, type SqlEditorPaneHandle } from './components/SqlEditorP
 import { SshProfileModal } from './components/SshProfileModal';
 import { TopBar } from './components/TopBar';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
+import { useAzureFirewallProgress } from './utils/azureFirewall';
 import { useColorMode } from './utils/appearance';
 import { isTauriRuntime } from './utils/nativeDialogs';
 import { checkForAppUpdate, isAppUpdaterAvailable } from './utils/updater';
@@ -35,6 +36,7 @@ export function App() {
 
   const theme = useWorkspaceStore((s) => s.colorTheme);
   const colorMode = useColorMode();
+  const addingAzureRule = useAzureFirewallProgress((state) => state.pending > 0);
   useEffect(() => {
     document.documentElement.dataset.mode = colorMode;
     document.documentElement.dataset.theme = theme;
@@ -305,6 +307,11 @@ export function App() {
       <SettingsModal appVersion={appVersion} />
       <AiDiffModal />
       <AppDialogHost />
+      {addingAzureRule && (
+        <div role="status" className="fixed bottom-8 left-3 z-[110] rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 shadow-xl">
+          Adding Azure firewall rule…
+        </div>
+      )}
     </div>
   );
 }

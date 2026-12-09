@@ -18,7 +18,8 @@ export interface MenuAnchor {
 
 export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; items: MenuItem[]; close: () => void }) {
   const menu = useRef<HTMLDivElement>(null);
-  const [submenu, setSubmenu] = useState<MenuItem | null>(null);
+  const [submenuLabel, setSubmenuLabel] = useState<string | null>(null);
+  const submenu = items.find((item) => item.label === submenuLabel && item.children);
 
   useLayoutEffect(() => {
     const element = menu.current!;
@@ -33,12 +34,13 @@ export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; item
     document.addEventListener('pointerdown', dismiss);
     window.addEventListener('resize', place);
     place();
-    element.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+    (element.querySelector<HTMLButtonElement>('button[data-label]:not(:disabled)') ??
+      element.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
     return () => {
       document.removeEventListener('pointerdown', dismiss);
       window.removeEventListener('resize', place);
     };
-  }, [anchor, close, submenu]);
+  }, [anchor, close, submenu?.label]);
 
   const dismissToAnchor = () => {
     close();
@@ -56,11 +58,11 @@ export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; item
           dismissToAnchor();
         } else if (event.key === 'ArrowLeft' && submenu) {
           event.preventDefault();
-          setSubmenu(null);
+          setSubmenuLabel(null);
         } else if (event.key === 'ArrowRight') {
           const active = document.activeElement;
           const entry = items.find((item) => item.label === active?.getAttribute('data-label'));
-          if (entry?.children) setSubmenu(entry);
+          if (entry?.children) setSubmenuLabel(entry.label);
         } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
           event.preventDefault();
           const buttons = Array.from(menu.current!.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
@@ -71,7 +73,7 @@ export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; item
         }
       }}>
       {submenu && (
-        <button role="menuitem" type="button" onClick={() => setSubmenu(null)}
+        <button role="menuitem" type="button" onClick={() => setSubmenuLabel(null)}
           className="w-full border-b border-zinc-800 px-3 py-1.5 text-left text-xs text-zinc-400 hover:bg-zinc-800">
           ‹ {submenu.label}
         </button>
@@ -80,7 +82,7 @@ export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; item
         <button key={item.label} role="menuitem" type="button" data-label={item.label} aria-haspopup={item.children ? 'menu' : undefined}
           disabled={Boolean(item.disabledReason)} title={item.disabledReason}
           onClick={() => {
-            if (item.children) setSubmenu(item);
+            if (item.children) setSubmenuLabel(item.label);
             else {
               dismissToAnchor();
               item.action?.();

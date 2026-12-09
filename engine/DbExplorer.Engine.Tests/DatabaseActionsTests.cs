@@ -50,6 +50,27 @@ public sealed class DatabaseActionsTests
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 transfer.TransferAsync(project.Id, config.Id, new(null, "export", databasePath, null), default));
 
+            var rootPath = Path.GetPathRoot(databasePath)!;
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                transfer.TransferAsync(project.Id, config.Id, new(null, "export", rootPath, null), default));
+            var memory = projects.UpsertConnection(project.Id, new(new ConnectionConfig
+            {
+                Id = "", Name = "In memory", Kind = DatabaseKind.Sqlite, FilePath = ":MEMORY:"
+            }));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                transfer.TransferAsync(project.Id, memory.Id, new(null, "export", archivePath, null), default));
+
+            await using (var transaction = writer.BeginTransaction())
+            {
+                using var cancel = new CancellationTokenSource();
+                var blocked = transfer.TransferAsync(project.Id, config.Id, new(null, "import", archivePath, null), cancel.Token);
+                await Task.Delay(100);
+                Assert.False(blocked.IsCompleted);
+                cancel.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked.WaitAsync(TimeSpan.FromSeconds(5)));
+                await transaction.RollbackAsync();
+            }
+
             await objects.ChangeAsync(project.Id, config.Id, new(null, "main", "items", "TABLE", "rename", "items \"renamed\""), default);
             var renamed = await queries.GetSchemaAsync(project.Id, config.Id, false, default);
             Assert.Contains(renamed.Objects, entry => entry.Name == "items \"renamed\"");

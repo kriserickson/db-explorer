@@ -1,7 +1,10 @@
 
 import { api, EngineError } from '../api/client';
 import type { AzureFirewallOffer } from '../api/types';
-import { confirmDialog } from '../store/useDialogStore';
+import { create } from 'zustand';
+import { alertDialog, confirmDialog } from '../store/useDialogStore';
+
+export const useAzureFirewallProgress = create<{ pending: number }>(() => ({ pending: 0 }));
 
 const offers = new Map<string, Promise<boolean>>();
 
@@ -18,16 +21,18 @@ export function offerAzureFirewallRule(offer: AzureFirewallOffer | null | undefi
       confirmLabel: 'Add Firewall Rule',
     });
     if (!approved) return false;
+    useAzureFirewallProgress.setState(({ pending }) => ({ pending: pending + 1 }));
     try {
       await api.addAzureFirewallRule(offer.ticket);
       return true;
     } catch (error) {
-      await confirmDialog({
+      void alertDialog({
         title: 'Azure firewall rule failed',
         message: error instanceof Error ? error.message : String(error),
-        confirmLabel: 'Close',
       });
       return false;
+    } finally {
+      useAzureFirewallProgress.setState(({ pending }) => ({ pending: pending - 1 }));
     }
   })();
   offers.set(key, decision);

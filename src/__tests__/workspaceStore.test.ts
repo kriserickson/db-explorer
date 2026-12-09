@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectManifest } from '../api/types';
 
-vi.mock('../api/client', () => ({
+vi.mock('../api/client', async (importOriginal) => ({
+  EngineError: (await importOriginal<typeof import('../api/client')>()).EngineError,
   api: {
     listProjects: vi.fn(),
     updateProject: vi.fn(),
@@ -24,7 +25,7 @@ vi.mock('../api/client', () => ({
   },
 }));
 
-import { api } from '../api/client';
+import { api, EngineError } from '../api/client';
 import { filterOutboundTurns } from '../components/AiChatPanel';
 import { buildSqlFileTree } from '../components/Sidebar';
 import { useDialogStore } from '../store/useDialogStore';
@@ -394,6 +395,56 @@ describe('useWorkspaceStore', () => {
     const [[, , , , , firstId], [, , , , , secondId]] = vi.mocked(api.executeQuery).mock.calls;
     expect(firstId).not.toEqual(secondId);
     expect(useWorkspaceStore.getState().tabs[0].queryResult).toEqual(result);
+  });
+
+  it('refreshes the schema for generated DDL but skips subsequent SELECTs in that console', async () => {
+    useWorkspaceStore.setState({ activeProjectId: projA.id });
+    vi.mocked(api.executeQuery).mockResolvedValue({
+      queryId: 'ddl-result', columns: [], rows: [], rowsAffected: 0, durationMs: 1, truncated: false,
+      editability: { editable: false, keyColumns: [], editableColumns: [] },
+    });
+    const store = useWorkspaceStore.getState();
+    store.openScratchTab({
+      connectionId: projA.connections[0].id,
+      content: '-- Review the generated statement\nCREATE TABLE widgets (id INTEGER PRIMARY KEY);',
+      refreshSchemaAfterRun: true,
+    });
+    vi.mocked(api.getSchema).mockClear();
+    await store.runActiveQuery();
+    expect(api.getSchema).toHaveBeenCalledWith(projA.id, projA.connections[0].id, true, null);
+
+    vi.mocked(api.getSchema).mockClear();
+    store.setActiveTabContent('SELECT * FROM widgets;');
+    await store.runActiveQuery();
+    expect(api.getSchema).not.toHaveBeenCalled();
+  });
+
+  it('recovers an Azure firewall rejection while opening a persistent session for a transaction', async () => {
+    useWorkspaceStore.setState({ activeProjectId: projA.id });
+    const store = useWorkspaceStore.getState();
+    const connection = projA.connections[0];
+    store.openScratchTab({ connectionId: connection.id });
+    const sessionId = useWorkspaceStore.getState().tabs[0].sessionId!;
+    vi.mocked(api.sessionTransaction)
+      .mockRejectedValueOnce(new EngineError('IP blocked', {
+        ticket: 'tx-ticket', ipAddress: '192.0.2.11', server: 'test.database.windows.net', subscription: 'Test',
+      }))
+      .mockResolvedValueOnce({ session: {
+        sessionId, projectId: projA.id, connectionId: connection.id, kind: connection.kind, database: null,
+        isOpen: true, inTransaction: true, transactionAborted: false, autoCommit: true, transactionDepth: 1,
+      } });
+    vi.mocked(api.addAzureFirewallRule).mockResolvedValueOnce(undefined);
+    const transaction = store.executeTabTransactionAction('begin');
+    await Promise.resolve();
+    const dialog = useDialogStore.getState().active;
+    expect(dialog?.kind).toBe('confirm');
+    if (dialog?.kind === 'confirm') dialog.resolve(true);
+    useDialogStore.getState().close();
+    await transaction;
+
+    expect(api.addAzureFirewallRule).toHaveBeenCalledWith('tx-ticket');
+    expect(vi.mocked(api.sessionTransaction).mock.calls.map(([id]) => id)).toEqual([sessionId, sessionId]);
+    expect(useWorkspaceStore.getState().tabs[0].sessionStatus?.inTransaction).toBe(true);
   });
 
   it('preserves staged changes across result-set tabs and blocks staging while executing', () => {

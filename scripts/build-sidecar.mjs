@@ -37,7 +37,8 @@ execFileSync(
     '--self-contained',
     'true',
     '-p:PublishSingleFile=true',
-    '-p:IncludeNativeLibrariesForSelfExtract=true',
+    // DacFx reads file version metadata from Assembly.Location during BACPAC export.
+    '-p:IncludeAllContentForSelfExtract=true',
     '-p:DebugType=none',
     '-o',
     publishDir,

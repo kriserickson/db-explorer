@@ -130,13 +130,15 @@ export function AppDialogHost() {
               </>
             ) : (
               <>
-                <button
-                  type="button"
-                  onClick={handleCancel}
-                  className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
-                >
-                  {active.options.cancelLabel ?? 'Cancel'}
-                </button>
+                {active.options.cancelLabel !== null && (
+                  <button
+                    type="button"
+                    onClick={handleCancel}
+                    className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                  >
+                    {active.options.cancelLabel ?? 'Cancel'}
+                  </button>
+                )}
                 <button
                   type="submit"
                   autoFocus={active.kind === 'confirm'}
