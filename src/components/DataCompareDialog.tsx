@@ -9,7 +9,7 @@ import { DatabaseActionDialog, actionButton, secondaryButton } from './DatabaseA
 import type { DatabaseTreeTarget } from './DatabaseTreeMenu';
 import { FlatSelect } from './FlatSelect';
 
-type DiffFilter = 'all' | 'missing-in-target' | 'different' | 'only-in-target' | 'sql';
+type DiffFilter = 'all' | 'missing-in-target' | 'different' | 'only-in-target' | 'inconclusive' | 'sql';
 
 function tableKey(obj: Pick<SchemaTableInfo, 'schema' | 'name'>): string {
   return `${obj.schema}::${obj.name}`;
@@ -381,12 +381,17 @@ export function DataCompareDialog({ source, close }: { source: DatabaseTreeTarge
             <span className="rounded bg-rose-500/15 px-2 py-0.5 text-rose-300">
               {result.onlyInTargetCount} only in target
             </span>
+            {result.inconclusiveRowCount > 0 && (
+              <span className="rounded bg-zinc-700/60 px-2 py-0.5 text-zinc-200">
+                {result.inconclusiveRowCount} inconclusive
+              </span>
+            )}
             {(result.sourceTruncated || result.targetTruncated) && (
-              <span className="text-amber-300">· Row limit reached (showing first slice)</span>
+              <span className="text-amber-300">· Row limit reached (unmatched rows on the truncated side are inconclusive)</span>
             )}
             {(result.duplicateSourceKeys > 0 || result.duplicateTargetKeys > 0) && (
               <span className="text-amber-300">
-                · Duplicate match keys skipped ({result.duplicateSourceKeys} source / {result.duplicateTargetKeys} target)
+                · Duplicate match keys detected ({result.duplicateSourceKeys} source / {result.duplicateTargetKeys} target) — Sync SQL blocked
               </span>
             )}
           </div>
@@ -405,6 +410,9 @@ export function DataCompareDialog({ source, close }: { source: DatabaseTreeTarge
                 ['missing-in-target', `Missing (${result.missingInTargetCount})`],
                 ['different', `Changed (${result.differentRowCount})`],
                 ['only-in-target', `Only in target (${result.onlyInTargetCount})`],
+                ...(result.inconclusiveRowCount > 0
+                  ? ([['inconclusive', `Inconclusive (${result.inconclusiveRowCount})`]] as const)
+                  : []),
                 ['sql', 'Sync SQL'],
               ] as const
             ).map(([key, label]) => (
@@ -460,7 +468,9 @@ export function DataCompareDialog({ source, close }: { source: DatabaseTreeTarge
                         ? { text: 'Missing', cls: 'bg-sky-500/15 text-sky-300' }
                         : diff.kind === 'only-in-target'
                           ? { text: 'Target only', cls: 'bg-rose-500/15 text-rose-300' }
-                          : { text: 'Changed', cls: 'bg-amber-500/15 text-amber-300' };
+                          : diff.kind === 'inconclusive'
+                            ? { text: 'Inconclusive', cls: 'bg-zinc-700/60 text-zinc-200' }
+                            : { text: 'Changed', cls: 'bg-amber-500/15 text-amber-300' };
                     return (
                       <tr key={idx} className="border-b border-zinc-900 hover:bg-zinc-900/50">
                         <td className="border-r border-zinc-800 px-2 py-1">
@@ -482,7 +492,7 @@ export function DataCompareDialog({ source, close }: { source: DatabaseTreeTarge
                             );
                           }
                           const val =
-                            diff.kind === 'only-in-target'
+                            diff.kind === 'only-in-target' || (diff.kind === 'inconclusive' && !diff.sourceValues)
                               ? diff.targetValues?.[col]
                               : diff.sourceValues?.[col];
                           return (

@@ -146,7 +146,7 @@ export interface DataCompareRequest {
 }
 
 export interface DataRowDiff {
-  kind: 'missing-in-target' | 'only-in-target' | 'different';
+  kind: 'missing-in-target' | 'only-in-target' | 'different' | 'inconclusive';
   keyValues: Record<string, unknown>;
   sourceValues?: Record<string, unknown> | null;
   targetValues?: Record<string, unknown> | null;
@@ -164,6 +164,7 @@ export interface DataCompareResponse {
   missingInTargetCount: number;
   onlyInTargetCount: number;
   differentRowCount: number;
+  inconclusiveRowCount: number;
   duplicateSourceKeys: number;
   duplicateTargetKeys: number;
   sourceTruncated: boolean;
@@ -263,6 +264,7 @@ export interface ResultFilter {
   column: string;
   operator: 'equals' | 'contains' | 'is-null' | 'is-not-null';
   value?: string;
+  valueType?: 'number' | 'text';
 }
 
 export interface PlanNode {

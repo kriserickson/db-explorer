@@ -119,4 +119,57 @@ describe('sqlCompletionProvider.getForeignKeyJoinSuggestions', () => {
     const composite = getForeignKeyJoinSuggestions('SELECT * FROM invoices i JOIN accounts a ON ', tables, 'Sqlite');
     expect(composite.map((i) => i.insertText)).toContain('i.region = a.region AND i.acct_code = a.code');
   });
+
+  it('scopes FK suggestions to the current statement and ignores comments and string literals', () => {
+    const multiStmt = getForeignKeyJoinSuggestions(
+      'SELECT * FROM orders o;\nSELECT * FROM accounts a JOIN ',
+      tables,
+      'Sqlite'
+    );
+    expect(multiStmt.map((i) => i.insertText)).not.toContain('customers ON o.customer_id = customers.id');
+    expect(multiStmt.map((i) => i.insertText)).toContain('invoices ON invoices.region = a.region AND invoices.acct_code = a.code');
+
+    const withCommentAndString = getForeignKeyJoinSuggestions(
+      "-- FROM orders o\nSELECT 'FROM orders o' FROM accounts a JOIN ",
+      tables,
+      'Sqlite'
+    );
+    expect(withCommentAndString.map((i) => i.insertText)).not.toContain('customers ON o.customer_id = customers.id');
+  });
+
+  it('quotes mixed-case PostgreSQL identifiers while preserving alias spelling', () => {
+    const pgTables: SchemaTableInfo[] = [
+      {
+        schema: 'public',
+        name: 'Customer',
+        objectType: 'TABLE',
+        columns: [{ name: 'Id', dataType: 'integer', isNullable: false, isPrimaryKey: true, isAutoIncrement: true }],
+        foreignKeys: [],
+      },
+      {
+        schema: 'public',
+        name: 'orders',
+        objectType: 'TABLE',
+        columns: [
+          { name: 'id', dataType: 'integer', isNullable: false, isPrimaryKey: true, isAutoIncrement: true },
+          { name: 'customer_id', dataType: 'integer', isNullable: false, isPrimaryKey: false, isAutoIncrement: false },
+        ],
+        foreignKeys: [
+          {
+            name: 'fk_orders_customer',
+            columnName: 'customer_id',
+            referencedSchema: 'public',
+            referencedTable: 'Customer',
+            referencedColumn: 'Id',
+          },
+        ],
+      },
+    ];
+
+    const afterJoin = getForeignKeyJoinSuggestions('SELECT * FROM orders o JOIN ', pgTables, 'Postgres');
+    expect(afterJoin.map((i) => i.insertText)).toContain('"Customer" ON o.customer_id = "Customer"."Id"');
+
+    const afterOn = getForeignKeyJoinSuggestions('SELECT * FROM orders o JOIN "Customer" c ON ', pgTables, 'Postgres');
+    expect(afterOn.map((i) => i.insertText)).toContain('o.customer_id = c."Id"');
+  });
 });

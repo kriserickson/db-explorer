@@ -195,6 +195,7 @@ test('opens estimated plans, the ER diagram, and the session monitor', async ({ 
   await expect(page.getByRole('button', { name: 'Filters', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Explain', exact: true }).click();
   const plan = page.getByRole('region', { name: 'Explain Plan' });
+  await expect(plan.getByLabel('Plan database origin')).toContainText(connection.name);
   await expect(plan.getByLabel('Plan operators')).toContainText(/SCAN|SEARCH/);
   await plan.getByRole('button', { name: 'Raw plan', exact: true }).click();
   await expect(plan.getByLabel('Raw query plan')).toContainText(/SCAN|SEARCH/);

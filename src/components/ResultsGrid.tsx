@@ -553,19 +553,25 @@ export function ResultsGrid() {
     if (!currentSet) return;
     const items: MenuItem[] = [];
 
-    // 1. Related Rows (outgoing parent + incoming child FKs for clicked cell, then remaining row-level FKs)
+    // 1. Related Rows: links on the clicked cell first, then unambiguous row-level links from other columns
     const collectedLinks: ForeignKeyLink[] = [];
     const seenLinkIds = new Set<string>();
     const pushLink = (link: ForeignKeyLink) => {
-      const id = `${link.direction}:${link.name}:${link.schema}.${link.table}`;
+      const id = `${link.direction}:${link.name}:${link.schema}.${link.table}:${link.pairs.map((p) => p.ordinal).join(',')}`;
       if (seenLinkIds.has(id)) return;
       seenLinkIds.add(id);
       collectedLinks.push(link);
     };
-    for (const link of relatedLinks?.get(col.ordinal) ?? []) pushLink(link);
+    const cellLinks = relatedLinks?.get(col.ordinal) ?? [];
+    for (const link of cellLinks) pushLink(link);
     if (relatedLinks) {
+      const cellLinkKeys = new Set(cellLinks.map((l) => `${l.direction}:${l.name}:${l.schema}.${l.table}`));
       for (const links of relatedLinks.values()) {
-        for (const link of links) pushLink(link);
+        for (const link of links) {
+          if (!link.unambiguousInRow) continue;
+          if (cellLinkKeys.has(`${link.direction}:${link.name}:${link.schema}.${link.table}`)) continue;
+          pushLink(link);
+        }
       }
     }
 
@@ -635,6 +641,23 @@ export function ResultsGrid() {
       });
     }
   };
+
+  const explainOrigin = useMemo(() => {
+    if (!explainPlan) return { label: null as string | null, differs: false };
+    const conn =
+      projects
+        .find((p) => p.id === activeProjectId)
+        ?.connections.find((c) => c.id === explainPlan.connectionId) ?? null;
+    const baseName = conn?.name ?? explainPlan.connectionId;
+    const effectiveDb = explainPlan.database ?? conn?.database ?? null;
+    const label = effectiveDb ? `${baseName} / ${effectiveDb}` : baseName;
+    const differs = Boolean(
+      activeTab &&
+      (explainPlan.connectionId !== activeTab.connectionId ||
+        (explainPlan.database ?? null) !== (activeTab.database ?? null))
+    );
+    return { label, differs };
+  }, [explainPlan, projects, activeProjectId, activeTab]);
 
   const targetDiffersFromDropdown =
     resultTarget &&
@@ -796,6 +819,8 @@ export function ResultsGrid() {
       {bottomView === 'plan' ? (
         <QueryPlanPanel
           explainPlan={explainPlan}
+          originLabel={explainOrigin.label}
+          targetDiffersFromEditor={explainOrigin.differs}
           onRerun={(sql) => void explainActiveStatement(sql)}
           onClear={clearActiveExplainPlan}
         />

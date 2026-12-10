@@ -3,7 +3,8 @@ import type * as monacoNs from 'monaco-editor';
 import type { DatabaseKind, DatabaseSchemaResponse, SchemaTableInfo } from '../api/types';
 import { schemaCacheKey, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { SQL_DIALECT_LANGUAGE_IDS } from './sqlDialectLanguages';
-import { formatQualifiedObject } from './sqlFormatting';
+import { formatQualifiedObject, quoteIdentifier } from './sqlFormatting';
+import { parseSqlStatements } from './sqlStatements';
 
 const COMMON_KEYWORDS = [
   'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'AS',
@@ -89,6 +90,171 @@ function indexSchemaTables(tables: SchemaTableInfo[]) {
   return { byQualified, byUnqualified };
 }
 
+function needsIdentifierQuoting(ident: string, kind: DatabaseKind): boolean {
+  if (!ident) return false;
+  if (kind === 'Postgres') {
+    return !/^[a-z_][a-z0-9_$]*$/.test(ident);
+  }
+  if (kind === 'Firebird') {
+    return !/^[A-Z_][A-Z0-9_$]*$/.test(ident);
+  }
+  return !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ident);
+}
+
+function formatCompletionIdentifier(ident: string, kind: DatabaseKind): string {
+  return needsIdentifierQuoting(ident, kind) ? quoteIdentifier(kind, ident) : ident;
+}
+
+function stripSqlCommentsAndStrings(
+  sql: string,
+  kind: DatabaseKind
+): { cleaned: string; insideCommentOrString: boolean } {
+  const n = sql.length;
+  let out = '';
+  let i = 0;
+  const allowNestedBlock = kind === 'Postgres' || kind === 'SqlServer' || kind === 'Firebird';
+  const allowBackslash = kind === 'MySql';
+
+  while (i < n) {
+    const ch = sql[i];
+    const next = i + 1 < n ? sql[i + 1] : '';
+
+    // Line comment: --
+    if (ch === '-' && next === '-') {
+      i += 2;
+      out += '  ';
+      while (i < n && sql[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      if (i >= n) return { cleaned: out, insideCommentOrString: true };
+      continue;
+    }
+
+    // MySQL # line comment
+    if (kind === 'MySql' && ch === '#') {
+      i++;
+      out += ' ';
+      while (i < n && sql[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      if (i >= n) return { cleaned: out, insideCommentOrString: true };
+      continue;
+    }
+
+    // Block comment: /* ... */
+    if (ch === '/' && next === '*') {
+      let depth = 1;
+      i += 2;
+      out += '  ';
+      while (i < n && depth > 0) {
+        if (allowNestedBlock && sql[i] === '/' && i + 1 < n && sql[i + 1] === '*') {
+          depth++;
+          out += '  ';
+          i += 2;
+        } else if (sql[i] === '*' && i + 1 < n && sql[i + 1] === '/') {
+          depth--;
+          out += '  ';
+          i += 2;
+        } else {
+          out += sql[i] === '\n' ? '\n' : ' ';
+          i++;
+        }
+      }
+      if (depth > 0) return { cleaned: out, insideCommentOrString: true };
+      continue;
+    }
+
+    // Single-quoted string literal
+    if (ch === "'") {
+      i++;
+      out += ' ';
+      let closed = false;
+      while (i < n) {
+        if (allowBackslash && sql[i] === '\\' && i + 1 < n) {
+          out += '  ';
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          if (i + 1 < n && sql[i + 1] === "'") {
+            out += '  ';
+            i += 2;
+            continue;
+          }
+          out += ' ';
+          i++;
+          closed = true;
+          break;
+        }
+        out += sql[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (!closed) return { cleaned: out, insideCommentOrString: true };
+      continue;
+    }
+
+    // PostgreSQL dollar-quoted string literal ($tag$...$tag$)
+    if (kind === 'Postgres' && ch === '$') {
+      const tagMatch = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const endIdx = sql.indexOf(tag, i + tag.length);
+        if (endIdx < 0) {
+          return { cleaned: out + ' '.repeat(n - i), insideCommentOrString: true };
+        }
+        const sliceLen = endIdx + tag.length - i;
+        out += sql.slice(i, i + sliceLen).replace(/[^\n]/g, ' ');
+        i += sliceLen;
+        continue;
+      }
+    }
+
+    // Preserve quoted identifiers intact
+    if (ch === '"' || (ch === '`' && (kind === 'MySql' || kind === 'Sqlite')) || (ch === '[' && (kind === 'SqlServer' || kind === 'Sqlite'))) {
+      const closeCh = ch === '[' ? ']' : ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        out += sql[i];
+        if (sql[i] === closeCh) {
+          if (i + 1 < n && sql[i + 1] === closeCh) {
+            out += sql[i + 1];
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return { cleaned: out, insideCommentOrString: false };
+}
+
+function getCurrentStatementPrefix(sqlBeforeCursor: string, kind: DatabaseKind): string {
+  const stmts = parseSqlStatements(sqlBeforeCursor, kind);
+  if (stmts.length === 0) return '';
+  const last = stmts[stmts.length - 1];
+  const tail = sqlBeforeCursor.slice(last.startOffset);
+  // If the last statement already terminated with a top-level semicolon before the cursor, cursor is in a new empty statement
+  if (/;\s*$/.test(last.sql.trimEnd()) && last.endOffset <= sqlBeforeCursor.length) {
+    // Check whether there is a trailing semicolon in the stripped statement tail
+    const { cleaned } = stripSqlCommentsAndStrings(tail, kind);
+    if (/;\s*$/.test(cleaned)) return '';
+  }
+  return tail;
+}
+
+const IDENT_TOKEN = `(?:"(?:""|[^"])*"|` + '`' + `(?:` + '``' + `|[^` + '`' + `])*` + '`' + `|\\[(?:\\]\\]|[^\\]])*\\]|[a-zA-Z_][\\w$]*)`;
+
 export function extractTableReferences(
   sql: string,
   tables: SchemaTableInfo[],
@@ -97,8 +263,10 @@ export function extractTableReferences(
   const { byQualified, byUnqualified } = indexSchemaTables(tables);
   const defaultSchema = defaultSchemaForKind(kind);
   const refs: TableReference[] = [];
-  const regex =
-    /\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:([\w"`[\]]+)\.)?([\w"`[\]]+)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
+  const regex = new RegExp(
+    `\\b(?:FROM|JOIN|UPDATE|INTO)\\s+(?:(${IDENT_TOKEN})\\.)?(${IDENT_TOKEN})(?:\\s+(?:AS\\s+)?(${IDENT_TOKEN}))?`,
+    'gi'
+  );
 
   let m: RegExpExecArray | null;
   while ((m = regex.exec(sql)) !== null) {
@@ -108,8 +276,11 @@ export function extractTableReferences(
     if (!tbl) continue;
 
     const rawAlias = m[3];
+    const unquotedAlias = rawAlias ? unquoteIdent(rawAlias).toLowerCase() : null;
     const qualifier =
-      rawAlias && !RESERVED_ALIAS_WORDS.has(rawAlias.toLowerCase()) ? rawAlias : tbl.name;
+      rawAlias && unquotedAlias && !RESERVED_ALIAS_WORDS.has(unquotedAlias)
+        ? rawAlias
+        : formatCompletionIdentifier(tbl.name, kind);
     refs.push({ table: tbl, qualifier });
   }
   return refs;
@@ -137,6 +308,11 @@ export function getForeignKeyJoinSuggestions(
   kind: DatabaseKind
 ): JoinSuggestion[] {
   if (!tables.length) return [];
+  const stmtPrefix = getCurrentStatementPrefix(sqlBeforeCursor, kind);
+  if (!stmtPrefix.trim()) return [];
+  const { cleaned, insideCommentOrString } = stripSqlCommentsAndStrings(stmtPrefix, kind);
+  if (insideCommentOrString) return [];
+
   const { byQualified, byUnqualified } = indexSchemaTables(tables);
   const defaultSchema = defaultSchemaForKind(kind);
 
@@ -151,17 +327,21 @@ export function getForeignKeyJoinSuggestions(
       isMultiSchemaDb &&
       Boolean(obj.schema) &&
       ((nameCounts.get(obj.name.toLowerCase()) ?? 0) > 1 || obj.schema.toLowerCase() !== defaultSchema);
+    const qualifiedInsert = formatQualifiedObject(kind, obj.schema, obj.name);
+    const tableInsert = formatCompletionIdentifier(obj.name, kind);
     return {
-      label: needsQualification ? `${obj.schema}.${obj.name}` : obj.name,
-      insert: needsQualification ? formatQualifiedObject(kind, obj.schema, obj.name) : obj.name,
+      label: needsQualification ? `${obj.schema}.${obj.name}` : tableInsert,
+      insert: needsQualification ? qualifiedInsert : tableInsert,
+      qualifier: tableInsert,
     };
   };
 
   // Case A: After `JOIN <table> [alias] ON ` -> suggest FK join condition(s)
-  const onMatch =
-    /\bJOIN\s+(?:([\w"`[\]]+)\.)?([\w"`[\]]+)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?\s+ON\s+[\w."`[\]]*$/i.exec(
-      sqlBeforeCursor
-    );
+  const onRegex = new RegExp(
+    `\\bJOIN\\s+(?:(${IDENT_TOKEN})\\.)?(${IDENT_TOKEN})(?:\\s+(?:AS\\s+)?(${IDENT_TOKEN}))?\\s+ON\\s+[\\w."` + '`' + `\\[\\]]*$`,
+    'i'
+  );
+  const onMatch = onRegex.exec(cleaned);
   if (onMatch) {
     const rawSchema = onMatch[1] ? unquoteIdent(onMatch[1]).toLowerCase() : null;
     const rawTable = unquoteIdent(onMatch[2]).toLowerCase();
@@ -169,9 +349,12 @@ export function getForeignKeyJoinSuggestions(
     if (!joined) return [];
 
     const rawAlias = onMatch[3];
+    const unquotedAlias = rawAlias ? unquoteIdent(rawAlias).toLowerCase() : null;
     const rightQualifier =
-      rawAlias && !RESERVED_ALIAS_WORDS.has(rawAlias.toLowerCase()) ? rawAlias : joined.name;
-    const priorSql = sqlBeforeCursor.slice(0, onMatch.index);
+      rawAlias && unquotedAlias && !RESERVED_ALIAS_WORDS.has(unquotedAlias)
+        ? rawAlias
+        : formatCompletionIdentifier(joined.name, kind);
+    const priorSql = cleaned.slice(0, onMatch.index);
     const priorRefs = extractTableReferences(priorSql, tables, kind);
 
     const suggestions: JoinSuggestion[] = [];
@@ -188,7 +371,10 @@ export function getForeignKeyJoinSuggestions(
         const first = keys[0];
         if (!sameTable(joined, first.referencedSchema, first.referencedTable)) continue;
         const cond = keys
-          .map((k) => `${ref.qualifier}.${k.columnName} = ${rightQualifier}.${k.referencedColumn}`)
+          .map(
+            (k) =>
+              `${ref.qualifier}.${formatCompletionIdentifier(k.columnName, kind)} = ${rightQualifier}.${formatCompletionIdentifier(k.referencedColumn, kind)}`
+          )
           .join(' AND ');
         addCondition(cond, first.name, `${ref.table.name} → ${joined.name}`);
       }
@@ -197,7 +383,10 @@ export function getForeignKeyJoinSuggestions(
         const first = keys[0];
         if (!sameTable(ref.table, first.referencedSchema, first.referencedTable)) continue;
         const cond = keys
-          .map((k) => `${rightQualifier}.${k.columnName} = ${ref.qualifier}.${k.referencedColumn}`)
+          .map(
+            (k) =>
+              `${rightQualifier}.${formatCompletionIdentifier(k.columnName, kind)} = ${ref.qualifier}.${formatCompletionIdentifier(k.referencedColumn, kind)}`
+          )
           .join(' AND ');
         addCondition(cond, first.name, `${joined.name} → ${ref.table.name}`);
       }
@@ -207,10 +396,10 @@ export function getForeignKeyJoinSuggestions(
 
   // Case B: After `JOIN ` (typing table name) -> suggest `<table> ON <cond>`
   const joinMatch = /\b(?:(?:INNER|LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?)?JOIN\s+[\w"`[\]]*$/i.exec(
-    sqlBeforeCursor
+    cleaned
   );
   if (joinMatch) {
-    const priorSql = sqlBeforeCursor.slice(0, joinMatch.index);
+    const priorSql = cleaned.slice(0, joinMatch.index);
     const priorRefs = extractTableReferences(priorSql, tables, kind);
     if (!priorRefs.length) return [];
 
@@ -242,8 +431,12 @@ export function getForeignKeyJoinSuggestions(
           defaultSchema
         );
         if (!target) continue;
+        const targetQualifier = formatTargetTable(target).qualifier;
         const cond = keys
-          .map((k) => `${ref.qualifier}.${k.columnName} = ${target.name}.${k.referencedColumn}`)
+          .map(
+            (k) =>
+              `${ref.qualifier}.${formatCompletionIdentifier(k.columnName, kind)} = ${targetQualifier}.${formatCompletionIdentifier(k.referencedColumn, kind)}`
+          )
           .join(' AND ');
         pushJoin(target, cond, first.name);
       }
@@ -253,8 +446,12 @@ export function getForeignKeyJoinSuggestions(
         for (const keys of groupForeignKeys(child)) {
           const first = keys[0];
           if (!sameTable(ref.table, first.referencedSchema, first.referencedTable)) continue;
+          const childQualifier = formatTargetTable(child).qualifier;
           const cond = keys
-            .map((k) => `${child.name}.${k.columnName} = ${ref.qualifier}.${k.referencedColumn}`)
+            .map(
+              (k) =>
+                `${childQualifier}.${formatCompletionIdentifier(k.columnName, kind)} = ${ref.qualifier}.${formatCompletionIdentifier(k.referencedColumn, kind)}`
+            )
             .join(' AND ');
           pushJoin(child, cond, first.name);
         }

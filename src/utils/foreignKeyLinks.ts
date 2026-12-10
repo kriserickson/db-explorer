@@ -6,12 +6,13 @@ export interface ForeignKeyLink {
   schema: string;
   table: string;
   pairs: { ordinal: number; sourceColumn: string; referencedColumn: string }[];
+  unambiguousInRow: boolean;
 }
 
 export function formatServerFilterValue(value: unknown, kind: DatabaseKind): string | null {
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return null;
   if (
-    (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) ||
+    (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) ||
     (typeof value === 'string' && value.length > 2048)
   ) {
     return null;
@@ -33,7 +34,9 @@ export function cellToServerFilter(
   }
   const text = formatServerFilterValue(value, kind);
   if (text === null) return null;
-  return { column: column.name, operator: 'equals', value: text };
+  return typeof value === 'number'
+    ? { column: column.name, operator: 'equals', value: text, valueType: 'number' }
+    : { column: column.name, operator: 'equals', value: text };
 }
 
 function sameIdent(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -56,6 +59,10 @@ function resolveTable(
   return ci.length === 1 ? ci[0] : undefined;
 }
 
+function linkIdentity(link: Pick<ForeignKeyLink, 'direction' | 'name' | 'schema' | 'table'>): string {
+  return `${link.direction}:${link.name}:${link.schema}.${link.table}`;
+}
+
 export function foreignKeyLinks(
   columns: ResultColumnInfo[],
   tables: SchemaTableInfo[],
@@ -70,8 +77,12 @@ export function foreignKeyLinks(
   const byOrdinal = new Map<number, ForeignKeyLink[]>();
   const addLink = (ordinal: number, link: ForeignKeyLink) => {
     const links = byOrdinal.get(ordinal) ?? [];
-    const dedupeKey = `${link.direction}:${link.name}:${link.schema}.${link.table}`;
-    if (!links.some((existing) => `${existing.direction}:${existing.name}:${existing.schema}.${existing.table}` === dedupeKey)) {
+    const dedupeKey = `${linkIdentity(link)}:${link.pairs.map((p) => p.ordinal).join(',')}`;
+    if (
+      !links.some(
+        (existing) => `${linkIdentity(existing)}:${existing.pairs.map((p) => p.ordinal).join(',')}` === dedupeKey
+      )
+    ) {
       links.push(link);
       byOrdinal.set(ordinal, links);
     }
@@ -87,16 +98,40 @@ export function foreignKeyLinks(
     }
     for (const keys of groups.values()) {
       if (!keys.some((key) => sameIdent(key.columnName, item.name))) continue;
+      if (keys.length > 8) continue;
+
+      if (keys.length === 1) {
+        if (/binary|blob|bytea/i.test(item.column.dataTypeName)) continue;
+        const key = keys[0];
+        const matchingProjections = projected.filter(
+          (col) => col.source === item.source && sameIdent(col.name, key.columnName)
+        );
+        addLink(item.column.ordinal, {
+          name: key.name,
+          direction: 'outgoing',
+          schema: key.referencedSchema,
+          table: key.referencedTable,
+          pairs: [{ ordinal: item.column.ordinal, sourceColumn: item.name, referencedColumn: key.referencedColumn }],
+          unambiguousInRow: matchingProjections.length === 1,
+        });
+        continue;
+      }
+
+      // Composite FK: require every constituent column to have a single unambiguous projection from this source table
       const pairs = keys.map((key) => {
-        const local = projected.find((col) => col.source === item.source && sameIdent(col.name, key.columnName));
-        if (!local || /binary|blob|bytea/i.test(local.column.dataTypeName)) return null;
+        const matches = projected.filter(
+          (col) => col.source === item.source && sameIdent(col.name, key.columnName)
+        );
+        if (matches.length !== 1) return null;
+        const local = matches[0];
+        if (/binary|blob|bytea/i.test(local.column.dataTypeName)) return null;
         return {
           ordinal: local.column.ordinal,
           sourceColumn: local.name,
           referencedColumn: key.referencedColumn,
         };
       });
-      if (pairs.some((part) => part === null) || pairs.length > 8) continue;
+      if (pairs.some((part) => part === null)) continue;
       const key = keys[0];
       addLink(item.column.ordinal, {
         name: key.name,
@@ -104,6 +139,7 @@ export function foreignKeyLinks(
         schema: key.referencedSchema,
         table: key.referencedTable,
         pairs: pairs.filter((part): part is NonNullable<typeof part> => part !== null),
+        unambiguousInRow: true,
       });
     }
   }
@@ -118,6 +154,7 @@ export function foreignKeyLinks(
       groups.set(identity, [...(groups.get(identity) ?? []), key]);
     }
     for (const keys of groups.values()) {
+      if (keys.length > 8) continue;
       const first = keys[0];
       const matchedSource = Array.from(distinctSources).find(
         (source) =>
@@ -126,18 +163,43 @@ export function foreignKeyLinks(
       );
       if (!matchedSource) continue;
 
+      if (keys.length === 1) {
+        // Bind to EVERY matching projected column using that projection's own ordinal (supports self-joins!)
+        const matches = projected.filter(
+          (col) =>
+            col.source === matchedSource &&
+            sameIdent(col.name, first.referencedColumn) &&
+            !/binary|blob|bytea/i.test(col.column.dataTypeName)
+        );
+        const unambiguous = matches.length === 1;
+        for (const local of matches) {
+          addLink(local.column.ordinal, {
+            name: first.name,
+            direction: 'incoming',
+            schema: childTable.schema,
+            table: childTable.name,
+            pairs: [{ ordinal: local.column.ordinal, sourceColumn: local.name, referencedColumn: first.columnName }],
+            unambiguousInRow: unambiguous,
+          });
+        }
+        continue;
+      }
+
+      // Composite incoming FK: suppress when any referenced column has multiple ambiguous projections
       const pairs = keys.map((key) => {
-        const local = projected.find(
+        const matches = projected.filter(
           (col) => col.source === matchedSource && sameIdent(col.name, key.referencedColumn)
         );
-        if (!local || /binary|blob|bytea/i.test(local.column.dataTypeName)) return null;
+        if (matches.length !== 1) return null;
+        const local = matches[0];
+        if (/binary|blob|bytea/i.test(local.column.dataTypeName)) return null;
         return {
           ordinal: local.column.ordinal,
           sourceColumn: local.name,
           referencedColumn: key.columnName,
         };
       });
-      if (pairs.some((part) => part === null) || pairs.length > 8) continue;
+      if (pairs.some((part) => part === null)) continue;
       const validPairs = pairs.filter((part): part is NonNullable<typeof part> => part !== null);
       const link: ForeignKeyLink = {
         name: first.name,
@@ -145,6 +207,7 @@ export function foreignKeyLinks(
         schema: childTable.schema,
         table: childTable.name,
         pairs: validPairs,
+        unambiguousInRow: true,
       };
       for (const pair of validPairs) {
         addLink(pair.ordinal, link);
@@ -162,9 +225,14 @@ export function relatedRowFilters(
 ): ResultFilter[] | null {
   const filters: ResultFilter[] = [];
   for (const pair of link.pairs) {
-    const text = formatServerFilterValue(row[pair.ordinal], kind);
+    const raw = row[pair.ordinal];
+    const text = formatServerFilterValue(raw, kind);
     if (text === null) return null;
-    filters.push({ column: pair.referencedColumn, operator: 'equals', value: text });
+    filters.push(
+      typeof raw === 'number'
+        ? { column: pair.referencedColumn, operator: 'equals', value: text, valueType: 'number' }
+        : { column: pair.referencedColumn, operator: 'equals', value: text }
+    );
   }
   return filters;
 }

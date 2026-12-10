@@ -17,7 +17,7 @@ public sealed record DataCompareRequest(
 );
 
 public sealed record DataRowDiff(
-    string Kind, // "missing-in-target" | "only-in-target" | "different"
+    string Kind, // "missing-in-target" | "only-in-target" | "different" | "inconclusive"
     Dictionary<string, object?> KeyValues,
     Dictionary<string, object?>? SourceValues,
     Dictionary<string, object?>? TargetValues,
@@ -35,6 +35,7 @@ public sealed record DataCompareResponse(
     int MissingInTargetCount,
     int OnlyInTargetCount,
     int DifferentRowCount,
+    int InconclusiveRowCount,
     int DuplicateSourceKeys,
     int DuplicateTargetKeys,
     bool SourceTruncated,
@@ -59,8 +60,17 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
     );
 
     private sealed record RowSnapshot(
-        Dictionary<string, object?> Values,
-        Dictionary<string, object?> KeyValues
+        Dictionary<string, object?> RawValues,
+        Dictionary<string, object?> DisplayValues,
+        Dictionary<string, object?> RawKeyValues,
+        Dictionary<string, object?> DisplayKeyValues
+    );
+
+    private sealed record InternalDiff(
+        string Kind,
+        RowSnapshot? Source,
+        RowSnapshot? Target,
+        List<string> ChangedColumns
     );
 
     public async Task<DataCompareResponse> CompareAsync(string projectId, DataCompareRequest request, CancellationToken ct)
@@ -105,11 +115,12 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
             await ReadRowsAsync(project, targetConfig, targetMeta, request.Target.Database, selectedPairs, keyPairs, isSource: false, maxRows, ct);
 
         var allKeys = sourceRows.Keys.Union(targetRows.Keys, StringComparer.Ordinal).OrderBy(k => k, StringComparer.Ordinal);
-        var differences = new List<DataRowDiff>();
+        var internalDiffs = new List<InternalDiff>();
         var matching = 0;
         var missingInTarget = 0;
         var onlyInTarget = 0;
         var different = 0;
+        var inconclusive = 0;
 
         foreach (var canonicalKey in allKeys)
         {
@@ -118,23 +129,41 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
 
             if (inSource && !inTarget)
             {
-                missingInTarget++;
-                if (differences.Count < MaxReturnedDiffs)
-                    differences.Add(new("missing-in-target", srcRow!.KeyValues, srcRow.Values, null, []));
+                if (targetTruncated)
+                {
+                    inconclusive++;
+                    if (internalDiffs.Count < MaxReturnedDiffs)
+                        internalDiffs.Add(new("inconclusive", srcRow, null, []));
+                }
+                else
+                {
+                    missingInTarget++;
+                    if (internalDiffs.Count < MaxReturnedDiffs)
+                        internalDiffs.Add(new("missing-in-target", srcRow, null, []));
+                }
                 continue;
             }
             if (!inSource && inTarget)
             {
-                onlyInTarget++;
-                if (differences.Count < MaxReturnedDiffs)
-                    differences.Add(new("only-in-target", tgtRow!.KeyValues, null, tgtRow.Values, []));
+                if (sourceTruncated)
+                {
+                    inconclusive++;
+                    if (internalDiffs.Count < MaxReturnedDiffs)
+                        internalDiffs.Add(new("inconclusive", null, tgtRow, []));
+                }
+                else
+                {
+                    onlyInTarget++;
+                    if (internalDiffs.Count < MaxReturnedDiffs)
+                        internalDiffs.Add(new("only-in-target", null, tgtRow, []));
+                }
                 continue;
             }
 
             var changedCols = new List<string>();
             foreach (var col in comparePairs)
             {
-                if (!ValuesEqual(srcRow!.Values[col.DisplayName], tgtRow!.Values[col.DisplayName]))
+                if (!ValuesEqual(srcRow!.RawValues[col.DisplayName], tgtRow!.RawValues[col.DisplayName]))
                     changedCols.Add(col.DisplayName);
             }
 
@@ -145,21 +174,31 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
             else
             {
                 different++;
-                if (differences.Count < MaxReturnedDiffs)
-                    differences.Add(new("different", srcRow!.KeyValues, srcRow.Values, tgtRow!.Values, changedCols));
+                if (internalDiffs.Count < MaxReturnedDiffs)
+                    internalDiffs.Add(new("different", srcRow, tgtRow, changedCols));
             }
         }
 
+        var hasDuplicates = sourceDupes > 0 || targetDupes > 0;
         var (syncSql, hasExecutableSql) = BuildSyncSql(
             targetMeta,
             selectedPairs,
             keyPairs,
-            differences,
+            internalDiffs,
             missingInTarget,
             different,
             onlyInTarget,
+            inconclusive,
             sourceTruncated || targetTruncated,
-            sourceDupes > 0 || targetDupes > 0);
+            hasDuplicates);
+
+        var publicDiffs = internalDiffs.Select(d => new DataRowDiff(
+            Kind: d.Kind,
+            KeyValues: (d.Source ?? d.Target)!.DisplayKeyValues,
+            SourceValues: d.Source?.DisplayValues,
+            TargetValues: d.Target?.DisplayValues,
+            ChangedColumns: d.ChangedColumns
+        )).ToList();
 
         return new DataCompareResponse(
             KeyColumns: keyPairs.Select(p => p.DisplayName).ToList(),
@@ -172,11 +211,12 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
             MissingInTargetCount: missingInTarget,
             OnlyInTargetCount: onlyInTarget,
             DifferentRowCount: different,
+            InconclusiveRowCount: inconclusive,
             DuplicateSourceKeys: sourceDupes,
             DuplicateTargetKeys: targetDupes,
             SourceTruncated: sourceTruncated,
             TargetTruncated: targetTruncated,
-            Differences: differences,
+            Differences: publicDiffs,
             SyncSql: syncSql,
             HasExecutableSql: hasExecutableSql
         );
@@ -245,23 +285,35 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
                 if (totalRead >= maxRows)
                 {
                     truncated = true;
+                    var boundaryKeys = new Dictionary<string, object?>(StringComparer.Ordinal);
+                    for (var i = 0; i < keyPairs.Count; i++)
+                        boundaryKeys[keyPairs[i].DisplayName] = NormalizeRawValue(reader.IsDBNull(i) ? null : reader.GetValue(i));
+                    if (rows.ContainsKey(BuildCanonicalKey(keyPairs, boundaryKeys)))
+                        duplicates++;
                     break;
                 }
                 totalRead++;
 
-                var values = new Dictionary<string, object?>(StringComparer.Ordinal);
-                var keyValues = new Dictionary<string, object?>(StringComparer.Ordinal);
+                var rawValues = new Dictionary<string, object?>(StringComparer.Ordinal);
+                var displayValues = new Dictionary<string, object?>(StringComparer.Ordinal);
+                var rawKeyValues = new Dictionary<string, object?>(StringComparer.Ordinal);
+                var displayKeyValues = new Dictionary<string, object?>(StringComparer.Ordinal);
                 for (var i = 0; i < selectedPairs.Count; i++)
                 {
-                    var normalized = NormalizeValue(reader.IsDBNull(i) ? null : reader.GetValue(i));
+                    var raw = NormalizeRawValue(reader.IsDBNull(i) ? null : reader.GetValue(i));
+                    var display = ToDisplayValue(raw);
                     var displayName = selectedPairs[i].DisplayName;
-                    values[displayName] = normalized;
+                    rawValues[displayName] = raw;
+                    displayValues[displayName] = display;
                     if (i < keyPairs.Count)
-                        keyValues[displayName] = normalized;
+                    {
+                        rawKeyValues[displayName] = raw;
+                        displayKeyValues[displayName] = display;
+                    }
                 }
 
-                var canonicalKey = BuildCanonicalKey(keyPairs, keyValues);
-                if (!rows.TryAdd(canonicalKey, new RowSnapshot(values, keyValues)))
+                var canonicalKey = BuildCanonicalKey(keyPairs, rawKeyValues);
+                if (!rows.TryAdd(canonicalKey, new RowSnapshot(rawValues, displayValues, rawKeyValues, displayKeyValues)))
                 {
                     duplicates++;
                 }
@@ -371,17 +423,29 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
                 (string.IsNullOrEmpty(schema) || string.Equals(o.Schema, schema, StringComparison.OrdinalIgnoreCase)));
     }
 
-    private static object? NormalizeValue(object? raw)
+    private static object? NormalizeRawValue(object? raw)
     {
         return raw switch
         {
             null or DBNull => null,
-            byte[] bytes => "0x" + Convert.ToHexString(bytes),
+            byte[] bytes => bytes,
             DateTime dt => dt.ToString("O", CultureInfo.InvariantCulture),
             DateTimeOffset dto => dto.ToString("O", CultureInfo.InvariantCulture),
             DateOnly d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             TimeOnly t => t.ToString("HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture),
             Guid g => g.ToString(),
+            _ => raw
+        };
+    }
+
+    private static object? ToDisplayValue(object? raw)
+    {
+        return raw switch
+        {
+            null => null,
+            byte[] bytes => "0x" + Convert.ToHexString(bytes),
+            double d when double.IsNaN(d) || double.IsInfinity(d) => d.ToString(CultureInfo.InvariantCulture),
+            float f when float.IsNaN(f) || float.IsInfinity(f) => f.ToString(CultureInfo.InvariantCulture),
             _ => raw
         };
     }
@@ -397,36 +461,92 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
                 sb.Append("N;");
                 continue;
             }
+            if (val is byte[] bytes)
+            {
+                var hex = Convert.ToHexString(bytes);
+                sb.Append('B').Append(hex.Length).Append(':').Append(hex).Append(';');
+                continue;
+            }
             var text = CanonicalScalar(val);
-            sb.Append("V").Append(text.Length).Append(':').Append(text).Append(';');
+            sb.Append('V').Append(text.Length).Append(':').Append(text).Append(';');
         }
         return sb.ToString();
     }
 
     private static string CanonicalScalar(object value)
     {
-        if (TryAsDecimal(value, out var dec))
+        if (TryAsExactDecimal(value, out var dec))
             return dec.ToString("G29", CultureInfo.InvariantCulture);
+        if (TryAsDouble(value, out var dbl))
+        {
+            if (dbl == 0.0) return "0";
+            if (TryDoubleToExactDecimal(dbl, out var exactDec))
+                return exactDec.ToString("G29", CultureInfo.InvariantCulture);
+            return dbl.ToString("R", CultureInfo.InvariantCulture);
+        }
         if (value is bool b)
             return b ? "true" : "false";
         return Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
     }
 
-    private static bool ValuesEqual(object? left, object? right)
+    internal static bool ValuesEqual(object? left, object? right)
     {
         if (left is null && right is null) return true;
         if (left is null || right is null) return false;
-        if (TryAsDecimal(left, out var lDec) && TryAsDecimal(right, out var rDec))
+
+        if (left is byte[] lb && right is byte[] rb)
+            return lb.AsSpan().SequenceEqual(rb);
+        if (left is byte[] || right is byte[])
+            return false;
+
+        if (TryAsExactDecimal(left, out var lDec) && TryAsExactDecimal(right, out var rDec))
             return lDec == rDec;
+
+        if (TryAsDouble(left, out var lDbl) && TryAsDouble(right, out var rDbl))
+        {
+            if (double.IsNaN(lDbl) && double.IsNaN(rDbl)) return true;
+            return lDbl == rDbl;
+        }
+
+        if (TryAsDouble(left, out var d1) && TryAsExactDecimal(right, out var m2))
+            return DoubleEqualsDecimal(d1, m2);
+        if (TryAsExactDecimal(left, out var m1) && TryAsDouble(right, out var d2))
+            return DoubleEqualsDecimal(d2, m1);
+
         if (left is bool lBool && right is bool rBool)
             return lBool == rBool;
+
         return string.Equals(
             Convert.ToString(left, CultureInfo.InvariantCulture),
             Convert.ToString(right, CultureInfo.InvariantCulture),
             StringComparison.Ordinal);
     }
 
-    private static bool TryAsDecimal(object value, out decimal result)
+    private static bool DoubleEqualsDecimal(double d, decimal m)
+    {
+        if (d == 0.0) return m == 0m;
+        return TryDoubleToExactDecimal(d, out var dm) && dm == m;
+    }
+
+    private static bool TryDoubleToExactDecimal(double d, out decimal result)
+    {
+        result = 0m;
+        if (!double.IsFinite(d)) return false;
+        if (d < (double)decimal.MinValue || d > (double)decimal.MaxValue) return false;
+        try
+        {
+            var candidate = (decimal)d;
+            if ((double)candidate != d) return false;
+            result = candidate;
+            return true;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryAsExactDecimal(object value, out decimal result)
     {
         switch (value)
         {
@@ -439,10 +559,18 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
             case long v: result = v; return true;
             case ulong v: result = v; return true;
             case decimal v: result = v; return true;
-            case float v when !float.IsNaN(v) && !float.IsInfinity(v):
-                try { result = Convert.ToDecimal(v); return true; } catch { result = 0; return false; }
-            case double v when !double.IsNaN(v) && !double.IsInfinity(v):
-                try { result = Convert.ToDecimal(v); return true; } catch { result = 0; return false; }
+            default:
+                result = 0;
+                return false;
+        }
+    }
+
+    private static bool TryAsDouble(object value, out double result)
+    {
+        switch (value)
+        {
+            case float v: result = v; return true;
+            case double v: result = v; return true;
             default:
                 result = 0;
                 return false;
@@ -453,10 +581,11 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
         LoadedTable targetMeta,
         List<ColumnPair> selectedPairs,
         List<ColumnPair> keyPairs,
-        List<DataRowDiff> differences,
+        List<InternalDiff> differences,
         int missingInTarget,
         int different,
         int onlyInTarget,
+        int inconclusive,
         bool truncated,
         bool hasDuplicates)
     {
@@ -473,43 +602,97 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
             "-- Missing rows generate INSERTs and changed rows generate UPDATEs. Target-only DELETEs stay commented out."
         };
         if (truncated)
-            lines.Add("-- NOTE: One or both tables exceeded the comparison row limit; only the loaded slice is shown.");
+        {
+            lines.Add("-- NOTE: One or both tables exceeded the comparison row limit; only confirmed matched rows are included.");
+            if (inconclusive > 0)
+                lines.Add($"-- {inconclusive} unmatched row(s) on the truncated slice were marked inconclusive and omitted from Sync SQL.");
+        }
         if (hasDuplicates)
-            lines.Add("-- WARNING: Duplicate match keys were detected; review WHERE clauses before running.");
+        {
+            lines.Add("-- BLOCKED: Duplicate match keys were detected on the selected key column(s).");
+            lines.Add("-- Executable sync SQL is suppressed because non-unique keys can match multiple target rows.");
+            lines.Add("-- Choose a unique key column set to generate executable INSERT/UPDATE statements.");
+            return (string.Join("\n", lines), false);
+        }
 
-        var executable = 0;
         var colList = string.Join(", ", selectedPairs.Select(p => provider.QuoteIdentifier(p.TargetColumn)));
+        var insertsExplicitIdentity = NeedsSqlServerIdentityInsert(provider.Kind, targetMeta.Table, selectedPairs.Select(p => p.TargetColumn));
+
+        var insertStatements = new List<string>();
+        var updateStatements = new List<string>();
+        var deleteComments = new List<string>();
 
         foreach (var diff in differences)
         {
-            if (diff.Kind == "missing-in-target" && diff.SourceValues is not null)
+            if (diff.Kind == "missing-in-target" && diff.Source is not null)
             {
-                var vals = string.Join(", ", selectedPairs.Select(p => FormatSqlLiteral(diff.SourceValues[p.DisplayName], provider.Kind)));
-                lines.Add($"INSERT INTO {qualified} ({colList}) VALUES ({vals});");
-                executable++;
+                var vals = string.Join(", ", selectedPairs.Select(p => FormatSqlLiteral(diff.Source.RawValues[p.DisplayName], provider.Kind)));
+                insertStatements.Add($"INSERT INTO {qualified} ({colList}) VALUES ({vals});");
             }
-            else if (diff.Kind == "different" && diff.SourceValues is not null && diff.ChangedColumns.Count > 0)
+            else if (diff.Kind == "different" && diff.Source is not null && diff.ChangedColumns.Count > 0)
             {
                 var sets = string.Join(", ", diff.ChangedColumns.Select(colName =>
                 {
                     var targetCol = pairByDisplay[colName].TargetColumn;
-                    return $"{provider.QuoteIdentifier(targetCol)} = {FormatSqlLiteral(diff.SourceValues[colName], provider.Kind)}";
+                    return $"{provider.QuoteIdentifier(targetCol)} = {FormatSqlLiteral(diff.Source.RawValues[colName], provider.Kind)}";
                 }));
-                var where = BuildKeyWhereClause(provider, keyPairs, diff.KeyValues);
-                lines.Add($"UPDATE {qualified} SET {sets} WHERE {where};");
-                executable++;
+                var where = BuildKeyWhereClause(provider, keyPairs, diff.Source.RawKeyValues);
+                updateStatements.Add($"UPDATE {qualified} SET {sets} WHERE {where};");
             }
-            else if (diff.Kind == "only-in-target")
+            else if (diff.Kind == "only-in-target" && diff.Target is not null)
             {
-                var where = BuildKeyWhereClause(provider, keyPairs, diff.KeyValues);
-                lines.Add($"-- DELETE FROM {qualified} WHERE {where};");
+                var where = BuildKeyWhereClause(provider, keyPairs, diff.Target.RawKeyValues);
+                deleteComments.Add($"-- DELETE FROM {qualified} WHERE {where};");
             }
         }
 
-        if (missingInTarget + different + onlyInTarget > differences.Count)
+        if (insertStatements.Count > 0)
+        {
+            if (insertsExplicitIdentity)
+            {
+                lines.Add("-- Target table contains an IDENTITY column; SET IDENTITY_INSERT requires ALTER permission on the target table.");
+                lines.Add($"SET IDENTITY_INSERT {qualified} ON;");
+            }
+            lines.AddRange(insertStatements);
+            if (insertsExplicitIdentity)
+            {
+                lines.Add($"SET IDENTITY_INSERT {qualified} OFF;");
+            }
+        }
+
+        lines.AddRange(updateStatements);
+        lines.AddRange(deleteComments);
+
+        if (missingInTarget + different + onlyInTarget + inconclusive > differences.Count)
             lines.Add($"-- Preview capped at {differences.Count} differing rows.");
 
+        var executable = insertStatements.Count + updateStatements.Count;
         return (string.Join("\n", lines), executable > 0);
+    }
+
+    internal static bool NeedsSqlServerIdentityInsert(
+        DatabaseKind kind,
+        SchemaTableInfo targetTable,
+        IEnumerable<string> insertedColumns)
+    {
+        if (kind != DatabaseKind.SqlServer) return false;
+        var autoInc = targetTable.Columns
+            .Where(c => c.IsAutoIncrement)
+            .Select(c => c.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return insertedColumns.Any(autoInc.Contains);
+    }
+
+    internal static string WrapSqlServerIdentityInsert(string qualifiedTable, IReadOnlyList<string> insertStatements)
+    {
+        var lines = new List<string>
+        {
+            "-- Target table contains an IDENTITY column; SET IDENTITY_INSERT requires ALTER permission on the target table.",
+            $"SET IDENTITY_INSERT {qualifiedTable} ON;"
+        };
+        lines.AddRange(insertStatements);
+        lines.Add($"SET IDENTITY_INSERT {qualifiedTable} OFF;");
+        return string.Join("\n", lines);
     }
 
     private static string BuildKeyWhereClause(
@@ -525,9 +708,19 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
         }));
     }
 
-    private static string FormatSqlLiteral(object? value, DatabaseKind kind)
+    internal static string FormatSqlLiteral(object? value, DatabaseKind kind)
     {
         if (value is null) return "NULL";
+        if (value is byte[] bytes)
+        {
+            var hex = Convert.ToHexString(bytes);
+            return kind switch
+            {
+                DatabaseKind.SqlServer => hex.Length == 0 ? "0x" : $"0x{hex}",
+                DatabaseKind.Postgres => $"decode('{hex}', 'hex')",
+                _ => $"X'{hex}'"
+            };
+        }
         if (value is bool b)
         {
             return kind switch
@@ -537,9 +730,19 @@ public sealed class DataCompareService(ProjectService projects, QueryExecutionSe
                 _ => b ? "1" : "0"
             };
         }
-        if (TryAsDecimal(value, out var dec))
+        if (TryAsExactDecimal(value, out var dec))
             return dec.ToString("G29", CultureInfo.InvariantCulture);
+        if (value is float f)
+            return float.IsFinite(f) ? f.ToString("R", CultureInfo.InvariantCulture) : $"'{f.ToString(CultureInfo.InvariantCulture)}'";
+        if (value is double d)
+            return double.IsFinite(d) ? d.ToString("R", CultureInfo.InvariantCulture) : $"'{d.ToString(CultureInfo.InvariantCulture)}'";
+
         var text = Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+        if (kind == DatabaseKind.MySql && (text.Contains('\\') || text.Contains('\0')))
+        {
+            var utf8Hex = Convert.ToHexString(Encoding.UTF8.GetBytes(text));
+            return $"CONVERT(X'{utf8Hex}' USING utf8mb4)";
+        }
         var escaped = text.Replace("'", "''");
         return kind == DatabaseKind.SqlServer ? $"N'{escaped}'" : $"'{escaped}'";
     }

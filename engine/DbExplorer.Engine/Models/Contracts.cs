@@ -233,7 +233,7 @@ public sealed record SessionTransactionResponse(
     string? Error = null
 );
 
-public sealed record ResultFilter(string Column, string Operator, string? Value = null);
+public sealed record ResultFilter(string Column, string Operator, string? Value = null, string? ValueType = null);
 
 public sealed record ExecuteQueryRequest(
     string ProjectId,

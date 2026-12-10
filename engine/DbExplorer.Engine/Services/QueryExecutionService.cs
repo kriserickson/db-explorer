@@ -532,7 +532,7 @@ public sealed partial class QueryExecutionService
                     var sqlToExecute = commandSql;
                     var batchMaxRows = Math.Clamp(req.MaxRows, 1, 50_000);
 
-                    var filterParameters = new List<(string Name, string Value)>();
+                    var filterParameters = new List<(string Name, object Value)>();
                     if (applyServerPaging && isSingleStatement)
                     {
                         var tieBreakers = ResolveStableOrderColumns(cmdStatements[0], cachedSchema, config.Kind);

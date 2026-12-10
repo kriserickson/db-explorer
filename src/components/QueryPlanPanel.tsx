@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Code2, ListTree, RefreshCw, X } from 'lucide-react';
+import { Code2, Database, ListTree, RefreshCw, X } from 'lucide-react';
 import type { PlanNode } from '../api/types';
 import type { TabExplainPlan } from '../store/useWorkspaceStore';
 
@@ -97,10 +97,14 @@ function PlanBranch({ node }: { node: PlanNode }) {
 
 export function QueryPlanPanel({
   explainPlan,
+  originLabel,
+  targetDiffersFromEditor = false,
   onRerun,
   onClear,
 }: {
   explainPlan: TabExplainPlan | null;
+  originLabel?: string | null;
+  targetDiffersFromEditor?: boolean;
   onRerun: (sql: string) => void;
   onClear: () => void;
 }) {
@@ -123,6 +127,24 @@ export function QueryPlanPanel({
     <section aria-label="Explain Plan" className="flex min-h-0 flex-1 flex-col text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {originLabel && (
+            <span
+              aria-label="Plan database origin"
+              title={
+                targetDiffersFromEditor
+                  ? `This plan was generated on ${originLabel}, which differs from the currently selected editor target. Click Refresh to re-explain on the active target.`
+                  : `Generated on ${originLabel}`
+              }
+              className={`flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                targetDiffersFromEditor
+                  ? 'border border-amber-500/40 bg-amber-500/15 text-amber-300'
+                  : 'bg-zinc-800 text-zinc-300'
+              }`}
+            >
+              <Database className="h-3 w-3 shrink-0" />
+              {targetDiffersFromEditor ? `Plan from: ${originLabel} (target changed)` : originLabel}
+            </span>
+          )}
           <span className="max-w-md truncate font-mono text-[11px] text-zinc-300" title={explainPlan.sql}>
             {explainPlan.sql}
           </span>
