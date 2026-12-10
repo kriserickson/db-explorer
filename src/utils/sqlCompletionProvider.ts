@@ -44,49 +44,244 @@ function defaultSchemaForKind(kind: DatabaseKind): string | null {
   }
 }
 
-export function extractAliases(
-  sql: string,
-  tables: SchemaTableInfo[],
-  kind: DatabaseKind
-): Map<string, SchemaTableInfo> {
+const RESERVED_ALIAS_WORDS = new Set([
+  'where', 'on', 'set', 'inner', 'left', 'right', 'full', 'cross', 'join',
+  'group', 'order', 'having', 'limit', 'union', 'values', 'select', 'outer',
+]);
+
+export interface TableReference {
+  table: SchemaTableInfo;
+  qualifier: string;
+}
+
+export interface JoinSuggestion {
+  label: string;
+  insertText: string;
+  detail: string;
+  documentation?: string;
+}
+
+function resolveSchemaTable(
+  rawSchema: string | null,
+  rawTable: string,
+  byQualified: Map<string, SchemaTableInfo>,
+  byUnqualified: Map<string, SchemaTableInfo[]>,
+  defaultSchema: string | null
+): SchemaTableInfo | undefined {
+  if (rawSchema) {
+    return byQualified.get(`${rawSchema}.${rawTable}`);
+  }
+  const candidates = byUnqualified.get(rawTable);
+  if (!candidates?.length) return undefined;
+  if (candidates.length === 1) return candidates[0];
+  return (defaultSchema ? candidates.find((c) => c.schema.toLowerCase() === defaultSchema) : undefined) ?? candidates[0];
+}
+
+function indexSchemaTables(tables: SchemaTableInfo[]) {
   const byQualified = new Map<string, SchemaTableInfo>();
   const byUnqualified = new Map<string, SchemaTableInfo[]>();
-
   for (const t of tables) {
     byQualified.set(`${t.schema.toLowerCase()}.${t.name.toLowerCase()}`, t);
     const list = byUnqualified.get(t.name.toLowerCase()) ?? [];
     list.push(t);
     byUnqualified.set(t.name.toLowerCase(), list);
   }
+  return { byQualified, byUnqualified };
+}
 
+export function extractTableReferences(
+  sql: string,
+  tables: SchemaTableInfo[],
+  kind: DatabaseKind
+): TableReference[] {
+  const { byQualified, byUnqualified } = indexSchemaTables(tables);
   const defaultSchema = defaultSchemaForKind(kind);
-  const aliasMap = new Map<string, SchemaTableInfo>();
+  const refs: TableReference[] = [];
   const regex =
     /\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:([\w"`[\]]+)\.)?([\w"`[\]]+)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
-  const reserved = new Set([
-    'where', 'on', 'set', 'inner', 'left', 'right', 'full', 'cross', 'join',
-    'group', 'order', 'having', 'limit', 'union', 'values', 'select',
-  ]);
 
   let m: RegExpExecArray | null;
   while ((m = regex.exec(sql)) !== null) {
     const rawSchema = m[1] ? unquoteIdent(m[1]).toLowerCase() : null;
     const rawTable = unquoteIdent(m[2]).toLowerCase();
+    const tbl = resolveSchemaTable(rawSchema, rawTable, byQualified, byUnqualified, defaultSchema);
+    if (!tbl) continue;
 
-    let tbl: SchemaTableInfo | undefined;
-    if (rawSchema) {
-      tbl = byQualified.get(`${rawSchema}.${rawTable}`);
-    } else {
-      const candidates = byUnqualified.get(rawTable);
-      if (candidates && candidates.length === 1) {
-        tbl = candidates[0];
-      } else if (candidates && candidates.length > 1) {
-        tbl =
-          (defaultSchema
-            ? candidates.find((c) => c.schema.toLowerCase() === defaultSchema)
-            : undefined) ?? candidates[0];
+    const rawAlias = m[3];
+    const qualifier =
+      rawAlias && !RESERVED_ALIAS_WORDS.has(rawAlias.toLowerCase()) ? rawAlias : tbl.name;
+    refs.push({ table: tbl, qualifier });
+  }
+  return refs;
+}
+
+function groupForeignKeys(table: SchemaTableInfo) {
+  const groups = new Map<string, SchemaTableInfo['foreignKeys']>();
+  for (const fk of table.foreignKeys) {
+    const key = JSON.stringify([fk.name, fk.referencedSchema.toLowerCase(), fk.referencedTable.toLowerCase()]);
+    groups.set(key, [...(groups.get(key) ?? []), fk]);
+  }
+  return Array.from(groups.values());
+}
+
+function sameTable(a: SchemaTableInfo, schema: string, table: string): boolean {
+  return (
+    a.name.toLowerCase() === table.toLowerCase() &&
+    (!schema || a.schema.toLowerCase() === schema.toLowerCase())
+  );
+}
+
+export function getForeignKeyJoinSuggestions(
+  sqlBeforeCursor: string,
+  tables: SchemaTableInfo[],
+  kind: DatabaseKind
+): JoinSuggestion[] {
+  if (!tables.length) return [];
+  const { byQualified, byUnqualified } = indexSchemaTables(tables);
+  const defaultSchema = defaultSchemaForKind(kind);
+
+  const nameCounts = new Map<string, number>();
+  for (const obj of tables) {
+    const k = obj.name.toLowerCase();
+    nameCounts.set(k, (nameCounts.get(k) ?? 0) + 1);
+  }
+  const formatTargetTable = (obj: SchemaTableInfo) => {
+    const isMultiSchemaDb = kind === 'Postgres' || kind === 'SqlServer' || kind === 'MySql';
+    const needsQualification =
+      isMultiSchemaDb &&
+      Boolean(obj.schema) &&
+      ((nameCounts.get(obj.name.toLowerCase()) ?? 0) > 1 || obj.schema.toLowerCase() !== defaultSchema);
+    return {
+      label: needsQualification ? `${obj.schema}.${obj.name}` : obj.name,
+      insert: needsQualification ? formatQualifiedObject(kind, obj.schema, obj.name) : obj.name,
+    };
+  };
+
+  // Case A: After `JOIN <table> [alias] ON ` -> suggest FK join condition(s)
+  const onMatch =
+    /\bJOIN\s+(?:([\w"`[\]]+)\.)?([\w"`[\]]+)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?\s+ON\s+[\w."`[\]]*$/i.exec(
+      sqlBeforeCursor
+    );
+  if (onMatch) {
+    const rawSchema = onMatch[1] ? unquoteIdent(onMatch[1]).toLowerCase() : null;
+    const rawTable = unquoteIdent(onMatch[2]).toLowerCase();
+    const joined = resolveSchemaTable(rawSchema, rawTable, byQualified, byUnqualified, defaultSchema);
+    if (!joined) return [];
+
+    const rawAlias = onMatch[3];
+    const rightQualifier =
+      rawAlias && !RESERVED_ALIAS_WORDS.has(rawAlias.toLowerCase()) ? rawAlias : joined.name;
+    const priorSql = sqlBeforeCursor.slice(0, onMatch.index);
+    const priorRefs = extractTableReferences(priorSql, tables, kind);
+
+    const suggestions: JoinSuggestion[] = [];
+    const seen = new Set<string>();
+    const addCondition = (cond: string, fkName: string, doc: string) => {
+      if (seen.has(cond)) return;
+      seen.add(cond);
+      suggestions.push({ label: cond, insertText: cond, detail: `FK · ${fkName}`, documentation: doc });
+    };
+
+    for (const ref of priorRefs) {
+      // Outgoing from prior table -> joined table
+      for (const keys of groupForeignKeys(ref.table)) {
+        const first = keys[0];
+        if (!sameTable(joined, first.referencedSchema, first.referencedTable)) continue;
+        const cond = keys
+          .map((k) => `${ref.qualifier}.${k.columnName} = ${rightQualifier}.${k.referencedColumn}`)
+          .join(' AND ');
+        addCondition(cond, first.name, `${ref.table.name} → ${joined.name}`);
+      }
+      // Outgoing from joined table -> prior table
+      for (const keys of groupForeignKeys(joined)) {
+        const first = keys[0];
+        if (!sameTable(ref.table, first.referencedSchema, first.referencedTable)) continue;
+        const cond = keys
+          .map((k) => `${rightQualifier}.${k.columnName} = ${ref.qualifier}.${k.referencedColumn}`)
+          .join(' AND ');
+        addCondition(cond, first.name, `${joined.name} → ${ref.table.name}`);
       }
     }
+    return suggestions;
+  }
+
+  // Case B: After `JOIN ` (typing table name) -> suggest `<table> ON <cond>`
+  const joinMatch = /\b(?:(?:INNER|LEFT|RIGHT|FULL)\s+(?:OUTER\s+)?)?JOIN\s+[\w"`[\]]*$/i.exec(
+    sqlBeforeCursor
+  );
+  if (joinMatch) {
+    const priorSql = sqlBeforeCursor.slice(0, joinMatch.index);
+    const priorRefs = extractTableReferences(priorSql, tables, kind);
+    if (!priorRefs.length) return [];
+
+    const suggestions: JoinSuggestion[] = [];
+    const seen = new Set<string>();
+    const pushJoin = (target: SchemaTableInfo, cond: string, fkName: string) => {
+      const formatted = formatTargetTable(target);
+      const insertText = `${formatted.insert} ON ${cond}`;
+      const label = `${formatted.label} ON ${cond}`;
+      if (seen.has(insertText)) return;
+      seen.add(insertText);
+      suggestions.push({
+        label,
+        insertText,
+        detail: `FK JOIN · ${fkName}`,
+        documentation: `Join ${target.schema}.${target.name} via ${fkName}`,
+      });
+    };
+
+    for (const ref of priorRefs) {
+      // Outgoing FKs from ref -> parent table
+      for (const keys of groupForeignKeys(ref.table)) {
+        const first = keys[0];
+        const target = resolveSchemaTable(
+          first.referencedSchema ? first.referencedSchema.toLowerCase() : null,
+          first.referencedTable.toLowerCase(),
+          byQualified,
+          byUnqualified,
+          defaultSchema
+        );
+        if (!target) continue;
+        const cond = keys
+          .map((k) => `${ref.qualifier}.${k.columnName} = ${target.name}.${k.referencedColumn}`)
+          .join(' AND ');
+        pushJoin(target, cond, first.name);
+      }
+      // Incoming FKs from child table -> ref
+      for (const child of tables) {
+        if (!child.foreignKeys.length) continue;
+        for (const keys of groupForeignKeys(child)) {
+          const first = keys[0];
+          if (!sameTable(ref.table, first.referencedSchema, first.referencedTable)) continue;
+          const cond = keys
+            .map((k) => `${child.name}.${k.columnName} = ${ref.qualifier}.${k.referencedColumn}`)
+            .join(' AND ');
+          pushJoin(child, cond, first.name);
+        }
+      }
+    }
+    return suggestions;
+  }
+
+  return [];
+}
+
+export function extractAliases(
+  sql: string,
+  tables: SchemaTableInfo[],
+  kind: DatabaseKind
+): Map<string, SchemaTableInfo> {
+  const { byQualified, byUnqualified } = indexSchemaTables(tables);
+  const defaultSchema = defaultSchemaForKind(kind);
+  const aliasMap = new Map<string, SchemaTableInfo>();
+  const regex =
+    /\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:([\w"`[\]]+)\.)?([\w"`[\]]+)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
+
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(sql)) !== null) {
+    const rawSchema = m[1] ? unquoteIdent(m[1]).toLowerCase() : null;
+    const rawTable = unquoteIdent(m[2]).toLowerCase();
+    const tbl = resolveSchemaTable(rawSchema, rawTable, byQualified, byUnqualified, defaultSchema);
 
     if (!tbl) continue;
 
@@ -96,7 +291,7 @@ export function extractAliases(
     }
 
     const maybeAlias = m[3]?.toLowerCase();
-    if (maybeAlias && !reserved.has(maybeAlias)) {
+    if (maybeAlias && !RESERVED_ALIAS_WORDS.has(maybeAlias)) {
       aliasMap.set(maybeAlias, tbl);
     }
   }
@@ -138,6 +333,12 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
       };
 
       const linePrefix = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
+      const sqlBeforeCursor = model.getValueInRange({
+        startLineNumber: 1,
+        startColumn: 1,
+        endLineNumber: position.lineNumber,
+        endColumn: position.column,
+      });
       const fullSql = model.getValue();
       const objects = schema?.objects ?? [];
       const aliases = extractAliases(fullSql, objects, kind);
@@ -204,6 +405,21 @@ export function ensureSqlAutocompleteRegistered(monaco: Monaco): void {
 
       const suggestions: monacoNs.languages.CompletionItem[] = [];
       const inTablePosition = /\b(?:FROM|JOIN|UPDATE|INTO)\s+\w*$/i.test(linePrefix);
+
+      // 1b. Foreign-key-aware JOIN ... ON suggestions
+      const fkJoinSuggestions = getForeignKeyJoinSuggestions(sqlBeforeCursor, objects, kind);
+      for (let i = 0; i < fkJoinSuggestions.length; i++) {
+        const item = fkJoinSuggestions[i];
+        suggestions.push({
+          label: item.label,
+          kind: monaco.languages.CompletionItemKind.Snippet,
+          insertText: item.insertText,
+          range,
+          sortText: `00_${String(i).padStart(3, '0')}_${item.label}`,
+          detail: item.detail,
+          documentation: item.documentation,
+        });
+      }
 
       // Count how many schemas share the same table name so duplicate names are always qualified
       const nameCounts = new Map<string, number>();

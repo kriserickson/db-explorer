@@ -6,6 +6,7 @@ import type {
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
   ProjectManifest,
+  QueryPlanResponse,
   QueryRunItem,
   ResultFilter,
   SessionStatus,
@@ -92,6 +93,18 @@ export interface AiFixRequestSnapshot {
   nonce: number;
 }
 
+export type BottomPanelTab = 'results' | 'plan' | 'history';
+
+export interface TabExplainPlan {
+  sql: string;
+  connectionId: string;
+  database: string | null;
+  loading: boolean;
+  plan: QueryPlanResponse | null;
+  error: string | null;
+  requestNonce: number;
+}
+
 export interface EditorTab {
   tabId: string;
   sessionId?: string;
@@ -114,6 +127,8 @@ export interface EditorTab {
   resultStale: boolean;
   activeResultSetIndex: number;
   stagedByResult: Record<string, StagedResultChanges>; // key: `${queryId}::${resultSetIndex}`
+  explainPlan?: TabExplainPlan | null;
+  bottomTab?: BottomPanelTab;
 }
 
 export function generateSessionId(): string {
@@ -139,6 +154,8 @@ function generateQueryId(): string {
 }
 
 let scratchCounter = 1;
+let explainNonce = 1;
+const explainAbortByTab = new Map<string, AbortController>();
 
 interface WorkspaceState {
   projects: ProjectManifest[];
@@ -247,6 +264,9 @@ interface WorkspaceState {
   clearTabSelectedStatements: (tabId: string) => void;
   loadQueryRuns: () => Promise<void>;
   setActiveResultSetIndex: (index: number) => void;
+  setActiveBottomTab: (tab: BottomPanelTab) => void;
+  explainActiveStatement: (sql: string) => Promise<void>;
+  clearActiveExplainPlan: () => void;
   stageCellEdit: (rowIndex: number, columnName: string, originalValue: unknown, newValue: unknown) => void;
   addPendingInsertRow: () => void;
   updatePendingInsertCell: (insertId: string, columnName: string, value: unknown) => void;
@@ -392,6 +412,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       activeQueryId: queryId,
       resultStale: false,
       stagedByResult: {},
+      bottomTab: 'results',
     }));
     set({ statusMessage: 'Executing query...' });
 
@@ -1592,6 +1613,79 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { activeTabId } = get();
       if (!activeTabId) return;
       updateTab(activeTabId, (t) => (t.activeResultSetIndex === index ? t : { ...t, activeResultSetIndex: index }));
+    },
+
+    setActiveBottomTab: (bottomTab) => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      updateTab(activeTabId, (t) => (t.bottomTab === bottomTab ? t : { ...t, bottomTab }));
+    },
+
+    clearActiveExplainPlan: () => {
+      const { activeTabId } = get();
+      if (!activeTabId) return;
+      explainAbortByTab.get(activeTabId)?.abort();
+      explainAbortByTab.delete(activeTabId);
+      updateTab(activeTabId, (t) => ({
+        ...t,
+        explainPlan: null,
+        bottomTab: t.bottomTab === 'plan' ? 'results' : t.bottomTab,
+      }));
+    },
+
+    explainActiveStatement: async (sql) => {
+      const { activeProjectId, tabs, activeTabId } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      if (!activeProjectId || !tab || !tab.connectionId) return;
+      const connectionId = tab.connectionId;
+      const database = tab.database;
+      const tabId = tab.tabId;
+      const requestNonce = ++explainNonce;
+
+      explainAbortByTab.get(tabId)?.abort();
+      const abort = new AbortController();
+      explainAbortByTab.set(tabId, abort);
+
+      set({ showBottomPanel: true, statusMessage: 'Getting estimated query plan…' });
+      updateProjectTab(activeProjectId, tabId, (t) => ({
+        ...t,
+        bottomTab: 'plan',
+        explainPlan: {
+          sql,
+          connectionId,
+          database,
+          loading: true,
+          plan: null,
+          error: null,
+          requestNonce,
+        },
+      }));
+
+      try {
+        const plan = await retryWithAzureFirewall(() =>
+          api.explainQuery(activeProjectId, connectionId, database, sql, abort.signal)
+        );
+        if (abort.signal.aborted) return;
+        updateProjectTab(activeProjectId, tabId, (t) =>
+          t.explainPlan?.requestNonce === requestNonce
+            ? { ...t, explainPlan: { ...t.explainPlan, loading: false, plan, error: null } }
+            : t
+        );
+        set({ statusMessage: 'Estimated query plan ready.' });
+      } catch (failure) {
+        if (abort.signal.aborted) return;
+        const message = failure instanceof Error ? failure.message : String(failure);
+        updateProjectTab(activeProjectId, tabId, (t) =>
+          t.explainPlan?.requestNonce === requestNonce
+            ? { ...t, explainPlan: { ...t.explainPlan, loading: false, plan: null, error: message } }
+            : t
+        );
+        set({ statusMessage: `Explain failed: ${message}` });
+      } finally {
+        if (explainAbortByTab.get(tabId) === abort) {
+          explainAbortByTab.delete(tabId);
+        }
+      }
     },
 
     stageCellEdit: (rowIndex, columnName, originalValue, newValue) => {

@@ -13,6 +13,8 @@ import type {
   ConnectionConfig,
   CsvImportPreview,
   CsvImportRequest,
+  DataCompareRequest,
+  DataCompareResponse,
   QueryPlanResponse,
   ResultFilter,
   SandboxDataPreview,
@@ -166,6 +168,11 @@ export const api = {
   compareSchemas: (projectId: string, source: SchemaEndpoint, target: SchemaEndpoint) =>
     request<SchemaComparison>(`/api/projects/${projectId}/schema/compare`, {
       method: 'POST', body: JSON.stringify({ source, target }),
+    }),
+
+  compareData: (projectId: string, payload: DataCompareRequest) =>
+    request<DataCompareResponse>(`/api/projects/${projectId}/data/compare`, {
+      method: 'POST', body: JSON.stringify(payload),
     }),
 
   previewCsv: (projectId: string, connectionId: string, csv: CsvImportRequest) =>

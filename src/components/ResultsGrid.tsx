@@ -13,6 +13,7 @@ import {
   Download,
   Filter,
   ExternalLink,
+  ListTree,
   Lock,
   Maximize2,
   Pencil,
@@ -35,10 +36,17 @@ import {
 import { getTemporalColumnKind, isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
 import { downloadTextFile, formatAsCsv, formatAsJson, formatAsSqlInserts } from '../utils/gridExport';
 import { DateTimePicker } from './DateTimePicker';
+import { ContextMenu, type MenuAnchor, type MenuItem } from './ContextMenu';
 import { GridColumnFilters } from './GridColumnFilters';
-import { foreignKeyLinks, relatedRowFilters } from '../utils/foreignKeyLinks';
+import {
+  cellToServerFilter,
+  foreignKeyLinks,
+  relatedRowFilters,
+  type ForeignKeyLink,
+} from '../utils/foreignKeyLinks';
 import { buildPreviewTableSql } from '../utils/sqlFormatting';
 import { QueryHistoryPanel } from './QueryHistoryPanel';
+import { QueryPlanPanel } from './QueryPlanPanel';
 
 const ROW_NUM_COL_WIDTH = 64;
 const ROW_HEIGHT = 28;
@@ -82,6 +90,9 @@ export function ResultsGrid() {
     queryRuns,
     gridPageSize,
     setActiveResultSetIndex,
+    setActiveBottomTab,
+    explainActiveStatement,
+    clearActiveExplainPlan,
     stageCellEdit,
     addPendingInsertRow,
     updatePendingInsertCell,
@@ -111,8 +122,9 @@ export function ResultsGrid() {
   const resultTarget = activeTab?.resultTarget ?? null;
   const activeResultSetIndex = activeTab?.activeResultSetIndex ?? 0;
   const isExecuting = Boolean(activeTab?.isExecuting);
-
-  const [bottomView, setBottomView] = useState<'results' | 'history'>('results');
+  const bottomView = activeTab?.bottomTab ?? 'results';
+  const explainPlan = activeTab?.explainPlan ?? null;
+  const setBottomView = (next: 'results' | 'plan' | 'history') => setActiveBottomTab(next);
   const [editingCell, setEditingCell] = useState<{ row: number; col: string; dataTypeName: string; draft: string } | null>(null);
   const [insertDrafts, setInsertDrafts] = useState<Record<string, string>>({});
   const [insertErrors, setInsertErrors] = useState<Record<string, string>>({});
@@ -123,6 +135,7 @@ export function ResultsGrid() {
   const [gridFilter, setGridFilter] = useState('');
   const [showColumnFilters, setShowColumnFilters] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [cellMenu, setCellMenu] = useState<{ anchor: MenuAnchor; items: MenuItem[] } | null>(null);
   const [columnWidths, setColumnWidths] = useState<Record<number, number>>({});
   const lastColSigRef = useRef<string>('');
 
@@ -530,6 +543,99 @@ export function ResultsGrid() {
     void runActiveQuery(sql, { connectionId: boundConnection.id, database, filters });
   };
 
+  const openCellContextMenu = (
+    event: React.MouseEvent<HTMLDivElement>,
+    col: ResultColumnInfo,
+    row: (unknown | null)[],
+    rawVal: unknown
+  ) => {
+    event.preventDefault();
+    if (!currentSet) return;
+    const items: MenuItem[] = [];
+
+    // 1. Related Rows (outgoing parent + incoming child FKs for clicked cell, then remaining row-level FKs)
+    const collectedLinks: ForeignKeyLink[] = [];
+    const seenLinkIds = new Set<string>();
+    const pushLink = (link: ForeignKeyLink) => {
+      const id = `${link.direction}:${link.name}:${link.schema}.${link.table}`;
+      if (seenLinkIds.has(id)) return;
+      seenLinkIds.add(id);
+      collectedLinks.push(link);
+    };
+    for (const link of relatedLinks?.get(col.ordinal) ?? []) pushLink(link);
+    if (relatedLinks) {
+      for (const links of relatedLinks.values()) {
+        for (const link of links) pushLink(link);
+      }
+    }
+
+    const relatedMenuItems: MenuItem[] = [];
+    for (const link of collectedLinks) {
+      const filters = relatedRowFilters(link, row, boundKind);
+      if (!filters) continue;
+      const keyPreview = filters.map((f) => `${f.column} = ${f.value}`).join(', ');
+      const label =
+        link.direction === 'outgoing'
+          ? `Open related ${link.table} (${keyPreview})`
+          : `Open referencing ${link.table} (${keyPreview})`;
+      relatedMenuItems.push({
+        label,
+        action: () => followForeignKey(link.schema, link.table, filters),
+      });
+    }
+    if (relatedMenuItems.length > 3) {
+      items.push({ label: 'Related Rows', children: relatedMenuItems });
+    } else {
+      items.push(...relatedMenuItems);
+    }
+
+    // 2. Server-side "Filter by this value" actions
+    if (queryResult?.canFilter && !isExecuting) {
+      const activeFilters = resultTarget?.filters ?? [];
+      const quickFilter = cellToServerFilter(col, rawVal, boundKind);
+      if (quickFilter) {
+        const valueLabel =
+          quickFilter.operator === 'is-null' ? 'Filter where NULL' : 'Filter by this value';
+        items.push({
+          label: valueLabel,
+          action: () => void handleColumnFilters([quickFilter]),
+        });
+        const alreadyPresent = activeFilters.some(
+          (f) => f.column === quickFilter.column && f.operator === quickFilter.operator && f.value === quickFilter.value
+        );
+        if (activeFilters.length > 0 && activeFilters.length < 8 && !alreadyPresent) {
+          items.push({
+            label: 'Add filter for this value',
+            action: () => void handleColumnFilters([...activeFilters, quickFilter]),
+          });
+        }
+      }
+      if (activeFilters.length > 0) {
+        items.push({
+          label: 'Clear server filters',
+          action: () => void handleColumnFilters([]),
+        });
+      }
+    }
+
+    // 3. Copy cell value
+    items.push({
+      label: 'Copy value',
+      action: () => {
+        const text = rawVal === null || rawVal === undefined ? 'NULL' : String(rawVal);
+        void navigator.clipboard?.writeText(text);
+        setStatusMessage(`Copied ${col.name} value`);
+      },
+    });
+
+    if (items.length > 0) {
+      setCellMenu({
+        anchor: { x: event.clientX, y: event.clientY, element: event.currentTarget },
+        items,
+      });
+    }
+  };
+
   const targetDiffersFromDropdown =
     resultTarget &&
     activeTab &&
@@ -585,6 +691,23 @@ export function ResultsGrid() {
           )}
 
           <button
+            type="button"
+            onClick={() => setBottomView('plan')}
+            className={`flex items-center gap-1 border-b-2 px-3 py-1.5 text-[11px] font-medium transition ${
+              bottomView === 'plan'
+                ? 'border-sky-500 text-sky-300'
+                : 'border-transparent text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <ListTree className="h-3 w-3" />
+            Explain Plan
+            {explainPlan?.loading && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />}
+            {!explainPlan?.loading && explainPlan?.plan && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />}
+            {!explainPlan?.loading && explainPlan?.error && <span className="h-1.5 w-1.5 rounded-full bg-red-400" />}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setBottomView('history')}
             className={`flex items-center gap-1 border-b-2 px-3 py-1.5 text-[11px] font-medium transition ${
               bottomView === 'history'
@@ -670,7 +793,13 @@ export function ResultsGrid() {
           apply={handleColumnFilters} close={() => setShowColumnFilters(false)} busy={isExecuting} />
       )}
 
-      {bottomView === 'history' ? (
+      {bottomView === 'plan' ? (
+        <QueryPlanPanel
+          explainPlan={explainPlan}
+          onRerun={(sql) => void explainActiveStatement(sql)}
+          onClear={clearActiveExplainPlan}
+        />
+      ) : bottomView === 'history' ? (
         <QueryHistoryPanel />
       ) : !queryResult ? (
         <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
@@ -807,6 +936,38 @@ export function ResultsGrid() {
                   </button>
                 </span>
               )}
+
+              {(resultTarget?.filters ?? []).map((filter, idx) => (
+                <span
+                  key={`${filter.column}:${filter.operator}:${filter.value ?? ''}:${idx}`}
+                  className="flex items-center gap-1 rounded bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-300"
+                >
+                  <Filter className="h-2.5 w-2.5 shrink-0" />
+                  <span className="max-w-44 truncate">
+                    {filter.column}{' '}
+                    {filter.operator === 'equals'
+                      ? `= ${filter.value ?? ''}`
+                      : filter.operator === 'contains'
+                        ? `~ ${filter.value ?? ''}`
+                        : filter.operator === 'is-null'
+                          ? 'IS NULL'
+                          : 'IS NOT NULL'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isExecuting}
+                    aria-label={`Remove server filter on ${filter.column}`}
+                    onClick={() => {
+                      const next = (resultTarget?.filters ?? []).filter((_, i) => i !== idx);
+                      void handleColumnFilters(next);
+                    }}
+                    className="ml-0.5 rounded hover:bg-violet-500/25"
+                    title="Remove server filter"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
 
               {isExecuting ? (
                 <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
@@ -1160,7 +1321,9 @@ export function ResultsGrid() {
                           <div
                             key={col.ordinal}
                             role="cell"
+                            tabIndex={-1}
                             style={{ width: `${colW}px` }}
+                            onContextMenu={(event) => openCellContextMenu(event, col, row, rawVal)}
                             onDoubleClick={() => {
                               if (!canEdit) return;
                               setCellValidationError(null);
@@ -1252,17 +1415,19 @@ export function ResultsGrid() {
                                     String(rawVal)
                                   )}
                                 </span>
-                                {(relatedLinks?.get(col.ordinal) ?? []).map((link) => {
-                                  const filters = relatedRowFilters(link, row, boundKind);
-                                  return filters && (
-                                    <button key={link.name} type="button" aria-label={`Open related ${link.table} row`}
-                                      title={`Open related ${link.table} row · ${link.name}`}
-                                      onClick={(event) => { event.stopPropagation(); followForeignKey(link.schema, link.table, filters); }}
-                                      className="shrink-0 rounded p-0.5 text-sky-400 hover:bg-zinc-800 focus-visible:outline-2">
-                                      <ExternalLink className="h-3 w-3" />
-                                    </button>
-                                  );
-                                })}
+                                {(relatedLinks?.get(col.ordinal) ?? [])
+                                  .filter((link) => link.direction === 'outgoing')
+                                  .map((link) => {
+                                    const filters = relatedRowFilters(link, row, boundKind);
+                                    return filters && (
+                                      <button key={link.name} type="button" aria-label={`Open related ${link.table} row`}
+                                        title={`Open related ${link.table} row · ${link.name}`}
+                                        onClick={(event) => { event.stopPropagation(); followForeignKey(link.schema, link.table, filters); }}
+                                        className="shrink-0 rounded p-0.5 text-sky-400 hover:bg-zinc-800 focus-visible:outline-2">
+                                        <ExternalLink className="h-3 w-3" />
+                                      </button>
+                                    );
+                                  })}
                                 {canEdit && (
                                   <button
                                     onClick={(e) => {
@@ -1291,6 +1456,10 @@ export function ResultsGrid() {
             </div>
           </div>
         </>
+      )}
+
+      {cellMenu && (
+        <ContextMenu anchor={cellMenu.anchor} items={cellMenu.items} close={() => setCellMenu(null)} />
       )}
 
       {/* Multiline / JSON / Explicit NULL Cell Popover Editor */}
