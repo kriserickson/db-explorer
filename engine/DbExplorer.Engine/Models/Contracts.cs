@@ -48,11 +48,16 @@ public sealed record SshProfile
     public string? SecretRef { get; init; }
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ConnectionEnvironment { Unspecified, Development, Test, Staging, Production }
+
 public sealed record ConnectionConfig
 {
     public required string Id { get; init; }
     public required string Name { get; init; }
     public required DatabaseKind Kind { get; init; }
+    public ConnectionEnvironment Environment { get; init; }
+    public bool ReadOnly { get; init; }
     public string? Host { get; init; }
     public int? Port { get; init; }
     public string? Database { get; init; }
@@ -228,6 +233,8 @@ public sealed record SessionTransactionResponse(
     string? Error = null
 );
 
+public sealed record ResultFilter(string Column, string Operator, string? Value = null);
+
 public sealed record ExecuteQueryRequest(
     string ProjectId,
     string ConnectionId,
@@ -240,7 +247,8 @@ public sealed record ExecuteQueryRequest(
     int? PageSize = null,
     string? SortColumn = null,
     string? SortDirection = null,
-    string? SessionId = null
+    string? SessionId = null,
+    List<ResultFilter>? Filters = null
 );
 
 public sealed record QueryResultSet(
@@ -272,7 +280,8 @@ public sealed record ExecuteQueryResponse(
     bool CanPageAndSort = false,
     CredentialKind? UnreadableCredential = null,
     SessionStatus? Session = null,
-    AzureFirewallOffer? AzureFirewall = null
+    AzureFirewallOffer? AzureFirewall = null,
+    bool CanFilter = false
 );
 
 public enum CredentialKind { DatabasePassword, SshPassword, SshKeyPassphrase, AiApiKey }

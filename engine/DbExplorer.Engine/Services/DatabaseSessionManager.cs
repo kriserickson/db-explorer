@@ -26,6 +26,8 @@ public sealed class DatabaseSession : IAsyncDisposable
     public bool AutoCommit { get; set; } = true;
     public int TransactionDepth { get; set; }
     public bool TrackedInTransaction { get; set; }
+    public sealed record RunningQuery(DateTimeOffset StartedAt, string Sql);
+    public RunningQuery? CurrentQuery { get; set; }
     public DateTimeOffset LastUsedAt { get; set; } = DateTimeOffset.UtcNow;
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -136,6 +138,26 @@ public sealed class DatabaseSessionManager : IAsyncDisposable, IDisposable
 {
     private readonly ConcurrentDictionary<string, DatabaseSession> _sessions = new();
     private readonly SemaphoreSlim _registryGate = new(1, 1);
+
+    public async Task CloseConnectionSessionsAsync(string projectId, string connectionId)
+    {
+        foreach (var (sessionId, session) in _sessions)
+        {
+            if (session.ProjectId == projectId && session.ConnectionId == connectionId)
+                await CloseSessionAsync(sessionId);
+        }
+    }
+
+    internal List<MonitoredSession> MonitorLocal(string projectId, string connectionId)
+        => _sessions.Values.Where(s => !s.IsClosing && s.ProjectId == projectId && s.ConnectionId == connectionId)
+            .Select(s =>
+            {
+                var query = s.CurrentQuery;
+                var state = query is not null ? "active" : s.InTransaction ? "idle in transaction" : "idle";
+                return new MonitoredSession(s.SessionId, null, s.CurrentDatabase ?? s.RequestedDatabase, state,
+                    query is null ? null : (DateTimeOffset.UtcNow - query.StartedAt).TotalSeconds,
+                    s.TransactionDepth, null, null, query?.Sql);
+            }).OrderByDescending(s => s.Seconds).ThenBy(s => s.Id, StringComparer.Ordinal).ToList();
 
     public SessionStatus? TryGetStatus(string sessionId)
     {

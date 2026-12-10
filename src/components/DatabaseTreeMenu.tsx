@@ -8,6 +8,11 @@ import { retryWithAzureFirewall } from '../utils/azureFirewall';
 import { isTauriRuntime, pickFile, pickSaveFile } from '../utils/nativeDialogs';
 import { buildPreviewTableSql, formatQualifiedObject, quoteIdentifier } from '../utils/sqlFormatting';
 import { ContextMenu, type MenuAnchor, type MenuItem } from './ContextMenu';
+import { CsvImportDialog } from './CsvImportDialog';
+import { ErDiagramDialog } from './ErDiagramDialog';
+import { SandboxDataDialog } from './SandboxDataDialog';
+import { SessionMonitorDialog } from './SessionMonitorDialog';
+import { SchemaCompareDialog } from './SchemaCompareDialog';
 import { TableDesigner } from './TableDesigner';
 
 export interface DatabaseTreeTarget {
@@ -56,6 +61,11 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
   const [design, setDesign] = useState<{ target: DatabaseTreeTarget; mode: 'new' | 'edit' } | null>(null);
   const [ddl, setDdl] = useState<{ target: DatabaseTreeTarget; title: string; sql: string } | null>(null);
   const [transferring, setTransferring] = useState(false);
+  const [comparison, setComparison] = useState<DatabaseTreeTarget | null>(null);
+  const [diagram, setDiagram] = useState<DatabaseTreeTarget | null>(null);
+  const [monitor, setMonitor] = useState<DatabaseTreeTarget | null>(null);
+  const [sandbox, setSandbox] = useState<DatabaseTreeTarget | null>(null);
+  const [csv, setCsv] = useState<DatabaseTreeTarget | null>(null);
   const { openScratchTab, openTableRows, setStatusMessage, refreshSchema, loadDatabases } = useWorkspaceStore();
 
   const task = (action: () => Promise<void>) => () => {
@@ -143,13 +153,17 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
 
   const itemsFor = (target: DatabaseTreeTarget): MenuItem[] => {
     const { projectId, connection, database, object } = target;
-    const newTable: MenuItem = { label: 'New Table…', action: () => setDesign({ target, mode: 'new' }) };
+    const readOnlyReason = connection.readOnly ? 'This connection is read-only.' : undefined;
+    const newTable: MenuItem = { label: 'New Table…', action: () => setDesign({ target, mode: 'new' }), disabledReason: readOnlyReason };
     if (!object) {
       const reason = transferring ? 'A database transfer is in progress.' : undefined;
       const format = transferFormat(connection);
       return [
         newTable,
-        { label: `Import ${format.name}…`, action: task(() => transfer(target, 'import')), disabledReason: reason },
+        { label: 'Compare Schemas…', action: () => setComparison(target) },
+        { label: 'ER Diagram…', action: () => setDiagram(target) },
+        { label: 'Sessions and Locks…', action: () => setMonitor(target) },
+        { label: `Import ${format.name}…`, action: task(() => transfer(target, 'import')), disabledReason: readOnlyReason ?? reason },
         { label: `Export ${format.name}…`, action: task(() => transfer(target, 'export')), disabledReason: reason },
         { label: 'Refresh Schema', action: task(() => refresh(target)) },
       ];
@@ -187,15 +201,22 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
 
     return [
       { label: 'Select All Rows', action: task(() => openTableRows(connection, database, object.schema, object.name)) },
+      ...(!isView ? [{ label: 'ER Diagram…', action: () => setDiagram(target) }] : []),
       { label: 'Show DDL', action: task(async () => setDdl({ target, title: object.name, sql: await fetchDdl() })) },
       { label: `Script ${objectLabel} As`, children: scripts },
       ...(!isView ? [{
-        label: 'Design…', action: () => setDesign({ target, mode: 'edit' } as const),
+        label: 'Design…', action: () => setDesign({ target, mode: 'edit' } as const), disabledReason: readOnlyReason,
       }] : []),
       newTable,
       ...(!isView ? [{
+        label: 'Import CSV…', action: () => setCsv(target), disabledReason: readOnlyReason,
+      }, {
+        label: 'Generate Test Data…', action: () => setSandbox(target),
+        disabledReason: readOnlyReason ?? (['Development', 'Test'].includes(connection.environment ?? '')
+          ? undefined : 'Choose a Development or Test environment in connection settings.'),
+      }, {
         label: 'Rename…',
-        disabledReason: connection.kind === 'Firebird' ? 'Firebird does not support renaming a table in place.' : undefined,
+        disabledReason: readOnlyReason ?? (connection.kind === 'Firebird' ? 'Firebird does not support renaming a table in place.' : undefined),
         action: task(async () => {
           const values = await promptDialog({
             title: `Rename ${objectLabel}`,
@@ -211,7 +232,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
         }),
       }] : []),
       {
-        label: `Delete ${objectLabel}…`, destructive: true,
+        label: `Delete ${objectLabel}…`, destructive: true, disabledReason: readOnlyReason,
         action: task(async () => {
           const ok = await confirmDialog({
             title: `Delete ${objectLabel}`,
@@ -231,6 +252,11 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
   return (
     <>
       {menu && <ContextMenu anchor={menu.anchor} items={itemsFor(menu.target)} close={close} />}
+      {comparison && <SchemaCompareDialog source={comparison} close={() => setComparison(null)} />}
+      {csv && <CsvImportDialog target={csv} close={() => setCsv(null)} />}
+      {diagram && <ErDiagramDialog target={diagram} close={() => setDiagram(null)} />}
+      {monitor && <SessionMonitorDialog target={monitor} close={() => setMonitor(null)} />}
+      {sandbox && <SandboxDataDialog target={sandbox} close={() => setSandbox(null)} />}
       {design && <TableDesigner kind={design.target.connection.kind}
         schema={design.target.object?.schema ?? defaultSchema(design.target.connection.kind, design.target.database)}
         table={design.mode === 'edit' ? design.target.object : undefined}

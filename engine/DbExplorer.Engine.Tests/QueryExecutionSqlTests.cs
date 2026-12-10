@@ -295,6 +295,9 @@ public sealed class QueryExecutionSqlTests : IDisposable
         Assert.Equal(
             "SELECT * FROM \"ORDERS\" ORDER BY \"TOTAL\" ASC ROWS 101 TO 201",
             QueryExecutionService.BuildPagedSortedSql("SELECT * FROM \"ORDERS\";", DatabaseKind.Firebird, firebird, 100, 101, "TOTAL", "asc"));
+        Assert.Equal(
+            "SELECT * FROM (SELECT FIRST 1 * FROM \"PO\") \"_dbexp_page\" ROWS 1 TO 101",
+            QueryExecutionService.BuildPagedSortedSql("SELECT FIRST 1 * FROM \"PO\";", DatabaseKind.Firebird, firebird, 0, 101, null, null));
 
         // Existing LIMIT query wraps as derived table
         Assert.Equal(

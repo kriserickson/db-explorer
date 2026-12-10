@@ -114,6 +114,18 @@ public sealed class FirebirdProvider : IDatabaseProvider
             }
         }
 
+        await ForeignKeyMetadata.LoadAsync(connection, tableMap.Values.ToDictionary(t => (t.Schema, t.Name)), """
+            SELECT TRIM(rc.RDB$CONSTRAINT_NAME), 'default', TRIM(rc.RDB$RELATION_NAME), TRIM(s.RDB$FIELD_NAME),
+                   'default', TRIM(ref_key.RDB$RELATION_NAME), TRIM(ts.RDB$FIELD_NAME)
+            FROM RDB$RELATION_CONSTRAINTS rc
+            JOIN RDB$INDEX_SEGMENTS s ON s.RDB$INDEX_NAME = rc.RDB$INDEX_NAME
+            JOIN RDB$REF_CONSTRAINTS links ON links.RDB$CONSTRAINT_NAME = rc.RDB$CONSTRAINT_NAME
+            JOIN RDB$RELATION_CONSTRAINTS ref_key ON ref_key.RDB$CONSTRAINT_NAME = links.RDB$CONST_NAME_UQ
+            JOIN RDB$INDEX_SEGMENTS ts ON ts.RDB$INDEX_NAME = ref_key.RDB$INDEX_NAME AND ts.RDB$FIELD_POSITION = s.RDB$FIELD_POSITION
+            WHERE rc.RDB$CONSTRAINT_TYPE = 'FOREIGN KEY'
+            ORDER BY rc.RDB$RELATION_NAME, rc.RDB$CONSTRAINT_NAME, s.RDB$FIELD_POSITION;
+            """, ct);
+
         return new DatabaseSchemaResponse(
             config.Id,
             DatabaseKind.Firebird,

@@ -121,6 +121,17 @@ public sealed class PostgresProvider : IDatabaseProvider
             }
         }
 
+        await ForeignKeyMetadata.LoadAsync(connection, tableMap, """
+            SELECT c.conname, ns.nspname, t.relname, f.attname, rs.nspname, rt.relname, r.attname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace
+            JOIN pg_class rt ON rt.oid = c.confrelid JOIN pg_namespace rs ON rs.oid = rt.relnamespace
+            CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(source_att, target_att, position)
+            JOIN pg_attribute f ON f.attrelid = t.oid AND f.attnum = k.source_att
+            JOIN pg_attribute r ON r.attrelid = rt.oid AND r.attnum = k.target_att
+            WHERE c.contype = 'f' ORDER BY ns.nspname, t.relname, c.conname, k.position;
+            """, ct);
+
         return new DatabaseSchemaResponse(
             config.Id,
             DatabaseKind.Postgres,

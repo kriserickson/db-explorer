@@ -590,7 +590,8 @@ public sealed class AppDatabase
     }
 
     private static string BuildSchemaCacheKey(string connectionId, string? databaseName)
-        => string.IsNullOrWhiteSpace(databaseName) ? connectionId : $"{connectionId}::{databaseName}";
+        // Schema snapshots created before relation metadata was available need a fresh catalog read.
+        => $"v2::{connectionId}::{databaseName ?? string.Empty}";
 
     public void RecordQueryRun(string queryId, string projectId, string connectionId, string? databaseName, string? fileId, string sql, long durationMs, int rowCount, string? error)
     {

@@ -1,0 +1,238 @@
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { join } from 'node:path';
+import type { ConnectionConfig, ExecuteQueryResponse, ProjectManifest } from '../../src/api/types';
+
+async function execute(request: APIRequestContext, projectId: string, connectionId: string, sql: string) {
+  const response = await request.post('/api/queries/execute', { data: { projectId, connectionId, sql } });
+  expect(response.ok()).toBeTruthy();
+  return (await response.json()) as ExecuteQueryResponse;
+}
+
+async function chooseProject(page: Page, name: string) {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Active project' }).click();
+  await page.getByRole('option', { name, exact: true }).click();
+}
+
+async function seedProject(request: APIRequestContext, rootPath: string, name: string) {
+  const response = await request.post('/api/projects', { data: { name, rootPath, seedSample: true } });
+  expect(response.ok()).toBeTruthy();
+  const project = (await response.json()) as ProjectManifest;
+  return { project, connection: project.connections[0] };
+}
+
+async function addDatabase(request: APIRequestContext, project: ProjectManifest, name: string) {
+  const response = await request.post(`/api/projects/${project.id}/connections`, {
+    data: { connection: { id: '', name, kind: 'Sqlite', filePath: join(project.rootPath, 'target.sqlite') } },
+  });
+  expect(response.ok()).toBeTruthy();
+  return (await response.json()) as ConnectionConfig;
+}
+
+test('production settings persist and protect table actions and query execution', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Production safeguards');
+  await chooseProject(page, project.name);
+  const connectionRow = page.getByText(connection.name, { exact: true }).first();
+  await connectionRow.locator('../..').getByTitle('Edit connection').click();
+  await page.getByRole('button', { name: 'Connection environment' }).click();
+  await page.getByRole('option', { name: 'Production', exact: true }).click();
+  const readOnly = page.getByRole('checkbox', { name: 'Read-only connection' });
+  await expect(readOnly).toBeChecked();
+  await readOnly.uncheck();
+  await page.getByRole('button', { name: 'Save', exact: true }).last().click();
+  await expect(page.getByText('Allow writes on this production connection?')).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).last().click();
+  await readOnly.check();
+  await page.getByRole('button', { name: 'Save', exact: true }).last().click();
+  await expect(readOnly).toBeHidden();
+
+  await page.reload();
+  await page.getByRole('button', { name: 'Active project' }).click();
+  await page.getByRole('option', { name: project.name, exact: true }).click();
+  await expect(page.getByText('Prod', { exact: true })).toBeVisible();
+  await connectionRow.click({ button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'New Table…' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  const writableAttempt = await execute(request, project.id, connection.id, 'DELETE FROM customers;');
+  expect(writableAttempt.error).toContain('read-only');
+  const mixedBatch = await execute(request, project.id, connection.id, 'SELECT 1; DELETE FROM customers;');
+  expect(mixedBatch.error).toContain('read-only');
+  const gridWrite = await request.post('/api/grid/apply', {
+    data: { projectId: project.id, connectionId: connection.id, targetTable: 'customers',
+      targetSchema: 'main', keyColumns: ['id'], updates: [], inserts: [], deletes: [{ id: 1 }] },
+  });
+  expect(gridWrite.status()).toBe(403);
+  const allowed = await execute(request, project.id, connection.id, 'SELECT id FROM customers;');
+  expect(allowed.error).toBeFalsy();
+  expect(allowed.rows.length).toBeGreaterThan(0);
+  expect(allowed.editability.editable).toBe(false);
+});
+
+test('compares schemas and previews a migration without changing its target', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Schema comparison');
+  const target = await addDatabase(request, project, 'Migration target');
+  expect((await execute(request, project.id, connection.id, 'CREATE TABLE catalog_extra (id INTEGER PRIMARY KEY, title TEXT);')).error).toBeFalsy();
+  expect((await execute(request, project.id, target.id, 'CREATE TABLE target_only_sample (id INTEGER PRIMARY KEY);')).error).toBeFalsy();
+  expect((await execute(request, project.id, connection.id, 'CREATE TABLE comparable (id INTEGER PRIMARY KEY, label TEXT);')).error).toBeFalsy();
+  expect((await execute(request, project.id, target.id, 'CREATE TABLE comparable (id INTEGER PRIMARY KEY);')).error).toBeFalsy();
+  await chooseProject(page, project.name);
+
+  await page.getByText(connection.name, { exact: true }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Compare Schemas…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Compare Schemas' });
+  await expect(dialog.getByRole('button', { name: 'Target connection' })).toHaveText(/Migration target/);
+  await dialog.getByRole('button', { name: 'Compare', exact: true }).click();
+  await expect(dialog.getByRole('textbox', { name: 'Migration SQL' })).toHaveValue(/CREATE TABLE catalog_extra/);
+  await expect(dialog.getByRole('textbox', { name: 'Migration SQL' })).toHaveValue(/ALTER TABLE "comparable" ADD "label" TEXT/);
+  await dialog.getByRole('button', { name: /target_only_sample/ }).click();
+  await expect(dialog.getByText('This object will be kept.')).toBeVisible();
+  await expect(dialog.getByRole('textbox', { name: 'Target DDL' })).toHaveValue(/CREATE TABLE target_only_sample/);
+  await dialog.getByRole('button', { name: 'Open SQL Preview in Console' }).click();
+  await expect(page.getByText('Schema Migration Preview', { exact: true })).toBeVisible();
+
+  const outcome = await execute(request, project.id, target.id, "SELECT name FROM sqlite_schema WHERE name = 'catalog_extra';");
+  expect(outcome.rows).toEqual([]);
+});
+
+test('maps CSV headers, blocks invalid data, and imports validated rows', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'CSV validation');
+  expect((await execute(request, project.id, connection.id, 'CREATE TABLE csv_contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL);')).error).toBeFalsy();
+  await chooseProject(page, project.name);
+  const row = page.getByText(connection.name, { exact: true }).first();
+  const treeRow = row.locator('../..');
+  if (await treeRow.getAttribute('aria-expanded') !== 'true') await row.click();
+  await treeRow.getByTitle('Refresh databases & schema').click();
+  const table = page.getByText('csv_contacts', { exact: true });
+  await expect(table).toBeVisible();
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Import CSV…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Import CSV' });
+  const upload = async (body: string) => {
+    await dialog.getByLabel('CSV file').setInputFiles({
+      name: 'contacts.csv', mimeType: 'text/csv', buffer: Buffer.from(body),
+    });
+    await dialog.getByRole('button', { name: 'Preview CSV' }).click();
+    await dialog.getByRole('button', { name: 'Map CSV field 2: balance' }).click();
+    await page.getByRole('option', { name: /amount \(INTEGER\)/ }).click();
+    await dialog.getByRole('button', { name: 'Validate Mapping' }).click();
+  };
+  await upload('name,balance\nAda,nope');
+  await expect(dialog.getByLabel('Validation issues')).toContainText('Line 2');
+  await expect(dialog.getByRole('button', { name: 'Import 1 row' })).toBeDisabled();
+
+  await upload('name,balance\n"Ada, PhD",12\nGrace,7');
+  await expect(dialog.getByRole('status')).toContainText('2 data rows · 0 invalid rows');
+  await dialog.getByRole('button', { name: 'Import 2 rows' }).click();
+  await expect(dialog.getByRole('status')).toHaveText('Imported 2 rows into csv_contacts.');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Import CSV…' }).click();
+  await upload('name,balance\nLin,2\nGrace,500');
+  await dialog.getByRole('button', { name: 'Import 2 rows' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('CSV line 3 failed');
+  await expect(dialog.getByRole('alert')).toContainText('rolled back');
+  const outcome = await execute(request, project.id, connection.id, 'SELECT name, amount FROM csv_contacts ORDER BY id;');
+  expect(outcome.rows).toEqual([['Ada, PhD', 12], ['Grace', 7]]);
+});
+
+async function openTable(page: Page, connectionName: string, tableName: string) {
+  const row = page.getByText(connectionName, { exact: true }).first();
+  const treeRow = row.locator('../..');
+  if (await treeRow.getAttribute('aria-expanded') !== 'true') await row.click();
+  await treeRow.getByTitle('Refresh databases & schema').click();
+  const table = page.getByText(tableName, { exact: true }).first();
+  await expect(table).toBeVisible();
+  return table;
+}
+
+test('filters across the full result and navigates a composite foreign key', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Grid navigation');
+  const seed = await execute(request, project.id, connection.id, `
+    CREATE TABLE linked_accounts (region TEXT, code INTEGER, label TEXT, PRIMARY KEY (region, code));
+    INSERT INTO linked_accounts VALUES ('west', 1, 'West customer'), ('east', 1, 'East customer');
+    CREATE TABLE filtered_example (
+      id INTEGER PRIMARY KEY, region TEXT, account_code INTEGER, label TEXT,
+      FOREIGN KEY (region, account_code) REFERENCES linked_accounts
+    );
+    WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 125)
+    INSERT INTO filtered_example
+    SELECT x, 'west', 1, CASE WHEN x = 120 THEN 'Literal 100% complete' ELSE 'Literal 100X complete' END FROM n;
+  `);
+  expect(seed.error).toBeFalsy();
+  await chooseProject(page, project.name);
+  const table = await openTable(page, connection.name, 'filtered_example');
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Select All Rows' }).click();
+  await expect(page.getByRole('cell', { name: 'Literal 100% complete', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Filters', exact: true }).click();
+  await page.getByLabel('Filter 1 column').selectOption('label');
+  await page.getByLabel('Filter 1 value').fill('100%');
+  await page.getByRole('button', { name: 'Apply filters' }).click();
+  await expect(page.getByRole('cell', { name: 'Literal 100% complete', exact: true })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'Literal 100X complete', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Open related linked_accounts row' }).first().click();
+  await expect(page.getByRole('cell', { name: 'West customer', exact: true })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'East customer', exact: true })).toHaveCount(0);
+});
+
+test('opens estimated plans, the ER diagram, and the session monitor', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Database insights');
+  await chooseProject(page, project.name);
+  const table = await openTable(page, connection.name, 'orders');
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Select All Rows' }).click();
+  await expect(page.getByRole('button', { name: 'Filters', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Explain', exact: true }).click();
+  const plan = page.getByRole('dialog', { name: 'Estimated Query Plan' });
+  await expect(plan.getByLabel('Plan operators')).toContainText(/SCAN|SEARCH/);
+  await plan.getByRole('button', { name: 'Close', exact: true }).click();
+
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'ER Diagram…' }).click();
+  const diagram = page.getByRole('dialog', { name: 'ER Diagram' });
+  await expect(diagram.getByRole('button', { name: 'main.customers', exact: true })).toBeVisible();
+  await expect(diagram.getByText(/customer_id → id/).first()).toBeVisible();
+  await diagram.getByRole('button', { name: 'Close', exact: true }).click();
+
+  await page.getByText(connection.name, { exact: true }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Sessions and Locks…' }).click();
+  const monitor = page.getByRole('dialog', { name: 'Sessions and Locks' });
+  await expect(monitor.getByText(/DB Explorer sessions · [1-9]/)).toBeVisible();
+  await expect(monitor.getByRole('columnheader', { name: 'Blocked by' })).toBeVisible();
+});
+
+test('previews and inserts sandbox rows with existing foreign keys', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Sandbox data');
+  const destination = `/api/projects/${project.id}/connections/${connection.id}/test-data`;
+  expect((await execute(request, project.id, connection.id, `
+    CREATE TABLE sandbox_people (
+      id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+      customer_id INTEGER NOT NULL REFERENCES customers (id)
+    );
+  `)).error).toBeFalsy();
+  const blocked = await request.post(`${destination}/preview`, {
+    data: { schema: 'main', table: 'sandbox_people', database: null, count: 3, seed: 42 },
+  });
+  expect(blocked.status()).toBe(403);
+  const saved = await request.post(`/api/projects/${project.id}/connections`, {
+    data: { connection: { ...connection, environment: 'Development', readOnly: false } },
+  });
+  expect(saved.ok()).toBeTruthy();
+
+  await chooseProject(page, project.name);
+  const table = await openTable(page, connection.name, 'sandbox_people');
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Generate Test Data…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Generate Test Data' });
+  await dialog.getByLabel('Rows', { exact: true }).fill('3');
+  await dialog.getByLabel('Seed', { exact: true }).fill('42');
+  await dialog.getByRole('button', { name: 'Preview rows' }).click();
+  await expect(dialog.getByRole('table', { name: 'Generated row preview' })).toContainText('@example.test');
+  await expect(dialog.getByText(/uses existing parent rows/)).toBeVisible();
+  expect((await execute(request, project.id, connection.id, 'SELECT COUNT(*) FROM sandbox_people;')).rows).toEqual([[0]]);
+  await dialog.getByRole('button', { name: 'Insert 3 test rows' }).click();
+  await expect(dialog.getByRole('status')).toHaveText('Inserted 3 test rows into sandbox_people.');
+  const populated = await execute(request, project.id, connection.id,
+    'SELECT COUNT(*) FROM sandbox_people p JOIN customers c ON c.id = p.customer_id;');
+  expect(populated.rows).toEqual([[3]]);
+});

@@ -272,6 +272,7 @@ public sealed partial class GridEditEngine
         }
         catch (Exception ex)
         {
+            EngineDiagnostics.Failure("Apply result grid changes", ex, provider.Kind);
             await tx.RollbackAsync(ct);
             return new GridApplyResponse(false, 0, statements, ex.Message);
         }
@@ -348,6 +349,7 @@ public sealed partial class GridEditEngine
         }
         catch (Exception ex)
         {
+            EngineDiagnostics.Failure("Apply result grid changes", ex, kind);
             try
             {
                 await ExecuteControlSqlAsync(connection, managedTransaction, rollbackSavepointSql, CancellationToken.None);

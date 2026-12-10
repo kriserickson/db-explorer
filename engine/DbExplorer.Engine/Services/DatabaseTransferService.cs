@@ -25,6 +25,7 @@ public sealed class DatabaseTransferService(ProjectService projects, QueryExecut
         var config = project.Connections.FirstOrDefault(c => c.Id == connectionId)
             ?? throw new KeyNotFoundException("The database connection no longer exists.");
         var export = request.Operation == "export";
+        if (!export) ConnectionSafeguards.RequireWritable(config);
         var azure = config.Kind == DatabaseKind.SqlServer && AzureFirewallService.IsAzureSqlHost(config.Host);
         var serverSide = config.Kind == DatabaseKind.SqlServer && !azure;
         if (string.IsNullOrWhiteSpace(request.Path) || (!serverSide && !Path.IsPathFullyQualified(request.Path)))

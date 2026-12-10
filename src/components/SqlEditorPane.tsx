@@ -5,6 +5,7 @@ import {
   Check,
   FolderPlus,
   History,
+  ListTree,
   Layers,
   Play,
   RotateCcw,
@@ -33,7 +34,9 @@ import {
   type SqlStatement,
 } from '../utils/sqlStatements';
 import { EditorTabs } from './EditorTabs';
+import { ConnectionMarkers } from './ConnectionMarkers';
 import { FlatSelect } from './FlatSelect';
+import { QueryPlanDialog, type QueryPlanTarget } from './QueryPlanDialog';
 
 interface SqlEditorPaneProps {
   height: number;
@@ -109,6 +112,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
   }, [activeTab, validSelectedIndices, setTabSelectedStatements]);
 
   const [cursorOffset, setCursorOffset] = useState(0);
+  const [planTarget, setPlanTarget] = useState<QueryPlanTarget | null>(null);
   const [editorMountSeq, setEditorMountSeq] = useState(0);
   const mountedEditor = useRef<{
     editor: Parameters<OnMount>[0];
@@ -131,6 +135,21 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
   }, []);
 
   useImperativeHandle(ref, () => ({ runQuery }), [runQuery]);
+
+  const explain = () => {
+    if (!activeProjectId || !activeTab || !activeConn) return;
+    const mounted = mountedEditor.current;
+    const selection = mounted?.tabId === activeTab.tabId ? mounted.editor.getSelection() : null;
+    const selectedSql = selection && !selection.isEmpty() ? mounted?.editor.getModel()?.getValueInRange(selection) : undefined;
+    const chosen = selectedSql?.trim() ? parseSqlStatements(selectedSql, activeConn.kind)
+      : validSelectedIndices.length ? validSelectedIndices.map((index) => statements[index])
+      : statements.length === 1 ? statements : [findStatementAtOffset(statements, cursorOffset)].filter((statement) => statement != null);
+    if (chosen.length !== 1) {
+      useWorkspaceStore.getState().setStatusMessage('Choose one SQL statement to explain.');
+      return;
+    }
+    setPlanTarget({ projectId: activeProjectId, connectionId: activeConn.id, database: activeTab.database, sql: chosen[0].sql });
+  };
 
   // Sync statement gutter checkboxes, multi-line span connectors, and selection highlights
   useEffect(() => {
@@ -214,6 +233,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
   return (
     <div style={fillHeight ? undefined : { height }} className={`flex min-h-36 flex-col ${fillHeight ? 'min-h-0 flex-1' : 'shrink-0'}`}>
       <EditorTabs />
+      {planTarget && <QueryPlanDialog target={planTarget} close={() => setPlanTarget(null)} />}
 
       {/* Editor Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs">
@@ -257,8 +277,14 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
             </div>
           )}
 
+          <button type="button" onClick={explain} disabled={!activeConn || !statements.length || activeTab?.isExecuting}
+            title="Explain the selected or current SQL statement"
+            className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700 disabled:opacity-40">
+            <ListTree className="h-3.5 w-3.5 text-sky-400" /> Explain
+          </button>
+
           {/* Transaction & Session Controls */}
-          {activeTab && activeTab.connectionId && (
+          {activeTab && activeTab.connectionId && !activeConn?.readOnly && (
             <div className="flex items-center gap-1 border-l border-zinc-800 pl-2">
               {sessionStatus?.inTransaction ? (
                 <>
@@ -384,7 +410,8 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {activeConn && <ConnectionMarkers connection={activeConn} />}
           <FlatSelect
             size="sm"
             className="w-48"

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Database, Eye, FolderOpen, KeyRound, Lock, PlugZap, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { ConnectionConfig, DatabaseKind, SqlServerAuthMode } from '../api/types';
+import type { ConnectionConfig, ConnectionEnvironment, DatabaseKind, SqlServerAuthMode } from '../api/types';
+import { confirmDialog } from '../store/useDialogStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { isMultiDatabaseKind, isSystemDatabase } from '../utils/databaseVisibility';
 import { offerAzureFirewallRule, retryWithAzureFirewall } from '../utils/azureFirewall';
@@ -26,6 +27,8 @@ export function ConnectionModal() {
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   const [name, setName] = useState('New Connection');
+  const [environment, setEnvironment] = useState<ConnectionEnvironment>('Unspecified');
+  const [readOnly, setReadOnly] = useState(false);
   const [kind, setKind] = useState<DatabaseKind>('SqlServer');
   const [host, setHost] = useState('(localdb)\\MSSQLLocalDB');
   const [port, setPort] = useState('');
@@ -61,6 +64,8 @@ export function ConnectionModal() {
     if (editingConnection) {
       setName(editingConnection.name);
       setKind(editingConnection.kind);
+      setEnvironment(editingConnection.environment ?? 'Unspecified');
+      setReadOnly(editingConnection.readOnly ?? false);
       setHost(editingConnection.host ?? '');
       setPort(editingConnection.port ? String(editingConnection.port) : '');
       setDatabase(editingConnection.database ?? '');
@@ -78,6 +83,8 @@ export function ConnectionModal() {
     } else {
       setName('LocalDB (SQL Server)');
       setKind('SqlServer');
+      setEnvironment('Unspecified');
+      setReadOnly(false);
       setHost('(localdb)\\MSSQLLocalDB');
       setPort('');
       setDatabase('master');
@@ -157,6 +164,8 @@ export function ConnectionModal() {
     id: editingConnection?.id ?? '',
     name: name.trim() || `${kind} Connection`,
     kind,
+    environment,
+    readOnly,
     host: kind === 'Sqlite' ? null : host.trim() || null,
     port: port ? Number(port) : null,
     database: kind === 'Sqlite' || kind === 'Firebird' ? null : database.trim() || null,
@@ -245,6 +254,16 @@ export function ConnectionModal() {
   };
 
   const handleSave = async () => {
+    if (environment === 'Production' && !readOnly &&
+        (editingConnection?.environment !== 'Production' || editingConnection.readOnly)) {
+      const approved = await confirmDialog({
+        title: 'Allow writes on this production connection?',
+        message: 'Queries, grid edits, and imports will be able to change production data with the configured credentials.',
+        confirmLabel: 'Allow Production Writes',
+        destructive: true,
+      });
+      if (!approved) return;
+    }
     setSaving(true);
     setFeedback(null);
     try {
@@ -306,6 +325,29 @@ export function ConnectionModal() {
                 ]}
               />
             </div>
+          </div>
+
+          <div className="grid grid-cols-2 items-end gap-3 rounded border border-zinc-800 bg-zinc-900/70 p-3">
+            <div>
+              <span className="mb-1 block text-zinc-400">Environment</span>
+              <FlatSelect
+                ariaLabel="Connection environment"
+                value={environment}
+                options={(['Unspecified', 'Development', 'Test', 'Staging', 'Production'] as const)
+                  .map((value) => ({ value, label: value }))}
+                onChange={(value) => {
+                  setEnvironment(value as ConnectionEnvironment);
+                  if (value === 'Production') setReadOnly(true);
+                }}
+              />
+            </div>
+            <label className="flex items-center gap-2 py-2 text-zinc-200">
+              <input type="checkbox" checked={readOnly} onChange={(event) => setReadOnly(event.target.checked)} />
+              Read-only connection
+            </label>
+            {readOnly && kind === 'SqlServer' && (
+              <p className="col-span-2 text-xs text-zinc-400">SQL Server uses an app-level guard. Use a read-only database login for server-side enforcement.</p>
+            )}
           </div>
 
           {kind === 'Sqlite' ? (

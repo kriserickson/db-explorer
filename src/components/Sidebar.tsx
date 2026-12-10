@@ -26,6 +26,7 @@ import type { SqlFileEntry } from '../api/types';
 import { schemaCacheKey, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { confirmDialog, promptDialog } from '../store/useDialogStore';
 import { getVisibleDatabases, isMultiDatabaseKind, isSystemDatabase } from '../utils/databaseVisibility';
+import { ConnectionMarkers } from './ConnectionMarkers';
 import { DatabaseTreeMenu, type DatabaseMenuState, type DatabaseTreeTarget } from './DatabaseTreeMenu';
 import { FlatSelect } from './FlatSelect';
 
@@ -589,6 +590,7 @@ export function Sidebar({ width }: SidebarProps) {
               <div key={conn.id} className="mb-1">
                 <div
                   {...(!isMultiDb ? menuEvents({ projectId: activeProject.id, connection: conn, database: conn.database || null }) : {})}
+                  aria-expanded={isExpanded}
                   className={`group flex cursor-pointer items-center justify-between px-2 py-1.5 ${
                     isActive ? 'bg-zinc-800/80 text-zinc-100' : 'text-zinc-300 hover:bg-zinc-800/50'
                   }`}
@@ -609,6 +611,7 @@ export function Sidebar({ width }: SidebarProps) {
                     )}
                     <Database className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                     <span className="truncate font-medium">{conn.name}</span>
+                    <ConnectionMarkers connection={conn} compact />
                   </div>
                   <div className="flex shrink-0 items-center gap-0.5">
                     <span className="mr-1 rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-400">{conn.kind}</span>

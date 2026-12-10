@@ -11,6 +11,8 @@ import {
   Code2,
   Copy,
   Download,
+  Filter,
+  ExternalLink,
   Lock,
   Maximize2,
   Pencil,
@@ -22,16 +24,20 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { DatabaseKind, GeneratedStatement, GridChangesetRequest, QueryResultSet, ResultColumnInfo } from '../api/types';
+import type { DatabaseKind, GeneratedStatement, GridChangesetRequest, QueryResultSet, ResultColumnInfo, ResultFilter } from '../api/types';
 import { confirmDialog } from '../store/useDialogStore';
 import {
   EMPTY_STAGED_CHANGES,
   stagedResultKey,
+  schemaCacheKey,
   useWorkspaceStore,
 } from '../store/useWorkspaceStore';
 import { getTemporalColumnKind, isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
 import { downloadTextFile, formatAsCsv, formatAsJson, formatAsSqlInserts } from '../utils/gridExport';
 import { DateTimePicker } from './DateTimePicker';
+import { GridColumnFilters } from './GridColumnFilters';
+import { foreignKeyLinks, relatedRowFilters } from '../utils/foreignKeyLinks';
+import { buildPreviewTableSql } from '../utils/sqlFormatting';
 import { QueryHistoryPanel } from './QueryHistoryPanel';
 
 const ROW_NUM_COL_WIDTH = 64;
@@ -70,6 +76,7 @@ interface PopoverEditorState {
 export function ResultsGrid() {
   const {
     projects,
+    schemas,
     tabs,
     activeTabId,
     queryRuns,
@@ -88,6 +95,9 @@ export function ResultsGrid() {
     goToResultPage,
     setGridPageSize,
     sortActiveResult,
+    filterActiveResult,
+    openScratchTab,
+    runActiveQuery,
     updateTabSessionStatus,
     requestAiFixForError,
     openConnectionModal,
@@ -111,16 +121,19 @@ export function ResultsGrid() {
   const [previewStatements, setPreviewStatements] = useState<GeneratedStatement[] | null>(null);
   const [applying, setApplying] = useState(false);
   const [gridFilter, setGridFilter] = useState('');
+  const [showColumnFilters, setShowColumnFilters] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [columnWidths, setColumnWidths] = useState<Record<number, number>>({});
   const lastColSigRef = useRef<string>('');
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
+  const readOnlyResult = projects.find((p) => p.id === resultTarget?.projectId)
+    ?.connections.find((c) => c.id === resultTarget?.connectionId)?.readOnly;
+
   const resultSets: QueryResultSet[] = useMemo(() => {
     if (!queryResult) return [];
-    if (queryResult.resultSets && queryResult.resultSets.length > 0) return queryResult.resultSets;
-    return [
+    const sets = queryResult.resultSets?.length ? queryResult.resultSets : [
       {
         index: 0,
         label: 'Result 1',
@@ -131,15 +144,18 @@ export function ResultsGrid() {
         editability: queryResult.editability,
       },
     ];
-  }, [queryResult]);
+    return readOnlyResult ? sets.map((result) => ({
+      ...result, editability: { editable: false, reason: 'This connection is read-only.', keyColumns: [], editableColumns: [] },
+    })) : sets;
+  }, [queryResult, readOnlyResult]);
 
   const currentSet = resultSets[activeResultSetIndex] ?? resultSets[0] ?? null;
 
   // Bind staged edits strictly to (resultTarget.queryId, currentSet.index)
   const activeStaged = useMemo(() => {
-    if (!activeTab || !resultTarget || !currentSet) return EMPTY_STAGED_CHANGES;
+    if (!activeTab || !resultTarget || !currentSet || readOnlyResult) return EMPTY_STAGED_CHANGES;
     return activeTab.stagedByResult[stagedResultKey(resultTarget.queryId, currentSet.index)] ?? EMPTY_STAGED_CHANGES;
-  }, [activeTab, resultTarget, currentSet]);
+  }, [activeTab, resultTarget, currentSet, readOnlyResult]);
 
   const pendingEdits = activeStaged.edits;
   const pendingInserts = activeStaged.inserts;
@@ -160,6 +176,13 @@ export function ResultsGrid() {
   }, [projects, resultTarget]);
 
   const boundKind: DatabaseKind = boundConnection?.kind ?? 'Sqlite';
+  const resultSchema = resultTarget && (schemas[schemaCacheKey(resultTarget.connectionId, resultTarget.database)] ??
+    schemas[schemaCacheKey(resultTarget.connectionId, null)]);
+  const relatedLinks = useMemo(() => currentSet && resultSchema
+    ? foreignKeyLinks(currentSet.columns, resultSchema.objects, {
+        schema: currentSet.editability.targetSchema, table: currentSet.editability.targetTable,
+      })
+    : null, [currentSet, resultSchema]);
 
   const canServerPageAndSort = Boolean(
     (queryResult?.canPageAndSort ?? resultTarget?.canPageAndSort) && resultSets.length === 1
@@ -491,6 +514,22 @@ export function ResultsGrid() {
     await setGridPageSize(nextSize);
   };
 
+  const handleColumnFilters = async (filters: ResultFilter[]) => {
+    if (!(await confirmDiscardIfPending('Filtering'))) return;
+    setEditingCell(null);
+    setPreviewStatements(null);
+    setGridFilter('');
+    await filterActiveResult(filters);
+  };
+
+  const followForeignKey = (schema: string, table: string, filters: ResultFilter[]) => {
+    if (!resultTarget || !boundConnection || activeProjectId !== resultTarget.projectId) return;
+    const database = boundKind === 'MySql' ? schema : resultTarget.database;
+    const sql = `-- Related records\n${buildPreviewTableSql(boundKind, schema, table)}`;
+    openScratchTab({ title: `Related · ${table}`, content: sql, connectionId: boundConnection.id, database });
+    void runActiveQuery(sql, { connectionId: boundConnection.id, database, filters });
+  };
+
   const targetDiffersFromDropdown =
     resultTarget &&
     activeTab &&
@@ -564,12 +603,19 @@ export function ResultsGrid() {
               <Search className="h-3 w-3 text-zinc-500" />
               <input
                 className="w-full bg-transparent text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600"
-                placeholder="Filter rows…"
+                aria-label="Search this page"
+                placeholder="Search this page…"
                 value={gridFilter}
                 onChange={(e) => setGridFilter(e.target.value)}
               />
             </div>
 
+            {queryResult?.canFilter && (
+              <button type="button" aria-expanded={showColumnFilters} onClick={() => setShowColumnFilters((open) => !open)}
+                className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100">
+                <Filter className="h-3 w-3" /> Filters{resultTarget?.filters?.length ? ` (${resultTarget.filters.length})` : ''}
+              </button>
+            )}
             <button
               onClick={() => setShowExportMenu((v) => !v)}
               className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
@@ -619,6 +665,10 @@ export function ResultsGrid() {
           </div>
         )}
       </div>
+      {bottomView === 'results' && showColumnFilters && queryResult?.canFilter && currentSet && activeTab && (
+        <GridColumnFilters key={`${activeTab.tabId}:${resultTarget?.queryId ?? ""}`} columns={currentSet.columns} applied={resultTarget?.filters ?? []}
+          apply={handleColumnFilters} close={() => setShowColumnFilters(false)} busy={isExecuting} />
+      )}
 
       {bottomView === 'history' ? (
         <QueryHistoryPanel />
@@ -1202,6 +1252,17 @@ export function ResultsGrid() {
                                     String(rawVal)
                                   )}
                                 </span>
+                                {(relatedLinks?.get(col.ordinal) ?? []).map((link) => {
+                                  const filters = relatedRowFilters(link, row, boundKind);
+                                  return filters && (
+                                    <button key={link.name} type="button" aria-label={`Open related ${link.table} row`}
+                                      title={`Open related ${link.table} row · ${link.name}`}
+                                      onClick={(event) => { event.stopPropagation(); followForeignKey(link.schema, link.table, filters); }}
+                                      className="shrink-0 rounded p-0.5 text-sky-400 hover:bg-zinc-800 focus-visible:outline-2">
+                                      <ExternalLink className="h-3 w-3" />
+                                    </button>
+                                  );
+                                })}
                                 {canEdit && (
                                   <button
                                     onClick={(e) => {

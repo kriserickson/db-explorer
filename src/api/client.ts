@@ -11,6 +11,15 @@ import type {
   AiTestResponse,
   AiToolTrace,
   ConnectionConfig,
+  CsvImportPreview,
+  CsvImportRequest,
+  QueryPlanResponse,
+  ResultFilter,
+  SandboxDataPreview,
+  SandboxDataRequest,
+  SessionMonitorResponse,
+  SchemaComparison,
+  SchemaEndpoint,
   ConnectionTestResponse,
   DatabaseListResponse,
   DatabaseSchemaResponse,
@@ -58,6 +67,45 @@ export class EngineError extends Error {
   }
 }
 
+type FrontendDiagnosticEvent =
+  | 'ready'
+  | 'uncaught-error'
+  | 'unhandled-rejection'
+  | 'request-failed'
+  | 'invalid-response'
+  | 'stream-interrupted';
+
+const lastDiagnosticAt = new Map<FrontendDiagnosticEvent, number>();
+
+export function reportFrontendDiagnostic(event: FrontendDiagnosticEvent, location?: ErrorEvent) {
+  const now = Date.now();
+  const last = lastDiagnosticAt.get(event);
+  if (last !== undefined && now - last < 30_000) return;
+  lastDiagnosticAt.set(event, now);
+
+  // Send only the event category. Browser errors can contain URLs or data from a query.
+  void resolveEngine().then((engine) => {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (engine.sessionToken) headers.set('Authorization', `Bearer ${engine.sessionToken}`);
+    return fetch(`${engine.baseUrl}/api/diagnostics/frontend`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ event, line: location?.lineno, column: location?.colno }),
+    });
+  }).catch(() => {
+    // An unavailable engine may also prevent reporting diagnostics.
+  });
+}
+
+async function fetchEngine(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (!init.signal?.aborted) reportFrontendDiagnostic('request-failed');
+    throw error;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const engine = await resolveEngine();
   const headers = new Headers(init?.headers);
@@ -68,7 +116,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set('Authorization', `Bearer ${engine.sessionToken}`);
   }
 
-  const res = await fetch(`${engine.baseUrl}${path}`, { ...init, headers });
+  const res = await fetchEngine(`${engine.baseUrl}${path}`, { ...init, headers });
   if (!res.ok) {
     const text = await res.text();
     let azureFirewall: AzureFirewallOffer | undefined;
@@ -86,7 +134,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (res.status === 204) {
     return undefined as T;
   }
-  return res.json() as Promise<T>;
+  try {
+    return await res.json() as T;
+  } catch (error) {
+    if (!init?.signal?.aborted) reportFrontendDiagnostic('invalid-response');
+    throw error;
+  }
 }
 
 export const api = {
@@ -108,6 +161,40 @@ export const api = {
     operation: 'import' | 'export', path: string, target?: string) =>
     request<void>(`/api/projects/${projectId}/connections/${connectionId}/transfer`, {
       method: 'POST', body: JSON.stringify({ database, operation, path, target }),
+    }),
+
+  compareSchemas: (projectId: string, source: SchemaEndpoint, target: SchemaEndpoint) =>
+    request<SchemaComparison>(`/api/projects/${projectId}/schema/compare`, {
+      method: 'POST', body: JSON.stringify({ source, target }),
+    }),
+
+  previewCsv: (projectId: string, connectionId: string, csv: CsvImportRequest) =>
+    request<CsvImportPreview>(`/api/projects/${projectId}/connections/${connectionId}/csv/preview`, {
+      method: 'POST', body: JSON.stringify(csv),
+    }),
+
+  importCsv: (projectId: string, connectionId: string, csv: CsvImportRequest) =>
+    request<{ importedRows: number }>(`/api/projects/${projectId}/connections/${connectionId}/csv/import`, {
+      method: 'POST', body: JSON.stringify(csv),
+    }),
+
+  explainQuery: (projectId: string, connectionId: string, database: string | null, sql: string, signal?: AbortSignal) =>
+    request<QueryPlanResponse>(`/api/projects/${projectId}/connections/${connectionId}/explain`, {
+      method: 'POST', body: JSON.stringify({ database, sql }), signal,
+    }),
+
+  monitorSessions: (projectId: string, connectionId: string, database: string | null, signal?: AbortSignal) =>
+    request<SessionMonitorResponse>(`/api/projects/${projectId}/connections/${connectionId}/monitor` +
+      (database ? `?database=${encodeURIComponent(database)}` : ''), { signal }),
+
+  previewSandbox: (projectId: string, connectionId: string, config: SandboxDataRequest) =>
+    request<SandboxDataPreview>(`/api/projects/${projectId}/connections/${connectionId}/test-data/preview`, {
+      method: 'POST', body: JSON.stringify(config),
+    }),
+
+  insertSandbox: (projectId: string, connectionId: string, config: SandboxDataRequest) =>
+    request<{ insertedRows: number }>(`/api/projects/${projectId}/connections/${connectionId}/test-data/insert`, {
+      method: 'POST', body: JSON.stringify(config),
     }),
 
   health: () => request<{ status: string; engine: string; runtime: string }>('/api/health'),
@@ -291,6 +378,7 @@ export const api = {
       sortColumn?: string | null;
       sortDirection?: 'asc' | 'desc' | null;
       sessionId?: string | null;
+      filters?: ResultFilter[];
     }
   ) =>
     request<ExecuteQueryResponse>('/api/queries/execute', {
@@ -307,6 +395,7 @@ export const api = {
         sortColumn: opts?.sortColumn ?? null,
         sortDirection: opts?.sortDirection ?? null,
         sessionId: opts?.sessionId ?? null,
+        filters: opts?.filters,
       }),
     }),
 
@@ -426,7 +515,7 @@ export const api = {
       headers.set('Authorization', `Bearer ${engine.sessionToken}`);
     }
 
-    const res = await fetch(`${engine.baseUrl}/api/ai/chat/stream`, {
+    const res = await fetchEngine(`${engine.baseUrl}/api/ai/chat/stream`, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
@@ -464,15 +553,20 @@ export const api = {
       }
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split(/\r?\n\r?\n/);
-      buffer = parts.pop() ?? '';
-      for (const part of parts) {
-        if (part.trim()) dispatchBlock(part);
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() ?? '';
+        for (const part of parts) {
+          if (part.trim()) dispatchBlock(part);
+        }
       }
+    } catch (error) {
+      if (!signal?.aborted) reportFrontendDiagnostic('stream-interrupted');
+      throw error;
     }
 
     if (buffer.trim()) {
