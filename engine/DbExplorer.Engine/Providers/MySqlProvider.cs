@@ -101,6 +101,14 @@ public sealed class MySqlProvider : IDatabaseProvider
             }
         }
 
+        await ForeignKeyMetadata.LoadAsync(connection, tableMap, """
+            SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
+                   REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+            FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+            WHERE LOWER(TABLE_SCHEMA) = LOWER(DATABASE()) AND REFERENCED_TABLE_NAME IS NOT NULL
+            ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION;
+            """, ct);
+
         return new DatabaseSchemaResponse(
             config.Id,
             DatabaseKind.MySql,

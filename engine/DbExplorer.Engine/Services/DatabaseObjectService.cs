@@ -20,22 +20,24 @@ public sealed class DatabaseObjectService(ProjectService projects, QueryExecutio
         var (connection, provider, tunnel) = await queries.OpenConnectionAsync(project, config, ct, request.Database);
         using (tunnel)
         await using (connection)
-        {
-            return provider.Kind switch
-            {
-                DatabaseKind.Sqlite => await SqliteDdl(connection, request, ct),
-                DatabaseKind.MySql => await MySqlDdl(connection, provider.FormatQualifiedTable(request.Schema, request.Name), ct),
-                DatabaseKind.Postgres => await PostgresDdl(connection, provider, request, ct),
-                DatabaseKind.SqlServer => await Task.Run(() => SqlServerDdl((SqlConnection)connection, request, ct), ct),
-                DatabaseKind.Firebird => await FirebirdDdl(connection, provider, request, ct),
-                _ => throw new NotSupportedException("DDL scripting is unavailable for this provider.")
-            };
-        }
+            return await GetDdlAsync(connection, provider, request, ct);
     }
+
+    internal static async Task<string> GetDdlAsync(DbConnection connection, IDatabaseProvider provider, DatabaseObjectRequest request, CancellationToken ct)
+        => provider.Kind switch
+        {
+            DatabaseKind.Sqlite => await SqliteDdl(connection, request, ct),
+            DatabaseKind.MySql => await MySqlDdl(connection, provider.FormatQualifiedTable(request.Schema, request.Name), ct),
+            DatabaseKind.Postgres => await PostgresDdl(connection, provider, request, ct),
+            DatabaseKind.SqlServer => await Task.Run(() => SqlServerDdl((SqlConnection)connection, request, ct), ct),
+            DatabaseKind.Firebird => await FirebirdDdl(connection, provider, request, ct),
+            _ => throw new NotSupportedException("DDL scripting is unavailable for this provider.")
+        };
 
     public async Task ChangeAsync(string projectId, string connectionId, ChangeDatabaseObjectRequest request, CancellationToken ct)
     {
         var (project, config) = GetTarget(projectId, connectionId);
+        ConnectionSafeguards.RequireWritable(config);
         if (request.Operation is not ("rename" or "drop") || request.ObjectType is not ("TABLE" or "VIEW"))
             throw new ArgumentException("Invalid object operation.");
         if (request.Operation == "rename" && (request.ObjectType != "TABLE" || string.IsNullOrWhiteSpace(request.NewName)))

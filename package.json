@@ -7,7 +7,8 @@
     "dev": "concurrently -n ENGINE,UI -c cyan,green \"pnpm dev:engine\" \"pnpm dev:ui\"",
     "dev:engine": "dotnet run --project engine/DbExplorer.Engine/DbExplorer.Engine.csproj -- --dev",
     "dev:ui": "vite",
-    "test": "vitest run",
+    "test": "vitest run src",
+    "test:e2e": "playwright test",
     "test:engine": "dotnet test engine/DbExplorer.slnx",
     "test:all": "pnpm test && pnpm test:engine",
     "build:ui": "tsc --noEmit && vite build",
@@ -31,6 +32,7 @@
     "zustand": "^5.0.5"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/vite": "^4.1.7",
     "@tauri-apps/cli": "^2.5.0",
     "@types/node": "^22.15.0",

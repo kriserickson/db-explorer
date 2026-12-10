@@ -2,6 +2,10 @@
 node_modules/
 .pnpm-store/
 
+# Browser tests
+playwright-report/
+test-results/
+
 # Build outputs
 dist/
 dist-ssr/

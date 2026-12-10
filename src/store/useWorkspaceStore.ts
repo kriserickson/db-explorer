@@ -7,6 +7,7 @@ import type {
   ExecuteQueryResponse,
   ProjectManifest,
   QueryRunItem,
+  ResultFilter,
   SessionStatus,
 } from '../api/types';
 import { choiceDialog, confirmDialog, promptDialog } from './useDialogStore';
@@ -78,6 +79,7 @@ export interface ResultTarget {
   sortColumn?: string | null;
   sortDirection?: 'asc' | 'desc' | null;
   canPageAndSort?: boolean;
+  filters?: ResultFilter[];
 }
 
 export interface AiFixRequestSnapshot {
@@ -227,10 +229,11 @@ interface WorkspaceState {
   deleteSshProfile: (sshProfileId: string) => Promise<void>;
 
   // Query Execution, Sessions, Transactions, History & Grid Edits (scoped by queryId + resultSetIndex)
-  runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null }) => Promise<void>;
+  runActiveQuery: (sqlOverride?: string, targetOverride?: { connectionId: string; database?: string | null; filters?: ResultFilter[] }) => Promise<void>;
   rerunTabQuery: (projectId: string, tabId: string, target: ResultTarget) => Promise<void>;
   goToResultPage: (page: number) => Promise<void>;
   setGridPageSize: (pageSize: number) => Promise<void>;
+  filterActiveResult: (filters: ResultFilter[]) => Promise<void>;
   sortActiveResult: (columnName: string | null, direction: 'asc' | 'desc' | null) => Promise<void>;
   cancelActiveQuery: () => Promise<void>;
   executeTabTransactionAction: (
@@ -252,6 +255,7 @@ interface WorkspaceState {
   togglePendingDeleteRow: (rowIndex: number) => void;
   clearPendingEdits: () => void;
   clearPendingEditsForResult: (projectId: string, tabId: string, queryId: string, resultSetIndex: number) => void;
+  markDatabaseResultsStale: (projectId: string, connection: ConnectionConfig, database: string | null) => void;
   markResultStale: (projectId: string, tabId: string, queryId: string) => void;
 
   // Modals & UI
@@ -350,6 +354,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       sortColumn?: string | null;
       sortDirection?: 'asc' | 'desc' | null;
       sessionId?: string | null;
+      filters?: ResultFilter[];
+      preserveResultOnError?: boolean;
     }
   ) => {
     let queryId = generateQueryId();
@@ -396,6 +402,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortColumn,
         sortDirection,
         sessionId,
+        filters: queryOpts?.filters,
       });
       let result = await execute();
       if (result.azureFirewall && await offerAzureFirewallRule(result.azureFirewall)) {
@@ -407,6 +414,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           updateProjectTab(projectId, tabId, (item) => ({ ...item, activeQueryId: queryId }));
           result = await execute();
         }
+      }
+      if (result.error && queryOpts?.preserveResultOnError) {
+        updateProjectTab(projectId, tabId, (tab) => tab.activeQueryId === queryId
+          ? { ...tab, isExecuting: false, activeQueryId: targetTab?.activeQueryId ?? null } : tab);
+        set({ statusMessage: result.error });
+        return;
       }
       const setCount = result.resultSets?.length ?? 1;
       const liveDatabase = ownsTabSession && kind && isMultiDatabaseKind(kind)
@@ -425,6 +438,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortColumn: result.sortColumn ?? null,
         sortDirection: result.sortDirection ?? null,
         canPageAndSort: Boolean(result.canPageAndSort),
+        filters: queryOpts?.filters,
       };
       updateProjectTab(projectId, tabId, (t) =>
         t.activeQueryId === queryId
@@ -467,7 +481,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       });
     } catch (err) {
       updateProjectTab(projectId, tabId, (t) =>
-        t.activeQueryId === queryId ? { ...t, isExecuting: false } : t
+        t.activeQueryId === queryId
+          ? { ...t, isExecuting: false, activeQueryId: queryOpts?.preserveResultOnError ? (targetTab?.activeQueryId ?? null) : t.activeQueryId }
+          : t
       );
       set({
         statusMessage: `Execution failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1341,6 +1357,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         pageSize: get().gridPageSize,
         sortColumn: null,
         sortDirection: null,
+        filters: targetOverride?.filters,
       });
     },
 
@@ -1355,6 +1372,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortColumn: target.sortColumn ?? null,
         sortDirection: target.sortDirection ?? null,
         sessionId: target.sessionId,
+        filters: target.filters,
       });
     },
 
@@ -1370,6 +1388,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortColumn: target.sortColumn ?? null,
         sortDirection: target.sortDirection ?? null,
         sessionId: target.sessionId,
+        filters: target.filters,
       });
     },
 
@@ -1387,6 +1406,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortColumn: target.sortColumn ?? null,
         sortDirection: target.sortDirection ?? null,
         sessionId: target.sessionId,
+        filters: target.filters,
+      });
+    },
+
+    filterActiveResult: async (filters) => {
+      const { tabs, activeTabId, gridPageSize } = get();
+      const tab = tabs.find((t) => t.tabId === activeTabId);
+      const target = tab?.resultTarget;
+      if (!tab || !target || !tab.queryResult?.canFilter || tab.isExecuting) return;
+      await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
+        page: 1,
+        pageSize: target.pageSize ?? gridPageSize,
+        sortColumn: target.sortColumn,
+        sortDirection: target.sortDirection,
+        sessionId: target.sessionId,
+        filters,
+        preserveResultOnError: true,
       });
     },
 
@@ -1401,6 +1437,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortColumn: columnName,
         sortDirection: columnName ? (direction ?? 'asc') : null,
         sessionId: target.sessionId,
+        filters: target.filters,
       });
     },
 
@@ -1632,6 +1669,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         delete nextStaged[key];
         return { ...t, stagedByResult: nextStaged };
       });
+    },
+
+    markDatabaseResultsStale: (projectId, connection, database) => {
+      const state = get();
+      const tabs = state.activeProjectId === projectId ? state.tabs : state.tabsByProject[projectId] ?? [];
+      for (const tab of tabs) {
+        const result = tab.resultTarget;
+        if (result?.connectionId === connection.id && (!isMultiDatabaseKind(connection.kind) || result.database === database))
+          state.markResultStale(projectId, tab.tabId, result.queryId);
+      }
     },
 
     markResultStale: (projectId, tabId, queryId) => {

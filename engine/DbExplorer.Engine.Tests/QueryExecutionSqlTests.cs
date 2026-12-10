@@ -295,6 +295,9 @@ public sealed class QueryExecutionSqlTests : IDisposable
         Assert.Equal(
             "SELECT * FROM \"ORDERS\" ORDER BY \"TOTAL\" ASC ROWS 101 TO 201",
             QueryExecutionService.BuildPagedSortedSql("SELECT * FROM \"ORDERS\";", DatabaseKind.Firebird, firebird, 100, 101, "TOTAL", "asc"));
+        Assert.Equal(
+            "SELECT * FROM (SELECT FIRST 1 * FROM \"PO\") \"_dbexp_page\" ROWS 1 TO 101",
+            QueryExecutionService.BuildPagedSortedSql("SELECT FIRST 1 * FROM \"PO\";", DatabaseKind.Firebird, firebird, 0, 101, null, null));
 
         // Existing LIMIT query wraps as derived table
         Assert.Equal(
@@ -386,5 +389,21 @@ public sealed class QueryExecutionSqlTests : IDisposable
             CancellationToken.None);
         Assert.Equal([1L, 2L], dupP1.Rows.Select(r => Convert.ToInt64(r[0])).ToArray());
         Assert.Equal([3L, 4L], dupP2.Rows.Select(r => Convert.ToInt64(r[0])).ToArray());
+    }
+
+    [Fact]
+    public void GridFilterSql_HandlesFirebirdParametersAndRejectsFirebirdCtes()
+    {
+        var firebird = new FirebirdProvider();
+        Assert.Null(GridFilterSql.WrapSource("WITH c AS (SELECT 1 AS id FROM RDB$DATABASE) SELECT * FROM c;", DatabaseKind.Firebird));
+
+        var source = GridFilterSql.WrapSource("SELECT * FROM \"ORDERS\";", DatabaseKind.Firebird);
+        Assert.NotNull(source);
+
+        var parameters = new List<(string Name, string Value)>();
+        var sql = GridFilterSql.Apply(source!, firebird, [new ResultFilter("NOTE", "contains", "100% AbC")], parameters);
+        Assert.Contains("LOWER(CAST(\"NOTE\" AS varchar(8191))) LIKE @p0 ESCAPE '!'", sql);
+        Assert.DoesNotContain("LOWER(@p0)", sql);
+        Assert.Equal([("@p0", "%100!% abc%")], parameters);
     }
 }

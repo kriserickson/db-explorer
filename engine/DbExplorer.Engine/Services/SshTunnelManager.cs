@@ -143,6 +143,7 @@ public sealed class SshTunnelManager : IDisposable
         catch (Exception ex)
         {
             sw.Stop();
+            EngineDiagnostics.Failure("Test SSH connection", ex);
             return new SshTestResponse(false, ex.Message, sw.ElapsedMilliseconds);
         }
     }

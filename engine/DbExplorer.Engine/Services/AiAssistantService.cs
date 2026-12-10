@@ -174,15 +174,16 @@ public sealed partial class AiAssistantService
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Browser disconnected or user clicked Stop
+            Serilog.Log.Information("AI stream cancelled");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
-            // Provider HttpClient timeout while browser is still connected — emit a terminal SSE error!
+            EngineDiagnostics.Failure("AI stream timeout", ex);
             await WriteSseAsync("error", new { message = "AI provider request timed out." }, CancellationToken.None);
         }
         catch (Exception ex)
         {
+            EngineDiagnostics.Failure("AI stream", ex);
             if (!ct.IsCancellationRequested)
             {
                 await WriteSseAsync("error", new { message = ex.Message }, CancellationToken.None);
@@ -282,6 +283,7 @@ public sealed partial class AiAssistantService
         }
         catch (Exception ex)
         {
+            EngineDiagnostics.Failure("AI sample approval", ex);
             return new AiApprovalResultResponse(approvalId, false, Error: ex.Message);
         }
     }
@@ -1775,6 +1777,7 @@ public sealed partial class AiAssistantService
         catch (Exception ex)
         {
             sw.Stop();
+            EngineDiagnostics.Failure("Test AI connection", ex);
             return new AiTestResponse(false, ex.Message, sw.ElapsedMilliseconds, null, provider, model);
         }
     }
@@ -1933,6 +1936,7 @@ public sealed partial class AiAssistantService
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            EngineDiagnostics.Failure("List AI models", ex);
             return new AiModelsResponse(provider, "none", [], $"Could not fetch models ({ex.Message}). Click Refresh to retry.");
         }
     }

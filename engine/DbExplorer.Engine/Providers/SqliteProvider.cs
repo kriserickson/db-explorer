@@ -85,10 +85,13 @@ public sealed class SqliteProvider : IDatabaseProvider
             }
         }
 
+        var primaryColumns = new Dictionary<string, Dictionary<int, string>>(StringComparer.OrdinalIgnoreCase);
+        var implicitReferences = new List<(List<SchemaForeignKeyInfo> Keys, string Name, string Column, string RefTable, int Position)>();
         foreach (var (name, objType, hasRowId) in tableRows)
         {
             var columns = new List<SchemaColumnInfo>();
             var fks = new List<SchemaForeignKeyInfo>();
+            var keys = primaryColumns[name] = new();
 
             await using (var colCmd = connection.CreateCommand())
             {
@@ -100,7 +103,9 @@ public sealed class SqliteProvider : IDatabaseProvider
                     var dataType = reader.IsDBNull(2) ? "TEXT" : reader.GetString(2);
                     var notNull = reader.GetInt32(3) != 0;
                     var defaultVal = reader.IsDBNull(4) ? null : reader.GetValue(4)?.ToString();
-                    var pk = reader.GetInt32(5) > 0;
+                    var keyPosition = reader.GetInt32(5);
+                    var pk = keyPosition > 0;
+                    if (pk) keys.Add(keyPosition, colName);
                     var isAutoInc = pk && dataType.Equals("INTEGER", StringComparison.OrdinalIgnoreCase);
 
                     columns.Add(new SchemaColumnInfo(colName, dataType, !notNull && !pk, pk, isAutoInc, defaultVal));
@@ -117,12 +122,20 @@ public sealed class SqliteProvider : IDatabaseProvider
                     var id = reader.GetInt32(0);
                     var refTable = reader.GetString(2);
                     var fromCol = reader.GetString(3);
-                    var toCol = reader.IsDBNull(4) ? "id" : reader.GetString(4);
-                    fks.Add(new SchemaForeignKeyInfo($"fk_{name}_{id}", fromCol, "main", refTable, toCol));
+                    var keyName = $"fk_{name}_{id}";
+                    if (reader.IsDBNull(4))
+                        implicitReferences.Add((fks, keyName, fromCol, refTable, reader.GetInt32(1) + 1));
+                    else fks.Add(new SchemaForeignKeyInfo(keyName, fromCol, "main", refTable, reader.GetString(4)));
                 }
             }
 
             objects.Add(new SchemaTableInfo("main", name, objType, columns, fks, hasRowId));
+        }
+
+        foreach (var fk in implicitReferences)
+        {
+            if (primaryColumns.TryGetValue(fk.RefTable, out var keys) && keys.TryGetValue(fk.Position, out var column))
+                fk.Keys.Add(new(fk.Name, fk.Column, "main", fk.RefTable, column));
         }
 
         return new DatabaseSchemaResponse(

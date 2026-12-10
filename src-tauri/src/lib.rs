@@ -1,4 +1,9 @@
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use keyring::Entry;
 use rand::RngCore;
@@ -8,6 +13,7 @@ use tauri::menu::PredefinedMenuItem;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
@@ -27,6 +33,7 @@ struct ReadySignal {
 struct EngineState {
     connection: EngineConnection,
     child: Mutex<Option<CommandChild>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 struct UpdaterState {
@@ -108,6 +115,33 @@ fn generate_session_token() -> String {
     let mut raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut raw);
     STANDARD.encode(raw)
+}
+
+fn record_desktop_failure(directory: &Path, event: &str) {
+    // The engine owns the rolling logs. Keep the latest desktop failure even if the engine never started.
+    if std::fs::create_dir_all(directory).is_ok() {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let _ = std::fs::write(
+            directory.join("desktop-failure.log"),
+            format!("Unix time {}: {event}\n", timestamp.as_secs()),
+        );
+    }
+}
+
+fn open_log_folder(app: &tauri::AppHandle) {
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let directory = app.path().app_log_dir()?;
+        std::fs::create_dir_all(&directory)?;
+        app.opener().open_path(directory.to_string_lossy(), None::<&str>)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        app.dialog()
+            .message(format!("Could not open the log folder. {error}"))
+            .title("DB Explorer")
+            .kind(MessageDialogKind::Error)
+            .show(|_| {});
+    }
 }
 
 fn build_app_menu<R: tauri::Runtime>(
@@ -253,6 +287,10 @@ fn build_app_menu<R: tauri::Runtime>(
         menu_builder = menu_builder.item(&window_menu);
     }
 
+    let open_logs = MenuItemBuilder::with_id("open-log-folder", "Open Log Folder").build(app)?;
+    let help_menu = SubmenuBuilder::new(app, "Help").item(&open_logs).build()?;
+    menu_builder = menu_builder.item(&help_menu);
+
     let menu = menu_builder.build()?;
     let project_items = ProjectMenuItems {
         new_connection,
@@ -273,6 +311,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .manage(UpdaterState {
             enabled: updater_enabled,
         });
@@ -283,12 +322,19 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            let log_dir = app.path().app_log_dir().ok();
+            let record_failure = |event: &str| {
+                if let Some(directory) = &log_dir {
+                    record_desktop_failure(directory, event);
+                }
+            };
             let (menu, project_menu_items) = build_app_menu(app.handle())?;
             app.set_menu(menu)?;
             app.manage(project_menu_items);
 
             let session_token = generate_session_token();
             let vault_master_key = load_or_create_vault_key().map_err(|error| {
+                record_failure("Desktop could not access the vault key");
                 let message = format!(
                     "Could not access the DB Explorer vault key in the OS credential store: {error}"
                 );
@@ -303,10 +349,17 @@ pub fn run() {
             let sidecar_cmd = app
                 .shell()
                 .sidecar("db-explorer-engine")
-                .expect("Failed to locate C# sidecar binary (run pnpm build:sidecar first)");
+                .inspect_err(|_| record_failure("Desktop could not locate the engine"))
+                .expect("Failed to locate C# sidecar binary (run pnpm build:sidecar first)")
+                .env("DBEXPLORER_DESKTOP_VERSION", app.package_info().version.to_string());
+            let sidecar_cmd = match &log_dir {
+                Some(directory) => sidecar_cmd.env("DBEXPLORER_LOG_DIR", directory),
+                None => sidecar_cmd,
+            };
 
             let (mut rx, mut child) = sidecar_cmd
                 .spawn()
+                .inspect_err(|_| record_failure("Desktop could not spawn the engine"))
                 .expect("Failed to spawn C# sidecar process");
 
             let handshake = serde_json::json!({
@@ -316,6 +369,7 @@ pub fn run() {
             let line = format!("{}\n", handshake);
             child
                 .write(line.as_bytes())
+                .inspect_err(|_| record_failure("Desktop could not initialize the engine"))
                 .expect("Failed to send handshake to C# sidecar");
 
             let port = tauri::async_runtime::block_on(async {
@@ -331,7 +385,26 @@ pub fn run() {
                         }
                     }
                 }
+                record_failure("Engine exited before reporting readiness");
                 panic!("C# sidecar exited before announcing readiness");
+            });
+
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let shutdown_flag = Arc::clone(&shutting_down);
+            tauri::async_runtime::spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    if let CommandEvent::Terminated(payload) = event {
+                        if !shutdown_flag.load(Ordering::Relaxed) {
+                            if let Some(directory) = &log_dir {
+                                record_desktop_failure(directory, &format!(
+                                    "Engine exited unexpectedly (code {:?}, signal {:?})",
+                                    payload.code, payload.signal,
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                }
             });
 
             app.manage(EngineState {
@@ -340,11 +413,16 @@ pub fn run() {
                     session_token,
                 },
                 child: Mutex::new(Some(child)),
+                shutting_down,
             });
 
             Ok(())
         })
         .on_menu_event(|app, event| {
+            if event.id().as_ref() == "open-log-folder" {
+                open_log_folder(app);
+                return;
+            }
             #[cfg(debug_assertions)]
             if tauri::is_dev() && event.id().as_ref() == "view-devtools" {
                 if let Some(window) = app.get_webview_window("main") {
@@ -364,6 +442,7 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(state) = app_handle.try_state::<EngineState>() {
+                    state.shutting_down.store(true, Ordering::Relaxed);
                     if let Ok(mut guard) = state.child.lock() {
                         if let Some(child) = guard.take() {
                             let _ = child.kill();

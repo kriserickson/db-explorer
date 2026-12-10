@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Text;
@@ -6,6 +7,7 @@ using System.Text.RegularExpressions;
 using DbExplorer.Engine.Models;
 using DbExplorer.Engine.Providers;
 using Microsoft.Data.Sqlite;
+using Serilog;
 
 namespace DbExplorer.Engine.Services;
 
@@ -51,6 +53,7 @@ public sealed partial class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
             ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
 
+        ConnectionSafeguards.RequireWritable(config);
         var session = await GetOrOpenSessionAsync(sessionId, project, config, req.Database, ct);
         if (!await session.TryEnterAsync(ct))
         {
@@ -66,6 +69,7 @@ public sealed partial class QueryExecutionService
         }
         catch (Exception ex)
         {
+            EngineDiagnostics.Failure("Session transaction", ex, config.Kind);
             shouldInvalidate = session.Connection.State != System.Data.ConnectionState.Open;
             var fallbackStatus = session.IsClosing
                 ? session.ToStatus()
@@ -114,14 +118,16 @@ public sealed partial class QueryExecutionService
             portOverride = lease.LocalPort;
         }
 
+        DbConnection? conn = null;
         try
         {
-            var conn = provider.CreateReadOnlyConnection(config, password, hostOverride, portOverride, databaseOverride);
+            conn = provider.CreateReadOnlyConnection(config, password, hostOverride, portOverride, databaseOverride);
             await conn.OpenAsync(ct);
             return (conn, provider, lease);
         }
         catch
         {
+            if (conn is not null) await conn.DisposeAsync();
             lease?.Dispose();
             throw;
         }
@@ -213,7 +219,9 @@ public sealed partial class QueryExecutionService
 
         try
         {
-            var conn = provider.CreateConnection(config, password, hostOverride, portOverride, databaseOverride);
+            var conn = config.ReadOnly && config.Kind == DatabaseKind.Sqlite
+                ? provider.CreateReadOnlyConnection(config, password, hostOverride, portOverride, databaseOverride)
+                : provider.CreateConnection(config, password, hostOverride, portOverride, databaseOverride);
             return (conn, provider, lease);
         }
         catch
@@ -319,7 +327,7 @@ public sealed partial class QueryExecutionService
                 var builder = new SqliteConnectionStringBuilder
                 {
                     DataSource = path,
-                    Mode = isMemory ? SqliteOpenMode.Memory : SqliteOpenMode.ReadWrite
+                    Mode = isMemory ? SqliteOpenMode.Memory : config.ReadOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite
                 };
                 await using var sqliteConn = new SqliteConnection(builder.ToString());
                 await sqliteConn.OpenAsync(ct);
@@ -339,6 +347,7 @@ public sealed partial class QueryExecutionService
         catch (Exception ex)
         {
             sw.Stop();
+            EngineDiagnostics.Failure("Test connection", ex, config.Kind);
             return new ConnectionTestResponse(false, ex.Message, sw.ElapsedMilliseconds, AzureFirewall: (ex as AzureFirewallException)?.Offer);
         }
     }
@@ -412,6 +421,8 @@ public sealed partial class QueryExecutionService
         CancellationTokenSource? sessionLinkedCts = null;
         DbConnection? ephemeralConn = null;
         TunnelLease? ephemeralTunnel = null;
+        DbTransaction? readOnlyTransaction = null;
+        var phase = "open connection";
 
         try
         {
@@ -420,7 +431,20 @@ public sealed partial class QueryExecutionService
             IDatabaseProvider provider;
             CancellationToken execCt;
 
-            if (!string.IsNullOrWhiteSpace(req.SessionId))
+            if (config.ReadOnly)
+            {
+                ConnectionSafeguards.ValidateReadOnlySql(req.Sql, config.Kind);
+                if (!string.IsNullOrWhiteSpace(req.SessionId)) await _sessions.CloseSessionAsync(req.SessionId);
+                var enforced = SupportsDatabaseEnforcedReadOnly(config.Kind);
+                var opened = enforced
+                    ? await OpenReadOnlyConnectionAsync(project, config, linkedCts.Token, req.Database)
+                    : await OpenConnectionAsync(project, config, linkedCts.Token, req.Database);
+                conn = ephemeralConn = opened.Connection;
+                ephemeralTunnel = opened.Tunnel;
+                provider = opened.Provider;
+                execCt = linkedCts.Token;
+            }
+            else if (!string.IsNullOrWhiteSpace(req.SessionId))
             {
                 persistentSession = await GetOrOpenSessionAsync(
                     req.SessionId, project, config, req.Database, linkedCts.Token);
@@ -429,6 +453,7 @@ public sealed partial class QueryExecutionService
                     throw new OperationCanceledException("Database session was closed before query execution began.");
                 }
                 sessionLockHeld = true;
+                persistentSession.CurrentQuery = new(DateTimeOffset.UtcNow, DatabaseInsightsService.ShortSql(req.Sql)!);
                 sessionLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token, persistentSession.ClosingToken);
                 execCt = sessionLinkedCts.Token;
                 conn = persistentSession.Connection;
@@ -451,9 +476,14 @@ public sealed partial class QueryExecutionService
                     cachedSchema = await provider.IntrospectSchemaAsync(conn, config, execCt);
                     _appDb.SaveSchemaCache(cachedSchema, effectiveDb ?? cachedSchema.DatabaseName);
                 }
-                catch { /* Schema cache warm-up is best-effort */ }
+                catch (Exception error) { EngineDiagnostics.Failure("Warm schema cache", error, config.Kind); }
             }
 
+            phase = "begin read-only transaction";
+            if (config.ReadOnly && provider.SupportsDatabaseEnforcedReadOnly)
+                readOnlyTransaction = await provider.BeginReadOnlyTransactionAsync(conn, execCt);
+
+            phase = "prepare statement";
             var batches = config.Kind == DatabaseKind.SqlServer
                 ? SplitSqlServerGoBatches(req.Sql)
                 : [req.Sql];
@@ -462,6 +492,8 @@ public sealed partial class QueryExecutionService
             var resultSets = new List<QueryResultSet>();
             var totalRows = 0;
             var totalAffected = 0;
+            // Firebird's driver prepares the statement without executing it for KeyInfo alone.
+            var readerBehavior = config.Kind == DatabaseKind.Firebird ? CommandBehavior.Default : CommandBehavior.KeyInfo;
 
             var normalizedSortCol = string.IsNullOrWhiteSpace(req.SortColumn) ? null : req.SortColumn.Trim();
             var normalizedSortDir = normalizedSortCol is null
@@ -471,7 +503,13 @@ public sealed partial class QueryExecutionService
                 req.PageSize.HasValue || req.Page > 1 || normalizedSortCol is not null;
             var isSingleReadOnlySelect =
                 nonEmptyBatches.Count == 1 && IsSingleReadOnlySelect(nonEmptyBatches[0], config.Kind);
-            var applyServerPaging = serverPagingRequested && isSingleReadOnlySelect;
+            var filters = req.Filters ?? [];
+            var filterSource = isSingleReadOnlySelect
+                ? GridFilterSql.WrapSource(SplitTopLevelStatements(nonEmptyBatches[0], config.Kind)[0], config.Kind)
+                : null;
+            if (filters.Count > 0 && filterSource is null)
+                throw new ArgumentException("Apply column filters to a single SELECT with named result columns.");
+            var applyServerPaging = (serverPagingRequested || filters.Count > 0) && isSingleReadOnlySelect;
 
             var effectivePage = applyServerPaging ? Math.Max(1, req.Page) : 1;
             var effectivePageSize = applyServerPaging
@@ -488,16 +526,21 @@ public sealed partial class QueryExecutionService
 
                 foreach (var commandSql in commandsToRun)
                 {
+                    phase = "prepare statement";
                     var cmdStatements = commandsToRun.Count > 1 ? [commandSql] : batchStatements;
                     var isSingleStatement = cmdStatements.Count == 1;
                     var sqlToExecute = commandSql;
                     var batchMaxRows = Math.Clamp(req.MaxRows, 1, 50_000);
 
+                    var filterParameters = new List<(string Name, string Value)>();
                     if (applyServerPaging && isSingleStatement)
                     {
                         var tieBreakers = ResolveStableOrderColumns(cmdStatements[0], cachedSchema, config.Kind);
+                        var filteredSql = filters.Count == 0
+                            ? cmdStatements[0]
+                            : GridFilterSql.Apply(filterSource!, provider, filters, filterParameters);
                         var rewrite = TryBuildPagedSortedSql(
-                            cmdStatements[0],
+                            filteredSql,
                             config.Kind,
                             provider,
                             (long)(effectivePage - 1) * effectivePageSize,
@@ -506,6 +549,8 @@ public sealed partial class QueryExecutionService
                             normalizedSortDir,
                             tieBreakers);
 
+                        if (!rewrite.Applied && filters.Count > 0)
+                            throw new ArgumentException("This query cannot be paged with column filters.");
                         if (rewrite.Applied)
                         {
                             sqlToExecute = rewrite.Sql;
@@ -515,22 +560,29 @@ public sealed partial class QueryExecutionService
                     }
 
                     await using var cmd = conn.CreateCommand();
-                    if (persistentSession?.ManagedTransaction is not null)
-                    {
-                        cmd.Transaction = persistentSession.ManagedTransaction;
-                    }
+                    cmd.Transaction = readOnlyTransaction ?? persistentSession?.ManagedTransaction;
                     cmd.CommandText = sqlToExecute;
                     cmd.CommandTimeout = 60;
+                    foreach (var (name, value) in filterParameters)
+                    {
+                        var parameter = cmd.CreateParameter();
+                        parameter.ParameterName = name;
+                        parameter.Value = value;
+                        cmd.Parameters.Add(parameter);
+                    }
 
-                    await using var reader = await cmd.ExecuteReaderAsync(System.Data.CommandBehavior.KeyInfo, execCt);
+                    phase = "execute statement";
+                    await using var reader = await cmd.ExecuteReaderAsync(readerBehavior, execCt);
                     do
                     {
-                        var columns = ReadColumns(reader);
+                        phase = "read columns";
+                        var columns = ReadColumns(reader, config.Kind);
                         if (columns.Count == 0) continue;
 
                         var rows = new List<object?[]>();
                         var truncated = false;
 
+                        phase = "fetch rows";
                         while (await reader.ReadAsync(execCt))
                         {
                             if (rows.Count >= batchMaxRows)
@@ -549,7 +601,9 @@ public sealed partial class QueryExecutionService
                         }
 
                         var idx = resultSets.Count;
-                        var editability = _gridEdit.AnalyzeEditability(
+                        var editability = config.ReadOnly
+                            ? new EditabilityReport(false, ConnectionSafeguards.WriteBlocked, null, null, [], [])
+                            : _gridEdit.AnalyzeEditability(
                             isSingleStatement ? cmdStatements[0] : commandSql,
                             columns,
                             cachedSchema,
@@ -577,6 +631,7 @@ public sealed partial class QueryExecutionService
                 }
             }
 
+            phase = "finalize results";
             SessionStatus? sessionStatus = null;
             if (persistentSession is not null)
             {
@@ -606,6 +661,8 @@ public sealed partial class QueryExecutionService
 
             var canPageAndSort = serverPagingApplied && resultSets.Count == 1;
 
+            Log.Information("{DatabaseKind} query completed (read-only {ReadOnly}, {ResultSets} result sets, {Rows} rows, {Affected} affected) in {ElapsedMs} ms",
+                config.Kind, config.ReadOnly, resultSets.Count, totalRows, totalAffected, sw.ElapsedMilliseconds);
             return new ExecuteQueryResponse(
                 queryId,
                 primary.Columns,
@@ -623,12 +680,16 @@ public sealed partial class QueryExecutionService
                 canPageAndSort ? normalizedSortCol : null,
                 canPageAndSort ? normalizedSortDir : null,
                 canPageAndSort,
-                Session: sessionStatus
+                Session: sessionStatus,
+                CanFilter: canPageAndSort && filterSource is not null &&
+                    primary.Columns.Count > 0 && primary.Columns.All(c => !string.IsNullOrWhiteSpace(c.Name)) &&
+                    primary.Columns.Select(c => c.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() == primary.Columns.Count
             );
         }
         catch (Exception ex)
         {
             sw.Stop();
+            EngineDiagnostics.Failure("Execute query", ex, config.Kind, phase);
             SessionStatus? errorSessionStatus = null;
             if (persistentSession is not null && sessionLockHeld && !persistentSession.IsClosing)
             {
@@ -667,17 +728,22 @@ public sealed partial class QueryExecutionService
                 : null;
             if (sessionLockHeld && persistentSession is not null)
             {
+                persistentSession.CurrentQuery = null;
                 persistentSession.Exit();
             }
             if (brokenSession is not null)
             {
                 await _sessions.InvalidateBrokenSessionAsync(brokenSession);
             }
-            if (ephemeralConn is not null)
+            try
             {
-                await ephemeralConn.DisposeAsync();
+                if (readOnlyTransaction is not null) await readOnlyTransaction.DisposeAsync();
             }
-            ephemeralTunnel?.Dispose();
+            finally
+            {
+                if (ephemeralConn is not null) await ephemeralConn.DisposeAsync();
+                ephemeralTunnel?.Dispose();
+            }
         }
     }
 
@@ -697,6 +763,7 @@ public sealed partial class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
             ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
 
+        if (!dryRun) ConnectionSafeguards.RequireWritable(config);
         if (dryRun)
         {
             var provider = _providers.Resolve(config.Kind);
@@ -770,7 +837,7 @@ public sealed partial class QueryExecutionService
         }
     }
 
-    private static List<ResultColumnInfo> ReadColumns(DbDataReader reader)
+    private static List<ResultColumnInfo> ReadColumns(DbDataReader reader, DatabaseKind kind)
     {
         var result = new List<ResultColumnInfo>();
         if (reader.FieldCount == 0) return result;
@@ -797,8 +864,9 @@ public sealed partial class QueryExecutionService
             }
             return result;
         }
-        catch
+        catch (Exception error)
         {
+            EngineDiagnostics.Failure("Read detailed column metadata", error, kind);
             for (var i = 0; i < reader.FieldCount; i++)
             {
                 result.Add(new ResultColumnInfo(
@@ -1118,9 +1186,10 @@ public sealed partial class QueryExecutionService
             return new PagedSqlRewriteResult(clean, Applied: false);
         }
 
+        var alias = kind == DatabaseKind.Firebird ? provider.QuoteIdentifier("_dbexp_page") : "_dbexp_page";
         var wrapped = SqlDialectLexer.EndsInLineComment(innerSql, kind)
-            ? $"SELECT * FROM ({innerSql}\n) _dbexp_page"
-            : $"SELECT * FROM ({innerSql}) _dbexp_page";
+            ? $"SELECT * FROM ({innerSql}\n) {alias}"
+            : $"SELECT * FROM ({innerSql}) {alias}";
 
         if (hasSort)
         {

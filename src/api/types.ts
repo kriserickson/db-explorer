@@ -1,3 +1,5 @@
+export type ConnectionEnvironment = 'Unspecified' | 'Development' | 'Test' | 'Staging' | 'Production';
+
 export type DatabaseKind = 'Sqlite' | 'SqlServer' | 'Postgres' | 'MySql' | 'Firebird';
 
 export type SqlServerAuthMode =
@@ -25,6 +27,8 @@ export interface ConnectionConfig {
   id: string;
   name: string;
   kind: DatabaseKind;
+  environment?: ConnectionEnvironment;
+  readOnly?: boolean;
   host?: string | null;
   port?: number | null;
   database?: string | null;
@@ -107,6 +111,51 @@ export interface SchemaTableInfo {
   hasRowId?: boolean;
 }
 
+export interface SchemaEndpoint {
+  connectionId: string;
+  database: string | null;
+}
+
+export interface SchemaDifference {
+  name: string;
+  kind: 'Missing from target' | 'Different' | 'Target only';
+  details: string[];
+  sourceDdl?: string | null;
+  targetDdl?: string | null;
+}
+
+export interface SchemaComparison {
+  differences: SchemaDifference[];
+  migrationSql: string;
+  hasExecutableSql: boolean;
+}
+
+export interface CsvMapping {
+  sourceIndex: number;
+  targetColumn: string;
+}
+
+export interface CsvImportRequest {
+  database: string | null;
+  schema: string;
+  table: string;
+  content: string;
+  hasHeaders: boolean;
+  emptyAsNull: boolean;
+  mapping: CsvMapping[] | null;
+}
+
+export interface CsvImportPreview {
+  headers: string[];
+  columns: { name: string; dataType: string; required: boolean }[];
+  mapping: CsvMapping[];
+  sample: { line: number; values: string[] }[];
+  rowCount: number;
+  invalidRows: number;
+  issues: { line?: number | null; column?: string | null; message: string }[];
+  canImport: boolean;
+}
+
 export interface DatabaseSchemaResponse {
   connectionId: string;
   kind: DatabaseKind;
@@ -167,6 +216,61 @@ export interface SessionTransactionResponse {
   error?: string | null;
 }
 
+export interface ResultFilter {
+  column: string;
+  operator: 'equals' | 'contains' | 'is-null' | 'is-not-null';
+  value?: string;
+}
+
+export interface PlanNode {
+  operation: string;
+  detail?: string | null;
+  estimatedRows?: number | null;
+  cost?: number | null;
+  children: PlanNode[];
+}
+
+export interface QueryPlanResponse {
+  roots: PlanNode[];
+  raw: string;
+}
+
+export interface MonitoredSession {
+  id: string;
+  user?: string | null;
+  database?: string | null;
+  state: string;
+  seconds?: number | null;
+  openTransactions?: number | null;
+  wait?: string | null;
+  blockedBy?: string | null;
+  sql?: string | null;
+}
+
+export interface SessionMonitorResponse {
+  sessions: MonitoredSession[];
+  scope: string;
+  note?: string | null;
+}
+
+export interface SandboxDataRequest {
+  database: string | null;
+  schema: string;
+  table: string;
+  count: number;
+  seed: number;
+  previewHash?: string;
+}
+
+export interface SandboxDataPreview {
+  columns: string[];
+  sample: (string | null)[][];
+  notes: string[];
+  count: number;
+  previewHash: string;
+  canInsert: boolean;
+}
+
 export interface ExecuteQueryResponse {
   queryId: string;
   columns: ResultColumnInfo[];
@@ -184,6 +288,7 @@ export interface ExecuteQueryResponse {
   sortColumn?: string | null;
   sortDirection?: 'asc' | 'desc' | null;
   canPageAndSort?: boolean;
+  canFilter?: boolean;
   azureFirewall?: AzureFirewallOffer | null;
   unreadableCredential?: 'DatabasePassword' | 'SshPassword' | 'SshKeyPassphrase' | null;
   session?: SessionStatus | null;

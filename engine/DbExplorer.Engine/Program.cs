@@ -6,11 +6,21 @@ using DbExplorer.Engine.Providers;
 using DbExplorer.Engine.Services;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Serilog;
 
 var isDevMode = args.Contains("--dev") || Environment.GetEnvironmentVariable("DBEXPLORER_DEV") == "1";
 var listenPort = isDevMode
     ? int.TryParse(Environment.GetEnvironmentVariable("DBEXPLORER_PORT"), out var p) ? p : 5142
     : 0; // Ephemeral port when launched by Tauri sidecar
+
+using var diagnosticLogger = EngineDiagnostics.CreateLogger(isDevMode);
+Log.Logger = diagnosticLogger;
+Log.Information("Engine starting (desktop {DesktopVersion}, runtime {Runtime}, development {Development})",
+    Environment.GetEnvironmentVariable("DBEXPLORER_DESKTOP_VERSION"), Environment.Version, isDevMode);
+AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
+{
+    if (eventArgs.ExceptionObject is Exception error) EngineDiagnostics.Failure("Unhandled engine exception", error);
+};
 
 string? sessionToken = null;
 string? vaultMasterKey = null;
@@ -52,7 +62,9 @@ builder.Services.AddCors(opts =>
 });
 
 builder.Services.AddSingleton(new VaultService(vaultMasterKey));
-builder.Services.AddSingleton<AppDatabase>();
+builder.Services.AddSingleton(services => new AppDatabase(
+    services.GetRequiredService<VaultService>(),
+    isDevMode ? Environment.GetEnvironmentVariable("DBEXPLORER_DEV_DATA_DIR") : null));
 builder.Services.AddSingleton<ProjectService>();
 builder.Services.AddSingleton<SshTunnelManager>();
 builder.Services.AddSingleton<GridEditEngine>();
@@ -66,6 +78,9 @@ builder.Services.AddSingleton<DatabaseSessionManager>();
 builder.Services.AddSingleton<QueryExecutionService>();
 builder.Services.AddSingleton<DatabaseObjectService>();
 builder.Services.AddSingleton<DatabaseTransferService>();
+builder.Services.AddSingleton<SchemaCompareService>();
+builder.Services.AddSingleton<CsvImportService>();
+builder.Services.AddSingleton<DatabaseInsightsService>();
 builder.Services.AddMemoryCache();
 builder.Services.AddHttpClient("azure-arm").ConfigurePrimaryHttpMessageHandler(() =>
     new HttpClientHandler { AllowAutoRedirect = false });
@@ -74,6 +89,7 @@ builder.Services.AddHttpClient("ai");
 builder.Services.AddSingleton<AiAssistantService>();
 
 var app = builder.Build();
+app.Use(EngineDiagnostics.LogRequestAsync);
 app.UseCors();
 
 // Enforce one-time Bearer token when spawned by Tauri
@@ -107,19 +123,29 @@ api.AddEndpointFilter(async (context, next) =>
 {
     try
     {
-        return await next(context);
+        var result = await next(context);
+        EngineDiagnostics.NoteResult(context.HttpContext, result);
+        return result;
+    }
+    catch (ReadOnlyConnectionException ex)
+    {
+        EngineDiagnostics.Failure("Read-only operation", ex);
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status403Forbidden);
     }
     catch (AzureFirewallException ex)
     {
+        EngineDiagnostics.Failure("Azure firewall access", ex);
         return Results.Conflict(new { error = ex.Message, azureFirewall = ex.Offer });
     }
     catch (UnreadableCredentialException ex)
     {
+        EngineDiagnostics.Failure("Read stored credential", ex);
         return Results.Conflict(new { error = ex.Message });
     }
 });
 
 api.MapGet("/health", () => Results.Ok(new { status = "ok", engine = "DbExplorer.Engine", runtime = Environment.Version.ToString() }));
+api.MapPost(EngineDiagnostics.FrontendRoute, EngineDiagnostics.RecordFrontendEvent);
 
 // Projects & Named SQL Files
 api.MapGet("/projects", (ProjectService svc) => Results.Ok(svc.ListProjects()));
@@ -205,8 +231,13 @@ api.MapPost("/projects/{projectId}/files/{fileId}/revert/{historyId:long}", (str
     => Results.Ok(svc.RevertSqlFile(projectId, fileId, historyId, req?.CurrentBufferContent)));
 
 // Connections, SSH Profiles, Multi-DB Listing & Schema
-api.MapPost("/projects/{projectId}/connections", (string projectId, UpsertConnectionRequest req, ProjectService svc)
-    => Results.Ok(svc.UpsertConnection(projectId, req)));
+api.MapPost("/projects/{projectId}/connections", async (
+    string projectId, UpsertConnectionRequest req, ProjectService svc, DatabaseSessionManager sessions) =>
+{
+    var connection = svc.UpsertConnection(projectId, req);
+    if (connection.ReadOnly) await sessions.CloseConnectionSessionsAsync(projectId, connection.Id);
+    return Results.Ok(connection);
+});
 api.MapDelete("/projects/{projectId}/connections/{connectionId}", (string projectId, string connectionId, ProjectService svc) =>
 {
     svc.DeleteConnection(projectId, connectionId);
@@ -244,10 +275,12 @@ var databaseActions = api.MapGroup("").AddEndpointFilter(async (context, next) =
     try { return await next(context); }
     catch (TimeoutException ex)
     {
+        EngineDiagnostics.Failure("Database action", ex);
         return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status504GatewayTimeout);
     }
-    catch (Exception ex) when (ex is not (AzureFirewallException or UnreadableCredentialException or OperationCanceledException))
+    catch (Exception ex) when (ex is not (AzureFirewallException or UnreadableCredentialException or OperationCanceledException or ReadOnlyConnectionException))
     {
+        EngineDiagnostics.Failure("Database action", ex);
         return Results.BadRequest(new { error = ex.GetBaseException().Message });
     }
 });
@@ -271,6 +304,30 @@ databaseActions.MapPost("/azure/firewall", async (AddAzureFirewallRequest req, A
     await svc.AddRuleAsync(req.Ticket, ct);
     return Results.NoContent();
 });
+
+databaseActions.MapPost("/projects/{projectId}/schema/compare",
+    async (string projectId, SchemaCompareRequest request, SchemaCompareService svc, CancellationToken ct) =>
+        Results.Ok(await svc.CompareAsync(projectId, request, ct)));
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/csv/preview",
+    async (string projectId, string connectionId, CsvImportRequest request, CsvImportService svc, CancellationToken ct) =>
+        Results.Ok(await svc.PreviewAsync(projectId, connectionId, request, ct)));
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/csv/import",
+    async (string projectId, string connectionId, CsvImportRequest request, CsvImportService svc, CancellationToken ct) =>
+        Results.Ok(new { importedRows = await svc.ImportAsync(projectId, connectionId, request, ct) }));
+
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/explain",
+    async (string projectId, string connectionId, QueryPlanRequest request, DatabaseInsightsService svc, CancellationToken ct) =>
+        Results.Ok(await svc.ExplainAsync(projectId, connectionId, request, ct)));
+databaseActions.MapGet("/projects/{projectId}/connections/{connectionId}/monitor",
+    async (string projectId, string connectionId, string? database, DatabaseInsightsService svc, CancellationToken ct) =>
+        Results.Ok(await svc.MonitorAsync(projectId, connectionId, database, ct)));
+
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/test-data/preview",
+    async (string projectId, string connectionId, SandboxDataRequest request, CsvImportService svc, CancellationToken ct) =>
+        Results.Ok(await svc.PreviewSandboxAsync(projectId, connectionId, request, ct)));
+databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/test-data/insert",
+    async (string projectId, string connectionId, SandboxDataRequest request, CsvImportService svc, CancellationToken ct) =>
+        Results.Ok(new { insertedRows = await svc.InsertSandboxAsync(projectId, connectionId, request, ct) }));
 
 // Query Execution, Persistent Sessions, Cancellation & History
 api.MapPost("/queries/execute", (ExecuteQueryRequest req, QueryExecutionService qsvc, CancellationToken ct)
@@ -313,6 +370,7 @@ api.MapPost("/ai/approvals/{approvalId}", (string approvalId, AiApprovalDecision
     => ai.ResolveSamplingApprovalAsync(approvalId, req.Approved, ct));
 
 await app.StartAsync();
+Log.Information("Engine ready");
 
 var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
 var boundUri = addresses?.Select(a => new Uri(a)).FirstOrDefault();
@@ -331,9 +389,10 @@ if (!isDevMode && Console.IsInputRedirected)
         {
             while (await Console.In.ReadLineAsync() is not null) { }
         }
-        catch { }
+        catch (Exception error) { EngineDiagnostics.Failure("Read desktop pipe", error); }
         await app.StopAsync();
     });
 }
 
 await app.WaitForShutdownAsync();
+Log.Information("Engine stopped");
