@@ -202,7 +202,9 @@ public sealed partial class CsvImportService
             };
             if (column.Schema.IsPrimaryKey) label = unique;
             var size = column.Length.GetValueOrDefault();
-            return size > 0 && label.Length > size ? label[..size] : label;
+            return size > 0 && label.Length > size
+                ? (column.Schema.IsPrimaryKey ? label[^size..] : label[..size])
+                : label;
         }
         if (type == typeof(Guid))
         {

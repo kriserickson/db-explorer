@@ -22,7 +22,11 @@ public sealed class DatabaseInsightsService(ProjectService projects, QueryExecut
         var (project, config) = Resolve(projectId, connectionId);
         try { ConnectionSafeguards.ValidateReadOnlySql(request.Sql, config.Kind); }
         catch (ReadOnlyConnectionException) { throw new ArgumentException("Choose a single SELECT statement to explain."); }
-        var statements = QueryExecutionService.SplitTopLevelStatements(request.Sql, config.Kind);
+        var batchSql = config.Kind == DatabaseKind.SqlServer
+            ? QueryExecutionService.SplitSqlServerGoBatches(request.Sql).FirstOrDefault(b => !string.IsNullOrWhiteSpace(b)) ?? request.Sql
+            : request.Sql;
+        var statements = QueryExecutionService.SplitTopLevelStatements(batchSql, config.Kind);
+        if (statements.Count != 1) throw new ArgumentException("Choose a single SELECT statement to explain.");
         var (connection, _, tunnel) = await queries.OpenConnectionAsync(project, config, ct, request.Database);
         using (tunnel)
         await using (connection)
@@ -83,9 +87,9 @@ public sealed class DatabaseInsightsService(ProjectService projects, QueryExecut
                 command.CommandText = "SET SHOWPLAN_XML OFF;";
                 await command.ExecuteNonQueryAsync(CancellationToken.None);
             }
-            catch (DbException)
+            catch (Exception)
             {
-                // A pooled connection must never retain SHOWPLAN mode.
+                // A pooled connection must never retain SHOWPLAN mode, and cleanup failures must not mask the primary error.
                 SqlConnection.ClearPool(connection);
             }
         }

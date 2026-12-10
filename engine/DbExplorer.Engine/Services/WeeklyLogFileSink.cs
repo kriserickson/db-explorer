@@ -12,6 +12,7 @@ internal sealed class WeeklyLogFileSink(string directory, long fileSizeLimitByte
     private readonly object _gate = new();
     private DateOnly _week;
     private Logger? _logger;
+    private bool _disposed;
 
     public void Emit(LogEvent logEvent)
     {
@@ -19,6 +20,7 @@ internal sealed class WeeklyLogFileSink(string directory, long fileSizeLimitByte
         var week = date.AddDays(-((int)date.DayOfWeek + 6) % 7);
         lock (_gate)
         {
+            if (_disposed) return;
             if (_logger is null || week > _week)
             {
                 _logger?.Dispose();
@@ -51,7 +53,9 @@ internal sealed class WeeklyLogFileSink(string directory, long fileSizeLimitByte
                 if (DateOnly.TryParseExact(name[..10], "yyyy-MM-dd", CultureInfo.InvariantCulture,
                     DateTimeStyles.None, out var week) && week < earliestWeek)
                 {
-                    File.Delete(path);
+                    try { File.Delete(path); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                 }
             }
         }
@@ -68,6 +72,11 @@ internal sealed class WeeklyLogFileSink(string directory, long fileSizeLimitByte
 
     public void Dispose()
     {
-        lock (_gate) _logger?.Dispose();
+        lock (_gate)
+        {
+            _disposed = true;
+            _logger?.Dispose();
+            _logger = null;
+        }
     }
 }

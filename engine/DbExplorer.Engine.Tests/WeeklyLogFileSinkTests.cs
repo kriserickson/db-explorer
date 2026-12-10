@@ -33,6 +33,36 @@ public sealed class WeeklyLogFileSinkTests
         }
     }
 
+    [Fact]
+    public void ExpiredCleanupContinuesPastLockedFilesAndDisposeIgnoresLateEvents()
+    {
+        var directory = Directory.CreateTempSubdirectory("dbexp-logs-lock-");
+        try
+        {
+            var expiredFirst = Path.Combine(directory.FullName, "db-explorer-2026-01-05.log");
+            var expiredSecond = Path.Combine(directory.FullName, "db-explorer-2026-01-12.log");
+            File.WriteAllText(expiredFirst, "old 1");
+            File.WriteAllText(expiredSecond, "old 2");
+
+            var sink = new WeeklyLogFileSink(directory.FullName);
+            using (var lockStream = new FileStream(expiredFirst, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var current = new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero);
+                var template = new MessageTemplateParser().Parse("Current week");
+                sink.Emit(new LogEvent(current, LogEventLevel.Information, null, template, []));
+                sink.Dispose();
+                // Late emit after Dispose must not throw.
+                sink.Emit(new LogEvent(current, LogEventLevel.Information, null, template, []));
+            }
+
+            Assert.False(File.Exists(expiredSecond));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     private static void WriteEvent(ILogger logger, DateTimeOffset time, string message)
     {
         var template = new MessageTemplateParser().Parse(message);

@@ -70,24 +70,25 @@ public sealed partial class CsvImportService(ProjectService projects, QueryExecu
         var columns = string.Join(", ", targets.Select(c => provider.QuoteIdentifier(c.Schema.Name)));
         var parameters = targets.Select((_, i) => provider.ParameterName(i)).ToArray();
         command.CommandText = $"INSERT INTO {provider.FormatQualifiedTable(schema, table)} ({columns}) VALUES ({string.Join(", ", parameters)});";
-        foreach (var name in parameters)
+        for (var i = 0; i < parameters.Length; i++)
         {
             var parameter = command.CreateParameter();
-            parameter.ParameterName = name;
+            parameter.ParameterName = parameters[i];
+            if (targets[i].ValueType == typeof(byte[]))
+                parameter.DbType = DbType.Binary;
+            if (parameter is NpgsqlParameter postgres && targets[i].DatabaseType is "json" or "jsonb")
+                postgres.DataTypeName = targets[i].DatabaseType;
             command.Parameters.Add(parameter);
         }
 
         foreach (var (line, values) in data)
         {
             for (var i = 0; i < values.Length; i++)
-            {
                 command.Parameters[i].Value = values[i];
-                if (command.Parameters[i] is NpgsqlParameter postgres && targets[i].DatabaseType is "json" or "jsonb")
-                    postgres.DataTypeName = targets[i].DatabaseType;
-            }
             try { await command.ExecuteNonQueryAsync(ct); }
             catch (DbException ex)
             {
+                EngineDiagnostics.Failure("Insert rows", ex, provider.Kind);
                 await transaction.RollbackAsync(CancellationToken.None);
                 throw new InvalidOperationException($"{recordLabel} {line} failed. The import was rolled back. {ex.Message}");
             }
@@ -227,7 +228,9 @@ public sealed partial class CsvImportService(ProjectService projects, QueryExecu
             if (db?.IsReadOnly == true || (!sqlite && (schema.IsAutoIncrement || db?.IsAutoIncrement == true))) continue;
             var type = sqlite ? SqliteValueType(schema.DataType) : db?.DataType ?? reader.GetFieldType(index);
             var importSchema = sqlite && !sqliteIdentity ? schema with { IsAutoIncrement = false } : schema;
-            columns.Add(new(importSchema, db?.DataTypeName ?? reader.GetDataTypeName(index), db?.ColumnSize, type));
+            var isUnboundedText = db?.IsLong == true ||
+                (provider.Kind == DatabaseKind.Firebird && schema.DataType.Contains("BLOB", StringComparison.OrdinalIgnoreCase));
+            columns.Add(new(importSchema, db?.DataTypeName ?? reader.GetDataTypeName(index), isUnboundedText ? null : db?.ColumnSize, type));
         }
         return columns;
     }

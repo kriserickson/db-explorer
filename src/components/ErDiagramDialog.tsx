@@ -29,14 +29,17 @@ export function ErDiagramDialog({ target, close }: { target: DatabaseTreeTarget;
     }
     return Array.from(groups.values());
   }), [tables]);
-  const related = new Set([selected]);
-  edges.forEach((edge) => {
-    if (edge.from === selected) related.add(edge.to);
-    if (edge.to === selected) related.add(edge.from);
-  });
-  const matches = tables.filter((table) => displayName(table).toLowerCase().includes(filter.trim().toLowerCase()) &&
-    (!onlyRelated || !selected || related.has(key(table.schema, table.name))));
-  const visible = matches.slice(0, 80);
+  const matches = useMemo(() => {
+    const related = new Set([selected]);
+    edges.forEach((edge) => {
+      if (edge.from === selected) related.add(edge.to);
+      if (edge.to === selected) related.add(edge.from);
+    });
+    const needle = filter.trim().toLowerCase();
+    return tables.filter((table) => displayName(table).toLowerCase().includes(needle) &&
+      (!onlyRelated || !selected || related.has(key(table.schema, table.name))));
+  }, [tables, edges, filter, onlyRelated, selected]);
+  const visible = useMemo(() => matches.slice(0, 80), [matches]);
 
   useEffect(() => {
     let current = true;
@@ -95,7 +98,7 @@ export function ErDiagramDialog({ target, close }: { target: DatabaseTreeTarget;
     const observer = new ResizeObserver(draw);
     observer.observe(area);
     return () => observer.disconnect();
-  });
+  }, [visible, edges, selected, loaded, error]);
 
   const selectedTable = tables.find((table) => key(table.schema, table.name) === selected);
   const selectedEdges = edges.filter((edge) => edge.from === selected || edge.to === selected);

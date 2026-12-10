@@ -9,6 +9,11 @@ internal static class GridFilterSql
     public static string? WrapSource(string sql, DatabaseKind kind)
     {
         var inner = sql.Trim().TrimEnd(';').TrimEnd();
+        if (kind == DatabaseKind.Firebird)
+        {
+            var tokens = SqlDialectLexer.TokenizeTopLevelWords(inner, kind);
+            if (tokens.Count == 0 || tokens[0].Text.Equals("WITH", StringComparison.OrdinalIgnoreCase)) return null;
+        }
         if (kind == DatabaseKind.SqlServer)
         {
             if (!QueryExecutionService.CanWrapInSqlServerDerivedTable(inner)) return null;
@@ -70,8 +75,17 @@ internal static class GridFilterSql
             {
                 var value = filter.Value.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
                 if (provider.Kind == DatabaseKind.SqlServer) value = value.Replace("[", "![");
-                clauses.Add($"LOWER({expression}) LIKE LOWER({parameter}) ESCAPE '!'");
-                parameters.Add((parameter, $"%{value}%"));
+                if (provider.Kind == DatabaseKind.Firebird)
+                {
+                    // Firebird rejects untyped parameters inside scalar functions such as LOWER(@p0).
+                    clauses.Add($"LOWER({expression}) LIKE {parameter} ESCAPE '!'");
+                    parameters.Add((parameter, $"%{value.ToLowerInvariant()}%"));
+                }
+                else
+                {
+                    clauses.Add($"LOWER({expression}) LIKE LOWER({parameter}) ESCAPE '!'");
+                    parameters.Add((parameter, $"%{value}%"));
+                }
             }
         }
         return source + " WHERE " + string.Join(" AND ", clauses);

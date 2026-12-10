@@ -71,7 +71,7 @@ export function SandboxDataDialog({ target, close }: { target: DatabaseTreeTarge
     </>
   }>
     <div className="flex flex-wrap items-center gap-2 text-zinc-300">
-      Destination <strong className="text-zinc-100">{target.connection.name} / {table.name}</strong>
+      Destination <strong className="text-zinc-100">{target.connection.name}{target.database ? ` / ${target.database}` : ''} / {table.name}</strong>
       <ConnectionMarkers connection={target.connection} />
     </div>
     {inserted !== null ? <p role="status" className="text-emerald-400">Inserted {inserted} test rows into {table.name}.</p> : <>

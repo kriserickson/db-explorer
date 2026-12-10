@@ -51,7 +51,7 @@ public sealed partial class SchemaCompareService(ProjectService projects, QueryE
             var changes = DescribeChanges(from.Table, to.Table);
             if (from.Error is not null) changes.Add($"Source DDL unavailable: {from.Error}");
             if (to.Error is not null) changes.Add($"Target DDL unavailable: {to.Error}");
-            if (from.Error is null && to.Error is null && from.Sql != to.Sql) changes.Add("Object definition differs.");
+            if (from.Error is null && to.Error is null && NormalizeSql(from.Sql) != NormalizeSql(to.Sql)) changes.Add("Object definition differs.");
             if (changes.Count == 0) continue;
             var columnAdds = PreviewColumnAdds(sourceProvider, from, to, request.Target.Database ?? target.Database);
             additions.AddRange(columnAdds);
@@ -145,7 +145,8 @@ public sealed partial class SchemaCompareService(ProjectService projects, QueryE
         var columns = from.Table.Columns.Where(c => !existing.Contains(c.Name) && c.IsNullable &&
             !c.IsPrimaryKey && !c.IsAutoIncrement && c.DefaultValue is null && SimpleTypePattern().IsMatch(c.DataType) &&
             !from.Table.ForeignKeys.Any(fk => fk.ColumnName == c.Name));
-        var schema = provider.Kind == DatabaseKind.MySql ? targetDatabase ?? to.Table.Schema : to.Table.Schema;
+        var schema = provider.Kind == DatabaseKind.MySql && !string.IsNullOrWhiteSpace(targetDatabase)
+            ? targetDatabase : to.Table.Schema;
         var qualified = provider.FormatQualifiedTable(schema, to.Table.Name);
         var nullability = provider.Kind == DatabaseKind.SqlServer ? " NULL" : "";
         return columns.Select(c =>
@@ -159,6 +160,8 @@ public sealed partial class SchemaCompareService(ProjectService projects, QueryE
         var ddl = SqlDialectLexer.StripCommentsAndLiterals(definition.Sql!, kind);
         return !DependencyPattern().IsMatch(ddl);
     }
+
+    private static string? NormalizeSql(string? sql) => sql?.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
 
     private static string Comment(string text) => text.Replace('\r', ' ').Replace('\n', ' ');
 

@@ -103,6 +103,7 @@ export function CsvImportDialog({ target, close }: { target: DatabaseTreeTarget;
           <div className="flex flex-wrap items-center gap-3 rounded border border-zinc-800 bg-zinc-900/60 p-3">
             <label className="grid flex-1 gap-1 text-zinc-300">CSV file
               <input type="file" accept=".csv,text/csv,text/plain" disabled={busy}
+                onClick={(event) => { event.currentTarget.value = ''; }}
                 onChange={(event) => void readFile(event.target.files?.[0])}
                 className="min-w-0 file:mr-2 file:rounded file:border-0 file:bg-zinc-800 file:px-2 file:py-1 file:text-zinc-100" />
             </label>

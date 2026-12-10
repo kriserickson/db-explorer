@@ -481,7 +481,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       });
     } catch (err) {
       updateProjectTab(projectId, tabId, (t) =>
-        t.activeQueryId === queryId ? { ...t, isExecuting: false } : t
+        t.activeQueryId === queryId
+          ? { ...t, isExecuting: false, activeQueryId: queryOpts?.preserveResultOnError ? (targetTab?.activeQueryId ?? null) : t.activeQueryId }
+          : t
       );
       set({
         statusMessage: `Execution failed: ${err instanceof Error ? err.message : String(err)}`,
