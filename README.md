@@ -75,7 +75,7 @@ A new log starts each Monday UTC or when the current file reaches 100 MB. The ap
 
 ## Tests
 
-`pnpm test` runs the frontend unit and store tests. `dotnet test engine/DbExplorer.slnx` runs the engine suite.
+`pnpm test` runs the frontend unit and store tests. `pnpm test:engine` runs the engine suite.
 
 ```bash
 pnpm exec playwright install chromium
