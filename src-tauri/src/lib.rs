@@ -362,9 +362,18 @@ pub fn run() {
                 .inspect_err(|_| record_failure("Desktop could not spawn the engine"))
                 .expect("Failed to spawn C# sidecar process");
 
+            #[cfg(windows)]
+            let parent_window_handle = app
+                .get_webview_window("main")
+                .and_then(|window| window.hwnd().ok())
+                .map(|hwnd| hwnd.0 as isize as i64);
+            #[cfg(not(windows))]
+            let parent_window_handle: Option<i64> = None;
+
             let handshake = serde_json::json!({
                 "sessionToken": session_token,
-                "vaultMasterKey": vault_master_key
+                "vaultMasterKey": vault_master_key,
+                "parentWindowHandle": parent_window_handle
             });
             let line = format!("{}\n", handshake);
             child
