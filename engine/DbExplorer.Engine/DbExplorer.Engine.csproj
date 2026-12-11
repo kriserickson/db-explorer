@@ -4,6 +4,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- DacFx reads file version metadata from Assembly.Location during Azure SQL BACPAC export in single-file sidecar builds. -->
+    <MSBuildWarningsAsMessages Condition="'$(IncludeAllContentForSelfExtract)' == 'true'">$(MSBuildWarningsAsMessages);NETSDK1244</MSBuildWarningsAsMessages>
   </PropertyGroup>
 
   <ItemGroup>

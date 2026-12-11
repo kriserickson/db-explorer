@@ -36,7 +36,6 @@ import {
 import { EditorTabs } from './EditorTabs';
 import { ConnectionMarkers } from './ConnectionMarkers';
 import { FlatSelect } from './FlatSelect';
-import { QueryPlanDialog, type QueryPlanTarget } from './QueryPlanDialog';
 
 interface SqlEditorPaneProps {
   height: number;
@@ -75,6 +74,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
     setShowCommandPalette,
     setShowProjectModal,
     openScratchTab,
+    explainActiveStatement,
   } = useWorkspaceStore();
 
   const activeProject = projects.find((p) => p.id === activeProjectId);
@@ -112,7 +112,6 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
   }, [activeTab, validSelectedIndices, setTabSelectedStatements]);
 
   const [cursorOffset, setCursorOffset] = useState(0);
-  const [planTarget, setPlanTarget] = useState<QueryPlanTarget | null>(null);
   const [editorMountSeq, setEditorMountSeq] = useState(0);
   const mountedEditor = useRef<{
     editor: Parameters<OnMount>[0];
@@ -148,7 +147,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
       useWorkspaceStore.getState().setStatusMessage('Choose one SQL statement to explain.');
       return;
     }
-    setPlanTarget({ projectId: activeProjectId, connectionId: activeConn.id, database: activeTab.database, sql: chosen[0].sql });
+    void explainActiveStatement(chosen[0].sql);
   };
 
   // Sync statement gutter checkboxes, multi-line span connectors, and selection highlights
@@ -233,7 +232,6 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
   return (
     <div style={fillHeight ? undefined : { height }} className={`flex min-h-36 flex-col ${fillHeight ? 'min-h-0 flex-1' : 'shrink-0'}`}>
       <EditorTabs />
-      {planTarget && <QueryPlanDialog target={planTarget} close={() => setPlanTarget(null)} />}
 
       {/* Editor Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs">

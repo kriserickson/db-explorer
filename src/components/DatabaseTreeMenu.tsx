@@ -9,6 +9,7 @@ import { isTauriRuntime, pickFile, pickSaveFile } from '../utils/nativeDialogs';
 import { buildPreviewTableSql, formatQualifiedObject, quoteIdentifier } from '../utils/sqlFormatting';
 import { ContextMenu, type MenuAnchor, type MenuItem } from './ContextMenu';
 import { CsvImportDialog } from './CsvImportDialog';
+import { DataCompareDialog } from './DataCompareDialog';
 import { ErDiagramDialog } from './ErDiagramDialog';
 import { SandboxDataDialog } from './SandboxDataDialog';
 import { SessionMonitorDialog } from './SessionMonitorDialog';
@@ -62,6 +63,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
   const [ddl, setDdl] = useState<{ target: DatabaseTreeTarget; title: string; sql: string } | null>(null);
   const [transferring, setTransferring] = useState(false);
   const [comparison, setComparison] = useState<DatabaseTreeTarget | null>(null);
+  const [dataComparison, setDataComparison] = useState<DatabaseTreeTarget | null>(null);
   const [diagram, setDiagram] = useState<DatabaseTreeTarget | null>(null);
   const [monitor, setMonitor] = useState<DatabaseTreeTarget | null>(null);
   const [sandbox, setSandbox] = useState<DatabaseTreeTarget | null>(null);
@@ -161,6 +163,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
       return [
         newTable,
         { label: 'Compare Schemas…', action: () => setComparison(target) },
+        { label: 'Compare Data…', action: () => setDataComparison(target) },
         { label: 'ER Diagram…', action: () => setDiagram(target) },
         { label: 'Sessions and Locks…', action: () => setMonitor(target) },
         { label: `Import ${format.name}…`, action: task(() => transfer(target, 'import')), disabledReason: readOnlyReason ?? reason },
@@ -201,6 +204,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
 
     return [
       { label: 'Select All Rows', action: task(() => openTableRows(connection, database, object.schema, object.name)) },
+      { label: 'Compare Data…', action: () => setDataComparison(target) },
       ...(!isView ? [{ label: 'ER Diagram…', action: () => setDiagram(target) }] : []),
       { label: 'Show DDL', action: task(async () => setDdl({ target, title: object.name, sql: await fetchDdl() })) },
       { label: `Script ${objectLabel} As`, children: scripts },
@@ -253,6 +257,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
     <>
       {menu && <ContextMenu anchor={menu.anchor} items={itemsFor(menu.target)} close={close} />}
       {comparison && <SchemaCompareDialog source={comparison} close={() => setComparison(null)} />}
+      {dataComparison && <DataCompareDialog source={dataComparison} close={() => setDataComparison(null)} />}
       {csv && <CsvImportDialog target={csv} close={() => setCsv(null)} />}
       {diagram && <ErDiagramDialog target={diagram} close={() => setDiagram(null)} />}
       {monitor && <SessionMonitorDialog target={monitor} close={() => setMonitor(null)} />}

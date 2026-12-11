@@ -79,6 +79,7 @@ builder.Services.AddSingleton<QueryExecutionService>();
 builder.Services.AddSingleton<DatabaseObjectService>();
 builder.Services.AddSingleton<DatabaseTransferService>();
 builder.Services.AddSingleton<SchemaCompareService>();
+builder.Services.AddSingleton<DataCompareService>();
 builder.Services.AddSingleton<CsvImportService>();
 builder.Services.AddSingleton<DatabaseInsightsService>();
 builder.Services.AddMemoryCache();
@@ -307,6 +308,9 @@ databaseActions.MapPost("/azure/firewall", async (AddAzureFirewallRequest req, A
 
 databaseActions.MapPost("/projects/{projectId}/schema/compare",
     async (string projectId, SchemaCompareRequest request, SchemaCompareService svc, CancellationToken ct) =>
+        Results.Ok(await svc.CompareAsync(projectId, request, ct)));
+databaseActions.MapPost("/projects/{projectId}/data/compare",
+    async (string projectId, DataCompareRequest request, DataCompareService svc, CancellationToken ct) =>
         Results.Ok(await svc.CompareAsync(projectId, request, ct)));
 databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/csv/preview",
     async (string projectId, string connectionId, CsvImportRequest request, CsvImportService svc, CancellationToken ct) =>

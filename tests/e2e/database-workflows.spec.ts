@@ -173,6 +173,17 @@ test('filters across the full result and navigates a composite foreign key', asy
   await page.getByRole('button', { name: 'Open related linked_accounts row' }).first().click();
   await expect(page.getByRole('cell', { name: 'West customer', exact: true })).toBeVisible();
   await expect(page.getByRole('cell', { name: 'East customer', exact: true })).toHaveCount(0);
+
+  // Reverse Related Rows: from linked_accounts parent row, right-click to open referencing filtered_example rows
+  await page.getByRole('cell', { name: 'West customer', exact: true }).click({ button: 'right' });
+  await page.getByRole('menuitem', { name: /Open referencing filtered_example/ }).click();
+  await expect(page.getByRole('cell', { name: 'Literal 100X complete', exact: true }).first()).toBeVisible();
+
+  // Quick cell action: Filter by this value runs server-side filter across the table
+  await page.getByRole('cell', { name: 'Literal 100X complete', exact: true }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Filter by this value' }).click();
+  await expect(page.getByRole('button', { name: 'Remove server filter on label' })).toBeVisible();
+  await expect(page.getByRole('cell', { name: 'Literal 100% complete', exact: true })).toHaveCount(0);
 });
 
 test('opens estimated plans, the ER diagram, and the session monitor', async ({ page, request }, testInfo) => {
@@ -183,9 +194,12 @@ test('opens estimated plans, the ER diagram, and the session monitor', async ({ 
   await page.getByRole('menuitem', { name: 'Select All Rows' }).click();
   await expect(page.getByRole('button', { name: 'Filters', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Explain', exact: true }).click();
-  const plan = page.getByRole('dialog', { name: 'Estimated Query Plan' });
+  const plan = page.getByRole('region', { name: 'Explain Plan' });
+  await expect(plan.getByLabel('Plan database origin')).toContainText(connection.name);
   await expect(plan.getByLabel('Plan operators')).toContainText(/SCAN|SEARCH/);
-  await plan.getByRole('button', { name: 'Close', exact: true }).click();
+  await plan.getByRole('button', { name: 'Raw plan', exact: true }).click();
+  await expect(plan.getByLabel('Raw query plan')).toContainText(/SCAN|SEARCH/);
+  await plan.getByRole('button', { name: 'Clear explain plan' }).click();
 
   await table.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'ER Diagram…' }).click();
@@ -235,4 +249,45 @@ test('previews and inserts sandbox rows with existing foreign keys', async ({ pa
   const populated = await execute(request, project.id, connection.id,
     'SELECT COUNT(*) FROM sandbox_people p JOIN customers c ON c.id = p.customer_id;');
   expect(populated.rows).toEqual([[3]]);
+});
+
+test('compares table data across databases and previews sync SQL without changing target', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Data comparison');
+  const target = await addDatabase(request, project, 'Staging target');
+  expect((await execute(request, project.id, connection.id, `
+    CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INTEGER NOT NULL);
+    INSERT INTO inventory VALUES (1, 'A-1', 10), (2, 'B-2', 25), (3, 'C-3', 5);
+  `)).error).toBeFalsy();
+  expect((await execute(request, project.id, target.id, `
+    CREATE TABLE inventory (id INTEGER PRIMARY KEY, sku TEXT NOT NULL, qty INTEGER NOT NULL);
+    INSERT INTO inventory VALUES (1, 'A-1', 10), (2, 'B-2', 19), (4, 'D-4', 8);
+  `)).error).toBeFalsy();
+
+  await chooseProject(page, project.name);
+  const table = await openTable(page, connection.name, 'inventory');
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Compare Data…' }).click();
+
+  const dialog = page.getByRole('dialog', { name: 'Compare Data' });
+  await expect(dialog.getByRole('button', { name: 'Target connection' })).toHaveText(/Staging target/);
+  await expect(dialog.getByRole('button', { name: 'Target table' })).toHaveText(/inventory/);
+  await dialog.getByRole('button', { name: 'Compare Data', exact: true }).click();
+
+  await expect(dialog.getByRole('status')).toContainText('1 identical');
+  await expect(dialog.getByRole('status')).toContainText('1 missing in target');
+  await expect(dialog.getByRole('status')).toContainText('1 changed');
+  await expect(dialog.getByRole('status')).toContainText('1 only in target');
+  await expect(dialog.getByRole('table', { name: 'Data comparison differences' })).toContainText('25');
+  await expect(dialog.getByRole('table', { name: 'Data comparison differences' })).toContainText('19');
+
+  await dialog.getByRole('button', { name: 'Sync SQL', exact: true }).click();
+  await expect(dialog.getByRole('textbox', { name: 'Data sync SQL' })).toHaveValue(/INSERT INTO "inventory"/);
+  await expect(dialog.getByRole('textbox', { name: 'Data sync SQL' })).toHaveValue(/UPDATE "inventory" SET "qty" = 25 WHERE "id" = 2;/);
+  await expect(dialog.getByRole('textbox', { name: 'Data sync SQL' })).toHaveValue(/-- DELETE FROM "inventory" WHERE "id" = 4;/);
+
+  await dialog.getByRole('button', { name: 'Open Sync SQL in Console' }).click();
+  await expect(page.getByText('Data Sync · inventory', { exact: true })).toBeVisible();
+
+  const checkTarget = await execute(request, project.id, target.id, 'SELECT qty FROM inventory WHERE id = 2;');
+  expect(checkTarget.rows).toEqual([[19]]);
 });

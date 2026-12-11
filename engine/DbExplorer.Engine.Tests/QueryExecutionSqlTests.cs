@@ -400,10 +400,51 @@ public sealed class QueryExecutionSqlTests : IDisposable
         var source = GridFilterSql.WrapSource("SELECT * FROM \"ORDERS\";", DatabaseKind.Firebird);
         Assert.NotNull(source);
 
-        var parameters = new List<(string Name, string Value)>();
+        var parameters = new List<(string Name, object Value)>();
         var sql = GridFilterSql.Apply(source!, firebird, [new ResultFilter("NOTE", "contains", "100% AbC")], parameters);
         Assert.Contains("LOWER(CAST(\"NOTE\" AS varchar(8191))) LIKE @p0 ESCAPE '!'", sql);
         Assert.DoesNotContain("LOWER(@p0)", sql);
-        Assert.Equal([("@p0", "%100!% abc%")], parameters);
+        Assert.Equal([("@p0", (object)"%100!% abc%")], parameters);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NumericQuickFilterMatchesSqliteRealWholeNumber()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dbexp_numfilter_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var sqliteFile = Path.Combine(tempRoot, "nums.sqlite");
+            var appDb = new AppDatabase(new VaultService(null), tempRoot);
+            var projects = new ProjectService(appDb);
+            var project = projects.CreateProject(new CreateProjectRequest("NumFilter", Path.Combine(tempRoot, "proj")));
+            var conn = projects.UpsertConnection(project.Id, new UpsertConnectionRequest(new ConnectionConfig
+            {
+                Id = "", Name = "Nums", Kind = DatabaseKind.Sqlite, FilePath = sqliteFile
+            }));
+            using var tunnels = new SshTunnelManager(appDb);
+            var qsvc = new QueryExecutionService(projects, appDb, new ProviderRegistry([new SqliteProvider()]), tunnels, new GridEditEngine());
+
+            await qsvc.ExecuteAsync(new ExecuteQueryRequest(project.Id, conn.Id, """
+                CREATE TABLE prices (id INTEGER PRIMARY KEY, amount REAL NOT NULL);
+                INSERT INTO prices VALUES (1, 10.0), (2, 12.5);
+                """), default);
+
+            var filtered = await qsvc.ExecuteAsync(new ExecuteQueryRequest(
+                project.Id,
+                conn.Id,
+                "SELECT id, amount FROM prices",
+                Filters: [new ResultFilter("amount", "equals", "10", "number")]
+            ), default);
+
+            Assert.Null(filtered.Error);
+            var row = Assert.Single(filtered.Rows);
+            Assert.Equal(1L, Convert.ToInt64(row[0]));
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(tempRoot, recursive: true);
+        }
     }
 }
