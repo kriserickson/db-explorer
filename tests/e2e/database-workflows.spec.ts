@@ -145,6 +145,53 @@ async function openTable(page: Page, connectionName: string, tableName: string) 
   return table;
 }
 
+test('opens Script Table As beside the table menu by hover and keyboard', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Table scripting');
+  await chooseProject(page, project.name);
+  const table = await openTable(page, connection.name, 'orders');
+  const menu = page.getByRole('menu', { name: 'Context menu' });
+  const scriptAs = menu.getByRole('menuitem', { name: 'Script Table As' });
+  const submenu = page.getByRole('menu', { name: 'Script Table As' });
+
+  await table.click({ button: 'right' });
+  await expect(submenu).toBeHidden();
+  await scriptAs.hover();
+  await expect(submenu).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Show DDL' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Select All Rows' })).toBeFocused();
+  const mainBounds = (await menu.boundingBox())!;
+  await expect.poll(async () => (await submenu.boundingBox())?.x).toBeGreaterThanOrEqual(mainBounds.x + mainBounds.width);
+
+  await menu.getByRole('menuitem', { name: 'Show DDL' }).hover();
+  await expect(submenu).toBeHidden();
+  await scriptAs.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(submenu.getByRole('menuitem', { name: 'CREATE', exact: true })).toBeFocused();
+  await page.keyboard.press('ArrowLeft');
+  await expect(submenu).toBeHidden();
+  await expect(scriptAs).toBeFocused();
+
+  await scriptAs.hover();
+  await submenu.getByRole('menuitem', { name: 'SELECT', exact: true }).click();
+  await expect(menu).toBeHidden();
+  await expect(submenu).toBeHidden();
+  await expect(page.getByText('SELECT orders', { exact: true })).toBeVisible();
+
+  // Open the same table menu with its anchor at the far edge of the window.
+  await table.evaluate((element) => {
+    element.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, button: 2, clientX: window.innerWidth - 5, clientY: 120,
+    }));
+  });
+  await scriptAs.hover();
+  await expect(submenu).toBeVisible();
+  const edgeBounds = (await menu.boundingBox())!;
+  await expect.poll(async () => {
+    const bounds = await submenu.boundingBox();
+    return bounds ? bounds.x + bounds.width : Infinity;
+  }).toBeLessThanOrEqual(edgeBounds.x);
+});
+
 test('filters across the full result and navigates a composite foreign key', async ({ page, request }, testInfo) => {
   const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Grid navigation');
   const seed = await execute(request, project.id, connection.id, `
