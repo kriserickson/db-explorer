@@ -9,7 +9,7 @@
     "dev:ui": "vite",
     "test": "vitest run src",
     "test:e2e": "playwright test",
-    "test:engine": "dotnet test engine/DbExplorer.slnx",
+    "test:engine": "dotnet test --solution engine/DbExplorer.slnx",
     "test:all": "pnpm test && pnpm test:engine",
     "build:ui": "tsc --noEmit && vite build",
     "build:sidecar": "node scripts/build-sidecar.mjs",

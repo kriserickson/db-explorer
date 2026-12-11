@@ -31,7 +31,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Build & test C# engine
-        run: dotnet test engine/DbExplorer.slnx --configuration Release --verbosity normal
+        run: dotnet test --solution engine/DbExplorer.slnx --configuration Release
 
   browser-tests:
     runs-on: ubuntu-latest
