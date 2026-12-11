@@ -6,6 +6,7 @@ using DbExplorer.Engine.Providers;
 using DbExplorer.Engine.Services;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Data.SqlClient;
 using Serilog;
 
 var isDevMode = args.Contains("--dev") || Environment.GetEnvironmentVariable("DBEXPLORER_DEV") == "1";
@@ -25,7 +26,7 @@ AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
 string? sessionToken = null;
 string? vaultMasterKey = null;
 
-// When launched as a Tauri sidecar, read {"sessionToken","vaultMasterKey"} from stdin
+// When launched as a Tauri sidecar, read the desktop handshake from stdin.
 if (!isDevMode && Console.IsInputRedirected)
 {
     var handshakeLine = await Console.In.ReadLineAsync();
@@ -34,6 +35,16 @@ if (!isDevMode && Console.IsInputRedirected)
         using var doc = JsonDocument.Parse(handshakeLine);
         if (doc.RootElement.TryGetProperty("sessionToken", out var tok)) sessionToken = tok.GetString();
         if (doc.RootElement.TryGetProperty("vaultMasterKey", out var key)) vaultMasterKey = key.GetString();
+        if (OperatingSystem.IsWindows()
+            && doc.RootElement.TryGetProperty("parentWindowHandle", out var handle)
+            && handle.ValueKind == JsonValueKind.Number
+            && handle.TryGetInt64(out var hwnd)
+            && hwnd != 0)
+        {
+            var provider = new ActiveDirectoryAuthenticationProvider();
+            provider.SetParentActivityOrWindowFunc(() => (nint)hwnd);
+            SqlAuthenticationProvider.SetProvider(SqlAuthenticationMethod.ActiveDirectoryInteractive, provider);
+        }
     }
 }
 
