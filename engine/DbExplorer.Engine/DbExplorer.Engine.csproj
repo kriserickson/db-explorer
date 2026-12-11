@@ -10,14 +10,15 @@
 
   <ItemGroup>
     <PackageReference Include="FirebirdSql.Data.FirebirdClient" Version="10.3.4" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.0-rc.3.26522.148" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
     <PackageReference Include="Microsoft.Data.SqlClient.Extensions.Azure" Version="8.0.0" />
-    <PackageReference Include="Microsoft.SqlServer.DacFx" Version="170.5.96" />
-    <PackageReference Include="Microsoft.SqlServer.SqlManagementObjects" Version="181.36.0" />
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+    <PackageReference Include="Microsoft.SqlServer.DacFx" Version="170.6.60" />
+    <PackageReference Include="Microsoft.SqlServer.SqlManagementObjects" Version="181.48.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
     <PackageReference Include="MySqlConnector" Version="3.0.0" />
     <PackageReference Include="Npgsql" Version="11.0.0" />
-    <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+    <PackageReference Include="Serilog.Sinks.File" Version="8.0.0" />
     <PackageReference Include="SSH.NET" Version="2026.0.1" />
   </ItemGroup>
 
