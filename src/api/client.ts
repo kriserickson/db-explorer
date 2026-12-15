@@ -328,6 +328,11 @@ export const api = {
       body: JSON.stringify({ connection, password, ...(clearPassword ? { clearPassword: true } : {}) }),
     }),
 
+  duplicateConnection: (projectId: string, connectionId: string) =>
+    request<ConnectionConfig>(`/api/projects/${projectId}/connections/${connectionId}/duplicate`, {
+      method: 'POST',
+    }),
+
   deleteConnection: (projectId: string, connectionId: string) =>
     request<void>(`/api/projects/${projectId}/connections/${connectionId}`, { method: 'DELETE' }),
 

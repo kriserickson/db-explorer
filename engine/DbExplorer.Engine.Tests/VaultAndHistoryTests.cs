@@ -179,4 +179,57 @@ public sealed class VaultAndHistoryTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => projects.RegisterExistingProjectFile(proj.Id, hiddenSql));
         Assert.Throws<InvalidOperationException>(() => projects.SaveExternalSqlFile(hiddenSql, "SELECT 1;"));
     }
+
+    [Fact]
+    public void DuplicateConnection_ClonesConfigAndSecretIndependentlyWithUniqueNames()
+    {
+        var vault = new VaultService(null);
+        var db = new AppDatabase(vault, Path.Combine(_tempDir, "appdata"));
+        var projects = new ProjectService(db);
+
+        var projRoot = Path.Combine(_tempDir, "dup-proj");
+        var proj = projects.CreateProject(new CreateProjectRequest("Duplicate Conn Test", projRoot, SeedSample: false));
+
+        var source = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig
+            {
+                Id = "",
+                Name = "Kardevsql01",
+                Kind = DatabaseKind.SqlServer,
+                Environment = ConnectionEnvironment.Development,
+                ReadOnly = true,
+                Host = "kardevsql01",
+                Port = 1433,
+                Database = "InvoiceReview_Test",
+                Username = "sa",
+                SqlServerAuthMode = SqlServerAuthMode.SqlLogin,
+                VisibleDatabases = ["InvoiceReview_Test", "Altiumtest"]
+            },
+            Password: "super-secret-password"
+        ));
+
+        var copy1 = projects.DuplicateConnection(proj.Id, source.Id);
+        Assert.NotEqual(source.Id, copy1.Id);
+        Assert.Equal("Kardevsql01 (Copy)", copy1.Name);
+        Assert.Equal(source.Host, copy1.Host);
+        Assert.Equal(source.Database, copy1.Database);
+        Assert.Equal(source.Environment, copy1.Environment);
+        Assert.Equal(source.ReadOnly, copy1.ReadOnly);
+        Assert.Equal(source.VisibleDatabases, copy1.VisibleDatabases);
+        Assert.NotNull(copy1.SecretRef);
+        Assert.NotEqual(source.SecretRef, copy1.SecretRef);
+        Assert.Equal("super-secret-password", db.GetSecret(copy1.SecretRef));
+
+        // Duplicating again (either source or copy1) produces "(Copy 2)" instead of "(Copy) (Copy)"
+        var copy2 = projects.DuplicateConnection(proj.Id, copy1.Id);
+        Assert.Equal("Kardevsql01 (Copy 2)", copy2.Name);
+        Assert.NotEqual(copy1.SecretRef, copy2.SecretRef);
+        Assert.Equal("super-secret-password", db.GetSecret(copy2.SecretRef));
+
+        // Deleting original must NOT delete the duplicated connection's secret
+        projects.DeleteConnection(proj.Id, source.Id);
+        Assert.Null(db.GetSecret(source.SecretRef));
+        Assert.Equal("super-secret-password", db.GetSecret(copy1.SecretRef));
+        Assert.Equal("super-secret-password", db.GetSecret(copy2.SecretRef));
+    }
 }

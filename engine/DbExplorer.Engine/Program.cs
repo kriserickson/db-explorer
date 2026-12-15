@@ -250,6 +250,17 @@ api.MapPost("/projects/{projectId}/connections", async (
     if (connection.ReadOnly) await sessions.CloseConnectionSessionsAsync(projectId, connection.Id);
     return Results.Ok(connection);
 });
+api.MapPost("/projects/{projectId}/connections/{connectionId}/duplicate", (string projectId, string connectionId, ProjectService svc) =>
+{
+    try
+    {
+        return Results.Ok(svc.DuplicateConnection(projectId, connectionId));
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+});
 api.MapDelete("/projects/{projectId}/connections/{connectionId}", (string projectId, string connectionId, ProjectService svc) =>
 {
     svc.DeleteConnection(projectId, connectionId);

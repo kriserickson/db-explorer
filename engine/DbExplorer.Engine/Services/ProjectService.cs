@@ -447,6 +447,80 @@ public sealed partial class ProjectService
         return conn;
     }
 
+    public ConnectionConfig DuplicateConnection(string projectId, string connectionId)
+    {
+        var project = GetProject(projectId);
+        var sourceIdx = project.Connections.FindIndex(c => c.Id == connectionId);
+        if (sourceIdx < 0)
+        {
+            throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
+        }
+
+        var source = project.Connections[sourceIdx];
+        var copyName = GenerateDuplicateConnectionName(source.Name, project.Connections);
+
+        string? clonedSecretRef = null;
+        if (!string.IsNullOrWhiteSpace(source.SecretRef))
+        {
+            try
+            {
+                var plaintext = _appDb.GetSecret(source.SecretRef);
+                if (!string.IsNullOrEmpty(plaintext))
+                {
+                    clonedSecretRef = _appDb.SaveSecret(null, plaintext);
+                }
+            }
+            catch (System.Security.Cryptography.CryptographicException)
+            {
+                clonedSecretRef = null;
+            }
+        }
+
+        var duplicate = source with
+        {
+            Id = $"conn_{Guid.NewGuid():N}",
+            Name = copyName,
+            SecretRef = clonedSecretRef,
+            VisibleDatabases = source.VisibleDatabases is not null ? [.. source.VisibleDatabases] : null
+        };
+
+        project.Connections.Insert(sourceIdx + 1, duplicate);
+        SaveManifest(project);
+        return duplicate;
+    }
+
+    private static string GenerateDuplicateConnectionName(string sourceName, List<ConnectionConfig> existing)
+    {
+        var baseName = System.Text.RegularExpressions.Regex.Replace(
+            sourceName.Trim(),
+            @"\s+\(Copy(?:\s+\d+)?\)$",
+            string.Empty,
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (string.IsNullOrWhiteSpace(baseName))
+        {
+            baseName = sourceName.Trim();
+        }
+
+        var usedNames = existing
+            .Select(c => c.Name.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var candidate = $"{baseName} (Copy)";
+        if (!usedNames.Contains(candidate))
+        {
+            return candidate;
+        }
+
+        for (var n = 2; ; n++)
+        {
+            candidate = $"{baseName} (Copy {n})";
+            if (!usedNames.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+
     public void DeleteConnection(string projectId, string connectionId)
     {
         var project = GetProject(projectId);

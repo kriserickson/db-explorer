@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDown,
   ArrowUp,
+  Braces,
   Calendar,
   Check,
   ChevronLeft,
@@ -34,8 +35,10 @@ import {
   useWorkspaceStore,
 } from '../store/useWorkspaceStore';
 import { getTemporalColumnKind, isStringLikeType, parseTypedCellValue } from '../utils/cellValueParser';
+import { isJsonCell, isJsonColumnType, isJsonTextValue, parseJsonText } from '../utils/jsonCell';
 import { downloadTextFile, formatAsCsv, formatAsJson, formatAsSqlInserts } from '../utils/gridExport';
 import { DateTimePicker } from './DateTimePicker';
+import { JsonCellModal } from './JsonCellModal';
 import { ContextMenu, type MenuAnchor, type MenuItem } from './ContextMenu';
 import { GridColumnFilters } from './GridColumnFilters';
 import {
@@ -80,6 +83,28 @@ interface PopoverEditorState {
   isNull: boolean;
   error?: string | null;
 }
+
+type JsonModalState =
+  | {
+      kind: 'row';
+      rowIndex: number;
+      colName: string;
+      dataTypeName: string;
+      isJsonColumn: boolean;
+      allowNull: boolean;
+      readOnly: boolean;
+      originalValue: unknown;
+      currentValue: unknown;
+    }
+  | {
+      kind: 'insert';
+      insertId: string;
+      colName: string;
+      dataTypeName: string;
+      isJsonColumn: boolean;
+      allowNull: boolean;
+      currentValue: unknown;
+    };
 
 export function ResultsGrid() {
   const {
@@ -130,6 +155,7 @@ export function ResultsGrid() {
   const [insertErrors, setInsertErrors] = useState<Record<string, string>>({});
   const [cellValidationError, setCellValidationError] = useState<string | null>(null);
   const [popoverEditor, setPopoverEditor] = useState<PopoverEditorState | null>(null);
+  const [jsonModal, setJsonModal] = useState<JsonModalState | null>(null);
   const [previewStatements, setPreviewStatements] = useState<GeneratedStatement[] | null>(null);
   const [applying, setApplying] = useState(false);
   const [gridFilter, setGridFilter] = useState('');
@@ -224,6 +250,7 @@ export function ResultsGrid() {
       lastColSigRef.current = columnSignature;
       setColumnWidths(defaultColumnWidths);
       setEditingCell(null);
+      setJsonModal(null);
       setCellValidationError(null);
     }
   }, [columnSignature, defaultColumnWidths]);
@@ -333,6 +360,10 @@ export function ResultsGrid() {
       .filter((vals) => Object.keys(vals).length > 0);
 
     const deletes = pendingDeletes.map(extractKeys);
+    const columnTypes: Record<string, string> = {};
+    for (const col of currentSet.columns) {
+      columnTypes[col.name] = col.dataTypeName;
+    }
 
     return {
       projectId: resultTarget.projectId,
@@ -345,6 +376,7 @@ export function ResultsGrid() {
       deletes,
       database: resultTarget.database,
       sessionId: resultTarget.sessionId ?? null,
+      columnTypes,
     };
   };
 
@@ -547,11 +579,35 @@ export function ResultsGrid() {
     event: React.MouseEvent<HTMLDivElement>,
     col: ResultColumnInfo,
     row: (unknown | null)[],
-    rawVal: unknown
+    rawVal: unknown,
+    originalIndex: number,
+    canEdit: boolean
   ) => {
     event.preventDefault();
     if (!currentSet) return;
     const items: MenuItem[] = [];
+
+    const isJsonCol = isJsonColumnType(col.dataTypeName);
+    const isJson = isJsonCol || isJsonTextValue(rawVal);
+
+    if (isJson) {
+      items.push({
+        label: canEdit ? 'View / Edit JSON…' : 'View JSON…',
+        action: () => {
+          setJsonModal({
+            kind: 'row',
+            rowIndex: originalIndex,
+            colName: col.name,
+            dataTypeName: col.dataTypeName,
+            isJsonColumn: isJsonCol,
+            allowNull: col.allowDbNull,
+            readOnly: !canEdit,
+            originalValue: row[col.ordinal],
+            currentValue: rawVal,
+          });
+        },
+      });
+    }
 
     // 1. Related Rows: links on the clicked cell first, then unambiguous row-level links from other columns
     const collectedLinks: ForeignKeyLink[] = [];
@@ -625,6 +681,26 @@ export function ResultsGrid() {
     }
 
     // 3. Copy cell value
+    if (isJson && rawVal !== null && rawVal !== undefined) {
+      const parsedJson = parseJsonText(String(rawVal), 2);
+      if (parsedJson.ok) {
+        items.push({
+          label: 'Copy formatted JSON',
+          action: () => {
+            void navigator.clipboard?.writeText(parsedJson.pretty);
+            setStatusMessage(`Copied formatted JSON from ${col.name}`);
+          },
+        });
+        items.push({
+          label: 'Copy minified JSON',
+          action: () => {
+            void navigator.clipboard?.writeText(parsedJson.minified);
+            setStatusMessage(`Copied minified JSON from ${col.name}`);
+          },
+        });
+      }
+    }
+
     items.push({
       label: 'Copy value',
       action: () => {
@@ -687,6 +763,7 @@ export function ResultsGrid() {
                       setActiveResultSetIndex(rs.index);
                       setPreviewStatements(null);
                       setEditingCell(null);
+                      setJsonModal(null);
                     }
                   }}
                   className={`flex items-center gap-1 border-b-2 px-3 py-1.5 text-[11px] font-medium transition ${
@@ -1202,6 +1279,8 @@ export function ResultsGrid() {
                           ? String(ins.values[col.name])
                           : '';
                     const fieldErr = insertErrors[draftKey];
+                    const isInsertJsonCol = isJsonColumnType(col.dataTypeName);
+                    const showInsertJsonBtn = isInsertJsonCol || isJsonTextValue(draftText);
 
                     return (
                       <div
@@ -1226,6 +1305,27 @@ export function ResultsGrid() {
                                 handleInsertInputChange(ins.insertId, col.name, col.dataTypeName, e.target.value)
                               }
                             />
+                            {showInsertJsonBtn && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setJsonModal({
+                                    kind: 'insert',
+                                    insertId: ins.insertId,
+                                    colName: col.name,
+                                    dataTypeName: col.dataTypeName,
+                                    isJsonColumn: isInsertJsonCol,
+                                    allowNull: col.allowDbNull,
+                                    currentValue: isExplicitNull ? null : draftText,
+                                  })
+                                }
+                                aria-label={`Edit JSON for new row ${col.name}`}
+                                className="shrink-0 rounded bg-zinc-800 p-0.5 text-sky-300 hover:bg-zinc-700"
+                                title="Open JSON editor"
+                              >
+                                <Braces className="h-3 w-3" />
+                              </button>
+                            )}
                             {col.allowDbNull && (
                               <button
                                 type="button"
@@ -1329,6 +1429,23 @@ export function ResultsGrid() {
                           !isExecuting;
 
                         const temporalKind = getTemporalColumnKind(col.dataTypeName);
+                        const isJsonCol = isJsonColumnType(col.dataTypeName);
+                        const isJson = isJsonCell(col.dataTypeName, rawVal);
+
+                        const openJsonModal = () => {
+                          setJsonModal({
+                            kind: 'row',
+                            rowIndex: originalIndex,
+                            colName: col.name,
+                            dataTypeName: col.dataTypeName,
+                            isJsonColumn: isJsonCol,
+                            allowNull: col.allowDbNull,
+                            readOnly: !canEdit,
+                            originalValue: row[col.ordinal],
+                            currentValue: rawVal,
+                          });
+                        };
+
                         const openPopover = () => {
                           setPopoverEditor({
                             rowIndex: originalIndex,
@@ -1348,8 +1465,13 @@ export function ResultsGrid() {
                             role="cell"
                             tabIndex={-1}
                             style={{ width: `${colW}px` }}
-                            onContextMenu={(event) => openCellContextMenu(event, col, row, rawVal)}
+                            onContextMenu={(event) => openCellContextMenu(event, col, row, rawVal, originalIndex, canEdit)}
                             onDoubleClick={() => {
+                              if (isJson) {
+                                setCellValidationError(null);
+                                openJsonModal();
+                                return;
+                              }
                               if (!canEdit) return;
                               setCellValidationError(null);
                               setEditingCell({
@@ -1361,7 +1483,7 @@ export function ResultsGrid() {
                             }}
                             className={`group/cell relative flex shrink-0 items-center overflow-hidden border-r border-zinc-800/60 px-2.5 ${
                               staged && !isDeleted ? 'bg-amber-500/20 text-amber-200' : ''
-                            } ${canEdit ? 'cursor-text' : 'text-zinc-400'}`}
+                            } ${canEdit ? 'cursor-text' : isJson ? 'cursor-pointer text-zinc-400' : 'text-zinc-400'}`}
                           >
                             {isEditing ? (
                               <div className="flex w-full min-w-0 items-center gap-1">
@@ -1453,14 +1575,28 @@ export function ResultsGrid() {
                                       </button>
                                     );
                                   })}
-                                {canEdit && (
+                                {isJson ? (
                                   <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openJsonModal();
+                                    }}
+                                    aria-label={canEdit ? `View or edit JSON for ${col.name}` : `View JSON for ${col.name}`}
+                                    className="shrink-0 rounded p-0.5 text-sky-400/75 opacity-70 hover:bg-zinc-800 hover:text-sky-300 hover:opacity-100 group-hover/cell:opacity-100"
+                                    title={canEdit ? 'Open JSON viewer / editor' : 'Open JSON viewer'}
+                                  >
+                                    <Braces className="h-3 w-3" />
+                                  </button>
+                                ) : canEdit ? (
+                                  <button
+                                    type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       openPopover();
                                     }}
                                     className="shrink-0 rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-800 hover:text-sky-300 group-hover/cell:opacity-100"
-                                    title={temporalKind ? 'Open date/time picker' : 'Open multiline / JSON cell editor'}
+                                    title={temporalKind ? 'Open date/time picker' : 'Open multiline cell editor'}
                                   >
                                     {temporalKind ? (
                                       <Calendar className="h-2.5 w-2.5" />
@@ -1468,7 +1604,7 @@ export function ResultsGrid() {
                                       <Maximize2 className="h-2.5 w-2.5" />
                                     )}
                                   </button>
-                                )}
+                                ) : null}
                               </div>
                             )}
                           </div>
@@ -1487,7 +1623,49 @@ export function ResultsGrid() {
         <ContextMenu anchor={cellMenu.anchor} items={cellMenu.items} close={() => setCellMenu(null)} />
       )}
 
-      {/* Multiline / JSON / Explicit NULL Cell Popover Editor */}
+      {/* Dedicated JSON Viewer & Editor Modal */}
+      {jsonModal && (
+        <JsonCellModal
+          colName={jsonModal.colName}
+          dataTypeName={jsonModal.dataTypeName}
+          isJsonColumn={jsonModal.isJsonColumn}
+          readOnly={jsonModal.kind === 'row' ? jsonModal.readOnly : false}
+          allowNull={jsonModal.allowNull}
+          initialValue={jsonModal.currentValue}
+          saveLabel={jsonModal.kind === 'insert' ? 'Set Value' : 'Stage Value'}
+          onClose={() => setJsonModal(null)}
+          onSave={
+            jsonModal.kind === 'row' && jsonModal.readOnly
+              ? undefined
+              : (nextValue) => {
+                  if (jsonModal.kind === 'row') {
+                    setCellValidationError(null);
+                    stageCellEdit(jsonModal.rowIndex, jsonModal.colName, jsonModal.originalValue, nextValue);
+                  } else {
+                    const draftKey = `${jsonModal.insertId}::${jsonModal.colName}`;
+                    setInsertErrors((prev) => {
+                      const next = { ...prev };
+                      delete next[draftKey];
+                      return next;
+                    });
+                    if (nextValue === null) {
+                      setInsertDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next[draftKey];
+                        return next;
+                      });
+                      updatePendingInsertCell(jsonModal.insertId, jsonModal.colName, null);
+                    } else {
+                      setInsertDrafts((prev) => ({ ...prev, [draftKey]: String(nextValue) }));
+                      updatePendingInsertCell(jsonModal.insertId, jsonModal.colName, nextValue);
+                    }
+                  }
+                }
+          }
+        />
+      )}
+
+      {/* Multiline / Explicit NULL Cell Popover Editor */}
       {popoverEditor && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"

@@ -2,6 +2,7 @@ using DbExplorer.Engine.Models;
 using DbExplorer.Engine.Providers;
 using DbExplorer.Engine.Services;
 using Microsoft.Data.Sqlite;
+using Npgsql;
 
 namespace DbExplorer.Engine.Tests;
 
@@ -156,5 +157,35 @@ public sealed class GridEditEngineTests : IDisposable
         check.CommandText = "SELECT COUNT(*) FROM dupes;";
         var count = Convert.ToInt64(await check.ExecuteScalarAsync());
         Assert.Equal(2, count);
+    }
+
+    [Fact]
+    public void BindStatementParameters_SetsNpgsqlDataTypeNameForJsonColumns()
+    {
+        var stmt = new GeneratedStatement(
+            "UPDATE \"public\".\"events\" SET \"payload\" = @p0, \"meta\" = @p1, \"title\" = @p2 WHERE \"id\" = @p3;",
+            new Dictionary<string, object?>
+            {
+                ["@p0"] = "{\"ok\":true}",
+                ["@p1"] = "[1,2]",
+                ["@p2"] = "hello",
+                ["@p3"] = 1
+            });
+
+        var parameterTypes = new Dictionary<string, string>
+        {
+            ["@p0"] = "jsonb",
+            ["@p1"] = "JSON",
+            ["@p2"] = "text"
+        };
+
+        using var cmd = new NpgsqlCommand();
+        GridEditEngine.BindStatementParameters(cmd, stmt, parameterTypes);
+
+        Assert.Equal(4, cmd.Parameters.Count);
+        Assert.Equal("jsonb", cmd.Parameters["@p0"].DataTypeName);
+        Assert.Equal("json", cmd.Parameters["@p1"].DataTypeName);
+        Assert.NotEqual("json", cmd.Parameters["@p2"].DataTypeName);
+        Assert.NotEqual("jsonb", cmd.Parameters["@p2"].DataTypeName);
     }
 }

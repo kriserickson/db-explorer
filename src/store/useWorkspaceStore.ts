@@ -242,6 +242,7 @@ interface WorkspaceState {
   loadDatabases: (connectionId: string) => Promise<string[]>;
   refreshSchema: (connectionId: string, force?: boolean, database?: string | null) => Promise<void>;
   updateConnectionVisibleDatabases: (connectionId: string, visibleDatabases: string[] | null) => Promise<void>;
+  duplicateConnection: (connectionId: string) => Promise<ConnectionConfig | null>;
   deleteConnection: (connectionId: string) => Promise<void>;
   deleteSshProfile: (sshProfileId: string) => Promise<void>;
 
@@ -1314,6 +1315,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             ? `Showing all databases for "${conn.name}"`
             : `Showing ${visibleDatabases.length} database(s) for "${conn.name}"`,
       });
+    },
+
+    duplicateConnection: async (connectionId) => {
+      const { activeProjectId, projects } = get();
+      if (!activeProjectId) return null;
+      const source = projects.find((p) => p.id === activeProjectId)?.connections.find((c) => c.id === connectionId);
+      const created = await api.duplicateConnection(activeProjectId, connectionId);
+      await get().reloadProjects();
+      set({
+        statusMessage: source
+          ? `Duplicated "${source.name}" as "${created.name}"`
+          : `Duplicated connection as "${created.name}"`,
+      });
+      return created;
     },
 
     deleteConnection: async (connectionId) => {

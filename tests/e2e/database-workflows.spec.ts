@@ -338,3 +338,153 @@ test('compares table data across databases and previews sync SQL without changin
   const checkTarget = await execute(request, project.id, target.id, 'SELECT qty FROM inventory WHERE id = 2;');
   expect(checkTarget.rows).toEqual([[19]]);
 });
+
+test('views pretty-printed JSON, inspects tree, and saves edits minified without extra spacing', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'JSON cell editor');
+  expect((await execute(request, project.id, connection.id, `
+    CREATE TABLE json_docs (id INTEGER PRIMARY KEY, payload JSON, meta TEXT);
+    INSERT INTO json_docs VALUES (
+      1,
+      '{"user":{"name":"Ada","active":true},"tags":["sql","db"]}',
+      '{"origin":"text-col"}'
+    );
+  `)).error).toBeFalsy();
+
+  await chooseProject(page, project.name);
+  await expect(page.getByRole('button', { name: 'Active connection' })).toContainText(connection.name);
+  const table = await openTable(page, connection.name, 'json_docs');
+  await table.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Select All Rows' }).click();
+
+  // Open JSON editor from the cell action button
+  await page.getByRole('button', { name: 'View or edit JSON for payload' }).first().click();
+  const dialog = page.getByRole('dialog', { name: 'JSON Editor: payload' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('status')).toContainText('Valid JSON');
+  await expect(dialog.getByRole('status')).toContainText('Object · 2 keys');
+  await expect(dialog.getByRole('status')).toContainText('Saved without extra spacing');
+
+  // Inspect the interactive Tree view and search within it
+  await dialog.getByRole('tab', { name: 'Tree' }).click();
+  const tree = dialog.getByRole('tree', { name: 'JSON tree' });
+  await expect(tree).toContainText('"Ada"');
+  await expect(tree).toContainText('"tags"');
+  await dialog.getByLabel('Filter JSON tree').fill('Ada');
+  await expect(tree).toContainText('"Ada"');
+  await dialog.getByRole('tab', { name: 'Editor' }).click();
+
+  // Verify pretty-printed view (multiline) and edit with formatted JSON
+  const monacoLines = dialog.locator('.monaco-editor .view-lines');
+  await expect(monacoLines).toBeVisible();
+  await expect(monacoLines).toContainText('"name": "Ada"');
+  await expect.poll(() => dialog.locator('.monaco-editor .view-line').count()).toBeGreaterThan(5);
+
+  const replaceEditorText = async (nextText: string) => {
+    await page.evaluate((text) => {
+      const w = window as unknown as {
+        monaco?: { editor: { getModels: () => { getLanguageId: () => string; setValue: (v: string) => void }[] } };
+      };
+      const jsonModel = w.monaco?.editor.getModels().find((m) => m.getLanguageId() === 'json');
+      if (!jsonModel) throw new Error('JSON Monaco model not found');
+      jsonModel.setValue(text);
+    }, nextText);
+  };
+
+  // Invalid JSON blocks staging
+  await replaceEditorText('{"broken": }');
+  await expect(dialog.getByRole('button', { name: 'Stage Value' })).toBeDisabled();
+
+  // Valid JSON can be compacted & re-formatted in the editor, and saves minified without extra spacing
+  const prettyUpdate = JSON.stringify({ user: { name: 'Grace', active: true }, tags: ['sql', 'json'] }, null, 2);
+  await replaceEditorText(prettyUpdate);
+  await expect(dialog.getByRole('status')).toContainText('Valid JSON');
+  await dialog.getByRole('button', { name: 'Compact', exact: true }).click();
+  await expect(dialog.locator('.monaco-editor .view-line')).toHaveCount(1);
+  await dialog.getByRole('button', { name: 'Format', exact: true }).click();
+  await expect.poll(() => dialog.locator('.monaco-editor .view-line').count()).toBeGreaterThan(5);
+  await dialog.getByRole('button', { name: 'Stage Value' }).click();
+  await expect(dialog).toBeHidden();
+
+  await page.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Apply', exact: true })).toBeHidden();
+  await expect(page.getByText('{"user":{"name":"Grace","active":true},"tags":["sql","json"]}', { exact: true })).toBeVisible();
+
+  const stored = await execute(request, project.id, connection.id, 'SELECT payload FROM json_docs WHERE id = 1;');
+  expect(stored.rows).toEqual([['{"user":{"name":"Grace","active":true},"tags":["sql","json"]}']]);
+
+  // Verify read-only viewing works when connection is read-only
+  const roRes = await request.post(`/api/projects/${project.id}/connections`, {
+    data: { connection: { ...connection, readOnly: true } },
+  });
+  expect(roRes.ok()).toBeTruthy();
+  await chooseProject(page, project.name);
+  await expect(page.getByRole('button', { name: 'Active connection' })).toContainText(connection.name);
+  const roTable = await openTable(page, connection.name, 'json_docs');
+  await roTable.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Select All Rows' }).click();
+
+  await page.getByRole('button', { name: 'View JSON for meta' }).first().click();
+  const viewer = page.getByRole('dialog', { name: 'JSON Viewer: meta' });
+  await expect(viewer).toBeVisible();
+  await expect(viewer.getByText('Read-only', { exact: true })).toBeVisible();
+  await expect(viewer.getByRole('button', { name: 'Stage Value' })).toHaveCount(0);
+  await viewer.getByRole('tab', { name: 'Tree' }).click();
+  await expect(viewer.getByRole('tree', { name: 'JSON tree' })).toContainText('"text-col"');
+  await viewer.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(viewer).toBeHidden();
+});
+
+test('duplicates connections and displays compact two-line connection info without expand/collapse table buttons', async ({ page, request }, testInfo) => {
+  const { project, connection } = await seedProject(request, testInfo.outputPath('project'), 'Connection UX');
+  const sqlServerConnRes = await request.post(`/api/projects/${project.id}/connections`, {
+    data: {
+      connection: {
+        id: '',
+        name: 'Kardevsql01',
+        kind: 'SqlServer',
+        environment: 'Development',
+        readOnly: true,
+        host: 'kardevsql01.corp',
+        database: 'InvoiceReview_Test',
+        sqlServerAuthMode: 'WindowsIntegrated',
+      },
+    },
+  });
+  expect(sqlServerConnRes.ok()).toBeTruthy();
+
+  await chooseProject(page, project.name);
+  await expect(page.getByRole('button', { name: 'Active connection' })).toContainText(connection.name);
+
+  // Expand all / Collapse all tables buttons are removed
+  await expect(page.getByTitle('Expand all tables')).toHaveCount(0);
+  await expect(page.getByTitle('Collapse all tables')).toHaveCount(0);
+
+  // Two-line connection row shows compact metadata (dialect, Dev, RO, endpoint)
+  const sqlRow = page.getByText('Kardevsql01', { exact: true }).first().locator('../..');
+  await expect(sqlRow).toContainText('SQL Server');
+  await expect(sqlRow).toContainText('Dev');
+  await expect(sqlRow).toContainText('RO');
+  await expect(sqlRow).toContainText('kardevsql01.corp/InvoiceReview_Test');
+
+  // Duplicate multi-DB connection via right-click context menu
+  await page.getByText('Kardevsql01', { exact: true }).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Duplicate Connection', exact: true }).click();
+  await expect(page.getByText('Kardevsql01 (Copy)', { exact: true })).toBeVisible();
+
+  // Duplicate via hover action button produces "(Copy 2)"
+  const copyRow = page.getByText('Kardevsql01 (Copy)', { exact: true }).first().locator('../..');
+  await copyRow.getByTitle('Duplicate connection').click();
+  await expect(page.getByText('Kardevsql01 (Copy 2)', { exact: true })).toBeVisible();
+
+  // Refresh button sits flush at the far right of the connection row (rightmost icon on line 1)
+  const rowBox = (await sqlRow.boundingBox())!;
+  const refreshBox = (await sqlRow.getByTitle('Refresh databases & schema').boundingBox())!;
+  expect(rowBox.x + rowBox.width - (refreshBox.x + refreshBox.width)).toBeLessThanOrEqual(12);
+
+  // Persists across reload
+  await page.reload();
+  await page.getByRole('button', { name: 'Active project' }).click();
+  await page.getByRole('option', { name: project.name, exact: true }).click();
+  await expect(page.getByText('Kardevsql01 (Copy)', { exact: true })).toBeVisible();
+  await expect(page.getByText('Kardevsql01 (Copy 2)', { exact: true })).toBeVisible();
+});

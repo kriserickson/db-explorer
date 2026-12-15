@@ -2,8 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
+  Copy,
   Database,
   Eye,
   FileCode2,
@@ -15,6 +14,7 @@ import {
   KeyRound,
   Layers,
   List,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
@@ -25,8 +25,13 @@ import {
 import type { SqlFileEntry } from '../api/types';
 import { schemaCacheKey, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { confirmDialog, promptDialog } from '../store/useDialogStore';
+import {
+  formatCompactEnvironment,
+  formatConnectionEndpoint,
+  formatConnectionTooltip,
+  formatShortKind,
+} from '../utils/connectionDisplay';
 import { getVisibleDatabases, isMultiDatabaseKind, isSystemDatabase } from '../utils/databaseVisibility';
-import { ConnectionMarkers } from './ConnectionMarkers';
 import { DatabaseTreeMenu, type DatabaseMenuState, type DatabaseTreeTarget } from './DatabaseTreeMenu';
 import { FlatSelect } from './FlatSelect';
 
@@ -135,6 +140,7 @@ export function Sidebar({ width }: SidebarProps) {
     loadDatabases,
     refreshSchema,
     updateConnectionVisibleDatabases,
+    duplicateConnection,
     deleteConnection,
     openHistoryModal,
     openConnectionModal,
@@ -199,39 +205,6 @@ export function Sidebar({ width }: SidebarProps) {
   }, [filteredFiles]);
 
   const fileTree = useMemo(() => buildSqlFileTree(filteredFiles), [filteredFiles]);
-
-  // Collect all currently visible table keys so Expand All / Collapse All works cleanly
-  const allVisibleTableKeys = useMemo(() => {
-    const keys: string[] = [];
-    for (const conn of activeProject?.connections ?? []) {
-      const isActive = activeTab?.connectionId === conn.id;
-      const isExpanded = expandedConn[conn.id] ?? isActive;
-      if (!isExpanded) continue;
-      const isMultiDb = isMultiDatabaseKind(conn.kind);
-      const databases = isMultiDb
-        ? getVisibleDatabases(conn, databasesByConn[conn.id])
-        : [conn.database ?? ''];
-      for (const dbName of databases) {
-        const dbKey = schemaCacheKey(conn.id, dbName || null);
-        const schema = schemas[dbKey] ?? (!isMultiDb ? schemas[schemaCacheKey(conn.id, null)] : undefined);
-        if (!schema) continue;
-        for (const obj of schema.objects) {
-          keys.push(`${dbKey}::${obj.schema}.${obj.name}`);
-        }
-      }
-    }
-    return keys;
-  }, [activeProject, activeTab, expandedConn, databasesByConn, schemas]);
-
-  const setAllTablesExpanded = (expanded: boolean) => {
-    setExpandedTables((prev) => {
-      const next = { ...prev };
-      for (const k of allVisibleTableKeys) {
-        next[k] = expanded;
-      }
-      return next;
-    });
-  };
 
   const handleRenameActiveProject = async () => {
     if (!activeProject) return;
@@ -533,24 +506,6 @@ export function Sidebar({ width }: SidebarProps) {
           <div className="flex items-center gap-0.5">
             <button
               type="button"
-              onClick={() => setAllTablesExpanded(true)}
-              disabled={allVisibleTableKeys.length === 0}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30"
-              title="Expand all tables"
-            >
-              <ChevronsUpDown className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setAllTablesExpanded(false)}
-              disabled={allVisibleTableKeys.length === 0}
-              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30"
-              title="Collapse all tables"
-            >
-              <ChevronsDownUp className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
               onClick={() => setShowSshModal(true)}
               disabled={!activeProject}
               className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-violet-300 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-zinc-400"
@@ -585,14 +540,30 @@ export function Sidebar({ width }: SidebarProps) {
               : [conn.database ?? ''];
             const hasDbFilter = isMultiDb && conn.visibleDatabases !== null && conn.visibleDatabases !== undefined;
             const isDbPickerOpen = dbPickerConnId === conn.id;
+            const envBadge = formatCompactEnvironment(conn.environment);
+            const endpoint = formatConnectionEndpoint(conn);
+            const sshProfile = conn.sshProfileId
+              ? activeProject.sshProfiles.find((p) => p.id === conn.sshProfileId) ?? null
+              : null;
+            const connectionTooltip = formatConnectionTooltip(conn, sshProfile?.name);
 
             return (
-              <div key={conn.id} className="mb-1">
+              <div key={conn.id} className="mb-0.5">
                 <div
-                  {...(!isMultiDb ? menuEvents({ projectId: activeProject.id, connection: conn, database: conn.database || null }) : {})}
+                  {...menuEvents({
+                    projectId: activeProject.id,
+                    connection: conn,
+                    database: isMultiDb ? null : conn.database || null,
+                    isConnectionNode: true,
+                  })}
                   aria-expanded={isExpanded}
-                  className={`group flex cursor-pointer items-center justify-between px-2 py-1.5 ${
-                    isActive ? 'bg-zinc-800/80 text-zinc-100' : 'text-zinc-300 hover:bg-zinc-800/50'
+                  title={connectionTooltip}
+                  className={`group flex cursor-pointer flex-col gap-0.5 border-l-2 py-1.5 pl-1.5 pr-1.5 transition-colors ${
+                    isActive
+                      ? 'border-sky-500 bg-zinc-800/80 text-zinc-100'
+                      : conn.environment === 'Production'
+                        ? 'border-red-500/60 text-zinc-300 hover:bg-zinc-800/50'
+                        : 'border-transparent text-zinc-300 hover:bg-zinc-800/50'
                   }`}
                   onClick={() => {
                     const nextExpanded = !isExpanded;
@@ -603,20 +574,22 @@ export function Sidebar({ width }: SidebarProps) {
                     }
                   }}
                 >
+                  {/* Line 1: Full-width connection name + flush-right refresh */}
                   <div className="flex min-w-0 items-center gap-1.5">
                     {isExpanded ? (
                       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                     )}
-                    <Database className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                    <span className="truncate font-medium">{conn.name}</span>
-                    <ConnectionMarkers connection={conn} compact />
-                  </div>
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    <span className="mr-1 rounded bg-zinc-800 px-1 py-0.5 text-[9px] text-zinc-400">{conn.kind}</span>
-                    {isMultiDb && (
+                    <Database
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        conn.environment === 'Production' ? 'text-red-400' : 'text-emerald-400'
+                      }`}
+                    />
+                    <span className="min-w-0 flex-1 truncate font-medium leading-4">{conn.name}</span>
+                    {isMultiDb && (hasDbFilter || isDbPickerOpen) && (
                       <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           const nextOpen = !isDbPickerOpen;
@@ -625,59 +598,131 @@ export function Sidebar({ width }: SidebarProps) {
                             void loadDatabases(conn.id);
                           }
                         }}
-                        className={`rounded p-0.5 hover:bg-zinc-700 ${
-                          hasDbFilter || isDbPickerOpen
-                            ? 'text-sky-400 opacity-100'
-                            : 'text-zinc-500 opacity-0 hover:text-zinc-100 group-hover:opacity-100'
-                        }`}
-                        title={
-                          hasDbFilter
-                            ? `Filtering visible databases (${conn.visibleDatabases?.length ?? 0} selected)`
-                            : 'Choose which databases to show'
-                        }
+                        className="shrink-0 rounded p-0.5 text-sky-400 hover:bg-zinc-700"
+                        title={`Filtering visible databases (${conn.visibleDatabases?.length ?? 0} selected)`}
                       >
                         <Eye className="h-3 w-3" />
                       </button>
                     )}
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openConnectionModal(conn);
-                      }}
-                      className="rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-700 hover:text-zinc-100 group-hover:opacity-100"
-                      title="Edit connection"
-                    >
-                      <Pencil className="h-3 w-3" />
-                    </button>
-                    <button
+                      type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         void loadDatabases(conn.id);
                         void refreshSchema(conn.id, true, activeTab?.database ?? conn.database ?? null);
                       }}
-                      className="rounded p-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-zinc-200"
+                      className="shrink-0 rounded p-0.5 text-zinc-500 hover:bg-zinc-700 hover:text-zinc-200"
                       title="Refresh databases & schema"
                     >
                       <RefreshCw className="h-3 w-3" />
                     </button>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void (async () => {
-                          const ok = await confirmDialog({
-                            title: 'Delete Connection',
-                            message: `Delete connection "${conn.name}"?`,
-                            confirmLabel: 'Delete',
-                            destructive: true,
-                          });
-                          if (ok) await deleteConnection(conn.id);
-                        })();
-                      }}
-                      className="rounded p-0.5 text-zinc-500 opacity-0 hover:bg-zinc-700 hover:text-red-400 group-hover:opacity-100"
-                      title="Delete connection"
+                  </div>
+
+                  {/* Line 2: Compact connection details + hover action icons */}
+                  <div className="relative flex min-w-0 items-center justify-between gap-1 pl-5 text-[10px] leading-3.5 text-zinc-500">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                      <span className="shrink-0 text-zinc-400">{formatShortKind(conn.kind)}</span>
+                      {envBadge && (
+                        <>
+                          <span aria-hidden="true" className="shrink-0 text-zinc-600">·</span>
+                          <span className={`shrink-0 font-semibold ${envBadge.toneClass}`} title={envBadge.fullLabel}>
+                            {envBadge.label}
+                          </span>
+                        </>
+                      )}
+                      {conn.readOnly && (
+                        <>
+                          <span aria-hidden="true" className="shrink-0 text-zinc-600">·</span>
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 text-zinc-400"
+                            title="Read-only connection"
+                          >
+                            <Lock aria-hidden="true" className="h-2.5 w-2.5" />
+                            <span>RO</span>
+                          </span>
+                        </>
+                      )}
+                      {endpoint && (
+                        <>
+                          <span aria-hidden="true" className="shrink-0 text-zinc-600">·</span>
+                          <span className="min-w-0 truncate font-mono text-[10px] text-zinc-500">{endpoint}</span>
+                        </>
+                      )}
+                      {conn.sshProfileId && (
+                        <>
+                          <span aria-hidden="true" className="shrink-0 text-zinc-600">·</span>
+                          <span className="shrink-0 text-violet-400" title={`SSH tunnel: ${sshProfile?.name ?? 'Configured'}`}>
+                            SSH
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div
+                      className={`absolute top-1/2 right-0 flex -translate-y-1/2 items-center gap-0.5 rounded pl-3 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 ${
+                        isActive
+                          ? 'bg-gradient-to-l from-zinc-800 via-zinc-800 to-transparent'
+                          : 'bg-gradient-to-l from-zinc-900 via-zinc-900 to-transparent'
+                      }`}
                     >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+                      {isMultiDb && !(hasDbFilter || isDbPickerOpen) && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDbPickerConnId(conn.id);
+                            if (!databasesByConn[conn.id]) {
+                              void loadDatabases(conn.id);
+                            }
+                          }}
+                          className="rounded p-0.5 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+                          title="Choose which databases to show"
+                        >
+                          <Eye className="h-3 w-3" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void duplicateConnection(conn.id);
+                        }}
+                        className="rounded p-0.5 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+                        title="Duplicate connection"
+                      >
+                        <Copy className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openConnectionModal(conn);
+                        }}
+                        className="rounded p-0.5 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-100"
+                        title="Edit connection"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void (async () => {
+                            const ok = await confirmDialog({
+                              title: 'Delete Connection',
+                              message: `Delete connection "${conn.name}"?`,
+                              confirmLabel: 'Delete',
+                              destructive: true,
+                            });
+                            if (ok) await deleteConnection(conn.id);
+                          })();
+                        }}
+                        className="rounded p-0.5 text-zinc-400 hover:bg-zinc-700 hover:text-red-400"
+                        title="Delete connection"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -771,7 +816,7 @@ export function Sidebar({ width }: SidebarProps) {
                 )}
 
                 {isExpanded && (
-                  <div className="pl-4 pr-2 pt-0.5">
+                  <div className="pl-4 pr-0.5 pt-0.5">
                     {(isMultiDb ? databases : [conn.database ?? '']).map((dbName) => {
                       const dbKey = schemaCacheKey(conn.id, dbName || null);
                       const dbExpanded = isMultiDb

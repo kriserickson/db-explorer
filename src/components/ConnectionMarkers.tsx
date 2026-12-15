@@ -1,6 +1,13 @@
 
 import { Lock } from 'lucide-react';
-import type { ConnectionConfig } from '../api/types';
+import type { ConnectionConfig, ConnectionEnvironment } from '../api/types';
+
+const COMPACT_ENV_LABELS: Record<Exclude<ConnectionEnvironment, 'Unspecified'>, string> = {
+  Development: 'Dev',
+  Test: 'Test',
+  Staging: 'Stage',
+  Production: 'Prod',
+};
 
 export function ConnectionMarkers({ connection, compact = false }: { connection: ConnectionConfig; compact?: boolean }) {
   const environment = connection.environment;
@@ -12,7 +19,7 @@ export function ConnectionMarkers({ connection, compact = false }: { connection:
         } ${environment === 'Production'
           ? 'border-red-500/50 bg-red-500/15 text-red-400'
           : 'border-sky-500/40 bg-sky-500/10 text-sky-300'}`}>
-          {compact && environment === 'Production' ? 'Prod' : environment}
+          {compact ? COMPACT_ENV_LABELS[environment] : environment}
         </span>
       )}
       {connection.readOnly && (
