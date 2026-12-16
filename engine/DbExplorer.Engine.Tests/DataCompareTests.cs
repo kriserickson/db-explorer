@@ -29,10 +29,11 @@ public sealed class DataCompareTests
                   (4, 'SKU-4', 'Extra', 99.0, 'z');
                 """);
 
+            var ct = TestContext.Current.CancellationToken;
             // 1. Default primary key match (id)
             var result = await compare.CompareAsync(project.Id, new DataCompareRequest(
                 new DataTableEndpoint(srcConn.Id, null, "main", "products"),
-                new DataTableEndpoint(tgtConn.Id, null, "main", "products")), default);
+                new DataTableEndpoint(tgtConn.Id, null, "main", "products")), ct);
 
             Assert.Equal(["id"], result.KeyColumns);
             Assert.Equal(["sku", "name", "price"], result.ComparedColumns);
@@ -58,7 +59,7 @@ public sealed class DataCompareTests
                 new DataTableEndpoint(srcConn.Id, null, "main", "products"),
                 new DataTableEndpoint(tgtConn.Id, null, "main", "products"),
                 KeyColumns: ["sku"],
-                CompareColumns: ["price"]), default);
+                CompareColumns: ["price"]), ct);
 
             Assert.Equal(["sku"], custom.KeyColumns);
             Assert.Equal(["price"], custom.ComparedColumns);
@@ -70,10 +71,10 @@ public sealed class DataCompareTests
             // 3. Rejects comparing a table to itself
             await Assert.ThrowsAsync<ArgumentException>(() => compare.CompareAsync(project.Id, new DataCompareRequest(
                 new DataTableEndpoint(srcConn.Id, null, "main", "products"),
-                new DataTableEndpoint(srcConn.Id, null, "main", "products")), default));
+                new DataTableEndpoint(srcConn.Id, null, "main", "products")), ct));
 
             // 4. Target table remains untouched
-            var check = await queries.ExecuteAsync(new(project.Id, tgtConn.Id, "SELECT COUNT(*) FROM products;"), default);
+            var check = await queries.ExecuteAsync(new(project.Id, tgtConn.Id, "SELECT COUNT(*) FROM products;"), ct);
             Assert.Equal(3L, Convert.ToInt64(check.Rows[0][0]));
         }
         finally
@@ -103,7 +104,7 @@ public sealed class DataCompareTests
                 new DataTableEndpoint(srcConn.Id, null, "main", "items"),
                 new DataTableEndpoint(tgtConn.Id, null, "main", "items"),
                 KeyColumns: ["code"],
-                CompareColumns: ["label"]), default);
+                CompareColumns: ["label"]), TestContext.Current.CancellationToken);
 
             Assert.Equal(1, result.DuplicateTargetKeys);
             Assert.False(result.HasExecutableSql);
@@ -133,9 +134,10 @@ public sealed class DataCompareTests
                 INSERT INTO blobs VALUES (1, X'CAFEBABE');
                 """);
 
+            var ct = TestContext.Current.CancellationToken;
             var result = await compare.CompareAsync(project.Id, new DataCompareRequest(
                 new DataTableEndpoint(srcConn.Id, null, "main", "blobs"),
-                new DataTableEndpoint(tgtConn.Id, null, "main", "blobs")), default);
+                new DataTableEndpoint(tgtConn.Id, null, "main", "blobs")), ct);
 
             Assert.Contains("X'DEADBEEF'", result.SyncSql);
             Assert.Contains("X'0102'", result.SyncSql);
@@ -143,7 +145,7 @@ public sealed class DataCompareTests
 
             // Apply the generated sync SQL directly to SQLite target and verify typeof(payload) remains 'blob'
             await Exec(tgtPath, result.SyncSql);
-            var types = await queries.ExecuteAsync(new(project.Id, tgtConn.Id, "SELECT id, typeof(payload), hex(payload) FROM blobs ORDER BY id;"), default);
+            var types = await queries.ExecuteAsync(new(project.Id, tgtConn.Id, "SELECT id, typeof(payload), hex(payload) FROM blobs ORDER BY id;"), ct);
             Assert.Equal("blob", types.Rows[0][1]);
             Assert.Equal("DEADBEEF", types.Rows[0][2]);
             Assert.Equal("blob", types.Rows[1][1]);
@@ -175,7 +177,7 @@ public sealed class DataCompareTests
             var result = await compare.CompareAsync(project.Id, new DataCompareRequest(
                 new DataTableEndpoint(srcConn.Id, null, "main", "t"),
                 new DataTableEndpoint(tgtConn.Id, null, "main", "t"),
-                MaxRows: 1), default);
+                MaxRows: 1), TestContext.Current.CancellationToken);
 
             Assert.True(result.TargetTruncated);
             Assert.False(result.SourceTruncated);
@@ -211,7 +213,7 @@ public sealed class DataCompareTests
 
             var result = await compare.CompareAsync(project.Id, new DataCompareRequest(
                 new DataTableEndpoint(srcConn.Id, null, "main", "measurements"),
-                new DataTableEndpoint(tgtConn.Id, null, "main", "measurements")), default);
+                new DataTableEndpoint(tgtConn.Id, null, "main", "measurements")), TestContext.Current.CancellationToken);
 
             Assert.Equal(0, result.MatchingRowCount);
             Assert.Equal(1, result.DifferentRowCount);

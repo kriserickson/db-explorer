@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Database, FileCode2, FolderOpen, FolderPlus, KeyRound, Plus, Search, Settings, Table2, Terminal } from 'lucide-react';
+import { Database, FileCode2, FolderOpen, FolderPlus, HelpCircle, KeyRound, Plus, RefreshCw, Search, Settings, Table2, Terminal } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { buildPreviewTableSql } from '../utils/sqlFormatting';
 
@@ -8,7 +8,7 @@ interface PaletteItem {
   group: string;
   label: string;
   subtitle?: string;
-  icon: 'file' | 'conn' | 'table' | 'action' | 'ssh' | 'project' | 'console' | 'open' | 'settings';
+  icon: 'file' | 'conn' | 'table' | 'action' | 'ssh' | 'project' | 'console' | 'open' | 'settings' | 'help' | 'updates';
   run: () => void;
 }
 
@@ -28,6 +28,7 @@ export function CommandPalette() {
     formatActiveSql,
     openConnectionModal,
     openSettingsModal,
+    openHelpModal,
     setShowProjectModal,
     setShowSshModal,
   } = useWorkspaceStore();
@@ -170,6 +171,22 @@ export function CommandPalette() {
         subtitle: 'Open or create a local SQL project folder',
         icon: 'project',
         run: () => setShowProjectModal(true),
+      },
+      {
+        id: 'act:help',
+        group: 'Actions',
+        label: 'DB Explorer Help…',
+        subtitle: 'Quick help instructions, shortcuts, and updates (F1)',
+        icon: 'help',
+        run: () => openHelpModal(false),
+      },
+      {
+        id: 'act:check-updates',
+        group: 'Actions',
+        label: 'Check for Updates…',
+        subtitle: 'Check GitHub Releases and install updates',
+        icon: 'updates',
+        run: () => openHelpModal(true),
       }
     );
 
@@ -191,6 +208,7 @@ export function CommandPalette() {
     formatActiveSql,
     openConnectionModal,
     openSettingsModal,
+    openHelpModal,
     setShowProjectModal,
     setShowSshModal,
   ]);
@@ -226,6 +244,10 @@ export function CommandPalette() {
         return <FolderOpen className="h-3.5 w-3.5 text-emerald-300" />;
       case 'settings':
         return <Settings className="h-3.5 w-3.5 text-zinc-300" />;
+      case 'help':
+        return <HelpCircle className="h-3.5 w-3.5 text-sky-400" />;
+      case 'updates':
+        return <RefreshCw className="h-3.5 w-3.5 text-emerald-400" />;
       default:
         return <Plus className="h-3.5 w-3.5 text-zinc-300" />;
     }

@@ -425,17 +425,18 @@ public sealed class QueryExecutionSqlTests : IDisposable
             using var tunnels = new SshTunnelManager(appDb);
             var qsvc = new QueryExecutionService(projects, appDb, new ProviderRegistry([new SqliteProvider()]), tunnels, new GridEditEngine());
 
+            var ct = TestContext.Current.CancellationToken;
             await qsvc.ExecuteAsync(new ExecuteQueryRequest(project.Id, conn.Id, """
                 CREATE TABLE prices (id INTEGER PRIMARY KEY, amount REAL NOT NULL);
                 INSERT INTO prices VALUES (1, 10.0), (2, 12.5);
-                """), default);
+                """), ct);
 
             var filtered = await qsvc.ExecuteAsync(new ExecuteQueryRequest(
                 project.Id,
                 conn.Id,
                 "SELECT id, amount FROM prices",
                 Filters: [new ResultFilter("amount", "equals", "10", "number")]
-            ), default);
+            ), ct);
 
             Assert.Null(filtered.Error);
             var row = Assert.Single(filtered.Rows);

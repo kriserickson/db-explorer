@@ -1,0 +1,859 @@
+<!doctype html>
+<html lang="en" data-mode="dark" data-theme="blue">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DB Explorer Help &amp; Updates</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #09090b;
+        --surface: #111114;
+        --surface-2: #18181b;
+        --border: #27272a;
+        --border-strong: #3f3f46;
+        --text: #f4f4f5;
+        --text-muted: #a1a1aa;
+        --text-dim: #71717a;
+        --accent: #38bdf8;
+        --accent-strong: #0284c7;
+        --accent-hover: #0ea5e9;
+        --accent-soft: rgba(56, 189, 248, 0.12);
+        --success: #34d399;
+        --success-soft: rgba(52, 211, 153, 0.12);
+        --warning: #fbbf24;
+        --warning-soft: rgba(251, 191, 36, 0.12);
+        --danger: #f87171;
+        --danger-soft: rgba(248, 113, 113, 0.12);
+      }
+
+      :root[data-mode='light'] {
+        color-scheme: light;
+        --bg: #ffffff;
+        --surface: #f6f7f9;
+        --surface-2: #eef1f5;
+        --border: #e2e6ec;
+        --border-strong: #c5cedb;
+        --text: #141b26;
+        --text-muted: #424c5b;
+        --text-dim: #626b79;
+        --accent: #075d8a;
+        --accent-strong: #075d8a;
+        --accent-hover: #07527e;
+        --accent-soft: rgba(7, 93, 138, 0.1);
+        --success: #087049;
+        --success-soft: rgba(8, 112, 73, 0.1);
+        --warning: #8b4b00;
+        --warning-soft: rgba(139, 75, 0, 0.1);
+        --danger: #ae2634;
+        --danger-soft: rgba(174, 38, 52, 0.1);
+      }
+
+      :root[data-theme='teal'] {
+        --accent: #42d5ba;
+        --accent-strong: #078778;
+        --accent-hover: #076f64;
+        --accent-soft: rgba(66, 213, 186, 0.13);
+      }
+
+      :root[data-mode='light'][data-theme='teal'] {
+        --accent: #087166;
+        --accent-strong: #076f64;
+        --accent-hover: #065a51;
+        --accent-soft: rgba(8, 113, 102, 0.1);
+      }
+
+      :root[data-theme='violet'] {
+        --accent: #c4a1fa;
+        --accent-strong: #7640bd;
+        --accent-hover: #8850d4;
+        --accent-soft: rgba(196, 161, 250, 0.14);
+      }
+
+      :root[data-mode='light'][data-theme='violet'] {
+        --accent: #6430ae;
+        --accent-strong: #6430ae;
+        --accent-hover: #56289b;
+        --accent-soft: rgba(100, 48, 174, 0.1);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        font-size: 13px;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      main {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 20px 22px 28px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      header.hero {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 14px;
+      }
+
+      .hero h1 {
+        margin: 0;
+        font-size: 17px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+
+      .hero p {
+        margin: 4px 0 0;
+        color: var(--text-muted);
+        font-size: 12.5px;
+      }
+
+      .version-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface);
+        color: var(--text-muted);
+        font-size: 11px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+
+      .card {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        border-radius: 8px;
+        padding: 14px 16px;
+      }
+
+      .card h2 {
+        margin: 0 0 8px;
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+      }
+
+      @media (max-width: 620px) {
+        .grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      ul.tips {
+        margin: 0;
+        padding-left: 16px;
+        color: var(--text-muted);
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      ul.tips li strong {
+        color: var(--text);
+        font-weight: 600;
+      }
+
+      .shortcuts {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px 18px;
+      }
+
+      @media (max-width: 560px) {
+        .shortcuts {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .shortcut-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 4px 0;
+        border-bottom: 1px solid var(--border);
+        font-size: 12px;
+      }
+
+      .shortcut-row span {
+        color: var(--text-muted);
+      }
+
+      kbd {
+        display: inline-block;
+        padding: 1px 6px;
+        border-radius: 4px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface-2);
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        white-space: nowrap;
+      }
+
+      /* Updates Card */
+      .updater-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .updater-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .mode-badge {
+        font-size: 11px;
+        font-weight: 500;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      button {
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        border-radius: 6px;
+        padding: 6px 12px;
+        cursor: pointer;
+        border: 1px solid transparent;
+        transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+      }
+
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .btn-primary {
+        background: var(--accent-strong);
+        color: #ffffff;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      .btn-secondary {
+        background: var(--surface-2);
+        color: var(--text);
+        border-color: var(--border-strong);
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        border-color: var(--accent);
+      }
+
+      .status-box {
+        margin-top: 12px;
+        border-radius: 6px;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        font-size: 12px;
+        display: none;
+      }
+
+      .status-box.visible {
+        display: block;
+      }
+
+      .status-box.ok {
+        border-color: var(--success);
+        background: var(--success-soft);
+      }
+
+      .status-box.info {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+
+      .status-box.warn {
+        border-color: var(--warning);
+        background: var(--warning-soft);
+      }
+
+      .status-box.err {
+        border-color: var(--danger);
+        background: var(--danger-soft);
+      }
+
+      .status-title {
+        font-weight: 600;
+        margin-bottom: 4px;
+      }
+
+      .status-detail {
+        color: var(--text-muted);
+      }
+
+      .release-notes {
+        margin-top: 8px;
+        padding: 8px 10px;
+        border-radius: 5px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text-muted);
+        font-size: 11.5px;
+        max-height: 150px;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .progress-wrap {
+        margin-top: 10px;
+        display: none;
+      }
+
+      .progress-wrap.visible {
+        display: block;
+      }
+
+      .progress-bar-bg {
+        height: 6px;
+        border-radius: 999px;
+        background: var(--border);
+        overflow: hidden;
+      }
+
+      .progress-bar-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--accent);
+        transition: width 120ms ease;
+      }
+
+      .progress-label {
+        margin-top: 4px;
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+
+      .update-actions {
+        margin-top: 10px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .link-inline {
+        color: var(--accent);
+        text-decoration: none;
+        cursor: pointer;
+        background: none;
+        border: none;
+        padding: 0;
+        font: inherit;
+        font-size: 12px;
+      }
+
+      .link-inline:hover {
+        text-decoration: underline;
+      }
+
+      footer {
+        font-size: 11.5px;
+        color: var(--text-dim);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 8px;
+        padding-top: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header class="hero">
+        <div>
+          <h1>DB Explorer Help</h1>
+          <p>Quick reference for projects, SQL editing, database tools, and software updates.</p>
+        </div>
+        <span class="version-pill" id="version-pill">Version —</span>
+      </header>
+
+      <section class="grid" aria-label="Quick help instructions">
+        <div class="card">
+          <h2>1. Projects &amp; Connections</h2>
+          <ul class="tips">
+            <li><strong>Projects</strong> group your connections and tracked <code>.sql</code> files on disk.</li>
+            <li>Add <strong>SQL Server / Azure SQL</strong>, <strong>PostgreSQL</strong>, <strong>MySQL / MariaDB</strong>, <strong>Firebird</strong>, or <strong>SQLite</strong> connections from the sidebar or <strong>File → New Connection…</strong>.</li>
+            <li>Double-click a table to preview rows, or right-click databases and tables for DDL, backups, CSV import, ER diagrams, and schema compare.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h2>2. Querying &amp; Results</h2>
+          <ul class="tips">
+            <li>Run the active query or selected statements with <kbd>Ctrl/Cmd+Enter</kbd>. Use the editor gutter checkboxes to pick specific statements.</li>
+            <li>Edit cells inline in the results grid, then use <strong>Preview SQL</strong> and <strong>Apply</strong> to commit changes in a transaction.</li>
+            <li>Use <strong>Filters</strong> for server-side filtering, click JSON cells to inspect/edit them, and use <strong>Explain</strong> to inspect query plans.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Keyboard shortcuts">
+        <h2>Keyboard Shortcuts</h2>
+        <div class="shortcuts">
+          <div class="shortcut-row"><span>Quick Open / Command Palette</span><kbd>Ctrl/Cmd + K</kbd></div>
+          <div class="shortcut-row"><span>Run Query</span><kbd>Ctrl/Cmd + Enter</kbd></div>
+          <div class="shortcut-row"><span>New SQL File</span><kbd>Ctrl/Cmd + N</kbd></div>
+          <div class="shortcut-row"><span>New Scratch Console</span><kbd>Ctrl/Cmd + Shift + N</kbd></div>
+          <div class="shortcut-row"><span>Save Active File</span><kbd>Ctrl/Cmd + S</kbd></div>
+          <div class="shortcut-row"><span>Format SQL</span><kbd>Alt + Shift + F</kbd></div>
+          <div class="shortcut-row"><span>Toggle Sidebar / Results</span><kbd>Ctrl/Cmd + B / J</kbd></div>
+          <div class="shortcut-row"><span>Toggle AI Assistant</span><kbd>Ctrl/Cmd + Shift + I</kbd></div>
+          <div class="shortcut-row"><span>Settings</span><kbd>Ctrl/Cmd + ,</kbd></div>
+          <div class="shortcut-row"><span>Open Help</span><kbd>F1</kbd></div>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Software updates">
+        <div class="updater-header">
+          <div class="updater-meta">
+            <h2 style="margin: 0">Updates</h2>
+            <span class="mode-badge" id="updater-mode-badge">GitHub Releases</span>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn-primary" id="check-updates-btn">Check for Updates</button>
+            <button type="button" class="btn-secondary" id="open-releases-btn">View Releases</button>
+          </div>
+        </div>
+
+        <div class="status-box" id="status-box" role="status" aria-live="polite">
+          <div class="status-title" id="status-title"></div>
+          <div class="status-detail" id="status-detail"></div>
+          <pre class="release-notes" id="release-notes" hidden></pre>
+          <div class="progress-wrap" id="progress-wrap">
+            <div class="progress-bar-bg">
+              <div class="progress-bar-fill" id="progress-bar-fill"></div>
+            </div>
+            <div class="progress-label" id="progress-label"></div>
+          </div>
+          <div class="update-actions" id="update-actions" hidden></div>
+        </div>
+      </section>
+
+      <footer>
+        <span>Diagnostic logs: <strong>Help → Open Log Folder</strong> in the desktop app.</span>
+        <button type="button" class="link-inline" id="footer-releases-link">
+          github.com/kriserickson/db-explorer/releases
+        </button>
+      </footer>
+    </main>
+
+    <script>
+      (function () {
+        const RELEASES_URL = 'https://github.com/kriserickson/db-explorer/releases';
+        const LATEST_API_URL = 'https://api.github.com/repos/kriserickson/db-explorer/releases/latest';
+        const isEmbedded = window.parent && window.parent !== window;
+
+        const versionPill = document.getElementById('version-pill');
+        const modeBadge = document.getElementById('updater-mode-badge');
+        const checkBtn = document.getElementById('check-updates-btn');
+        const openReleasesBtn = document.getElementById('open-releases-btn');
+        const footerReleasesLink = document.getElementById('footer-releases-link');
+        const statusBox = document.getElementById('status-box');
+        const statusTitle = document.getElementById('status-title');
+        const statusDetail = document.getElementById('status-detail');
+        const releaseNotesEl = document.getElementById('release-notes');
+        const progressWrap = document.getElementById('progress-wrap');
+        const progressFill = document.getElementById('progress-bar-fill');
+        const progressLabel = document.getElementById('progress-label');
+        const updateActions = document.getElementById('update-actions');
+
+        let currentVersion = '';
+        let updaterAvailable = false;
+        let busy = false;
+
+        function applyQueryDefaults() {
+          const params = new URLSearchParams(window.location.search);
+          const mode = params.get('mode');
+          const theme = params.get('theme');
+          const version = params.get('version');
+          if (mode === 'light' || mode === 'dark') {
+            document.documentElement.dataset.mode = mode;
+          }
+          if (theme === 'blue' || theme === 'teal' || theme === 'violet') {
+            document.documentElement.dataset.theme = theme;
+          }
+          if (version) {
+            setVersion(version);
+          }
+        }
+
+        function setVersion(version) {
+          currentVersion = String(version || '').replace(/^v/i, '');
+          versionPill.textContent = currentVersion ? 'v' + currentVersion : 'Version —';
+        }
+
+        function setUpdaterMode(available) {
+          updaterAvailable = Boolean(available);
+          modeBadge.textContent = updaterAvailable ? 'Auto-Update Ready' : 'GitHub Releases';
+        }
+
+        function postToParent(payload) {
+          if (isEmbedded) {
+            window.parent.postMessage(payload, window.location.origin);
+          }
+        }
+
+        function openUrl(url) {
+          const safeUrl = typeof url === 'string' && url.startsWith('https://') ? url : RELEASES_URL;
+          if (isEmbedded) {
+            postToParent({ type: 'help:open-url', url: safeUrl });
+          } else {
+            window.open(safeUrl, '_blank', 'noopener,noreferrer');
+          }
+        }
+
+        function setBusy(isBusy, label) {
+          busy = isBusy;
+          checkBtn.disabled = isBusy;
+          checkBtn.textContent = isBusy ? label || 'Checking…' : 'Check for Updates';
+        }
+
+        function showStatus(variant, title, detail, opts) {
+          const options = opts || {};
+          statusBox.className = 'status-box visible ' + variant;
+          statusTitle.textContent = title;
+          statusDetail.textContent = detail || '';
+
+          if (options.notes) {
+            releaseNotesEl.textContent = options.notes;
+            releaseNotesEl.hidden = false;
+          } else {
+            releaseNotesEl.textContent = '';
+            releaseNotesEl.hidden = true;
+          }
+
+          if (!options.keepProgress) {
+            progressWrap.classList.remove('visible');
+            progressFill.style.width = '0%';
+            progressLabel.textContent = '';
+          }
+
+          updateActions.innerHTML = '';
+          if (Array.isArray(options.actions) && options.actions.length > 0) {
+            updateActions.hidden = false;
+            for (const act of options.actions) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = act.primary ? 'btn-primary' : 'btn-secondary';
+              btn.textContent = act.label;
+              btn.disabled = Boolean(act.disabled);
+              btn.addEventListener('click', act.onClick);
+              updateActions.appendChild(btn);
+            }
+          } else {
+            updateActions.hidden = true;
+          }
+        }
+
+        function renderCheckResult(result) {
+          setBusy(false);
+          if (!result || typeof result !== 'object') return;
+
+          if (typeof result.canAutoUpdate === 'boolean') {
+            setUpdaterMode(result.canAutoUpdate);
+          }
+          if (result.currentVersion) {
+            setVersion(result.currentVersion);
+          }
+
+          if (result.status === 'up-to-date') {
+            showStatus(
+              'ok',
+              'DB Explorer is up to date',
+              'You are running the latest available version (v' + result.currentVersion + ').'
+            );
+            return;
+          }
+
+          if (result.status === 'no-releases') {
+            showStatus(
+              'warn',
+              'No published releases found yet',
+              'No public releases were found on GitHub for this repository.',
+              {
+                actions: [
+                  {
+                    label: 'Open Releases Page',
+                    primary: false,
+                    onClick: function () {
+                      openUrl(result.releaseUrl || RELEASES_URL);
+                    },
+                  },
+                ],
+              }
+            );
+            return;
+          }
+
+          if (result.status === 'error') {
+            showStatus(
+              'err',
+              'Could not check for updates',
+              result.message || 'Unable to reach GitHub Releases.',
+              {
+                actions: [
+                  {
+                    label: 'Open Releases Page',
+                    primary: false,
+                    onClick: function () {
+                      openUrl(result.releaseUrl || RELEASES_URL);
+                    },
+                  },
+                ],
+              }
+            );
+            return;
+          }
+
+          if (result.status === 'update-available') {
+            const releaseUrl = result.releaseUrl || RELEASES_URL;
+            const actions = [];
+            let detail;
+
+            if (result.canAutoUpdate) {
+              detail =
+                'Version v' +
+                result.latestVersion +
+                ' is available (installed: v' +
+                result.currentVersion +
+                '). Download and install it automatically, or view it on GitHub.';
+              actions.push({
+                label: 'Download & Install Update',
+                primary: true,
+                onClick: function () {
+                  if (busy) return;
+                  setBusy(true, 'Installing…');
+                  postToParent({ type: 'help:install-update' });
+                },
+              });
+              actions.push({
+                label: 'Open Release Page',
+                primary: false,
+                onClick: function () {
+                  openUrl(releaseUrl);
+                },
+              });
+            } else {
+              detail =
+                'Version v' +
+                result.latestVersion +
+                ' is available (installed: v' +
+                result.currentVersion +
+                '). Auto-update is not available on this build/platform — download the installer from GitHub Releases.';
+              actions.push({
+                label: 'Open Release Page',
+                primary: true,
+                onClick: function () {
+                  openUrl(releaseUrl);
+                },
+              });
+            }
+
+            showStatus('info', 'Update available: v' + result.latestVersion, detail, {
+              notes: result.releaseNotes || '',
+              actions: actions,
+            });
+          }
+        }
+
+        async function standaloneCheckUpdates() {
+          setBusy(true, 'Checking…');
+          showStatus('info', 'Checking for updates…', 'Querying GitHub Releases…');
+          try {
+            const res = await fetch(LATEST_API_URL, {
+              headers: { Accept: 'application/vnd.github+json' },
+            });
+            if (res.status === 404) {
+              renderCheckResult({
+                status: 'no-releases',
+                currentVersion: currentVersion || '0.0.0',
+                canAutoUpdate: false,
+                releaseUrl: RELEASES_URL,
+              });
+              return;
+            }
+            if (!res.ok) {
+              renderCheckResult({
+                status: 'error',
+                currentVersion: currentVersion || '0.0.0',
+                message: 'GitHub returned HTTP ' + res.status + '.',
+                canAutoUpdate: false,
+                releaseUrl: RELEASES_URL,
+              });
+              return;
+            }
+            const data = await res.json();
+            const latest = String(data.tag_name || '').replace(/^v/i, '');
+            if (!latest) {
+              renderCheckResult({
+                status: 'no-releases',
+                currentVersion: currentVersion || '0.0.0',
+                canAutoUpdate: false,
+                releaseUrl: RELEASES_URL,
+              });
+              return;
+            }
+            const url = typeof data.html_url === 'string' ? data.html_url : RELEASES_URL;
+            if (!currentVersion || latest !== currentVersion) {
+              renderCheckResult({
+                status: 'update-available',
+                currentVersion: currentVersion || 'unknown',
+                latestVersion: latest,
+                releaseNotes: data.body || '',
+                releaseUrl: url,
+                canAutoUpdate: false,
+              });
+            } else {
+              renderCheckResult({
+                status: 'up-to-date',
+                currentVersion: currentVersion,
+                latestVersion: latest,
+                canAutoUpdate: false,
+                releaseUrl: url,
+              });
+            }
+          } catch (err) {
+            renderCheckResult({
+              status: 'error',
+              currentVersion: currentVersion || 'unknown',
+              message: err && err.message ? err.message : String(err),
+              canAutoUpdate: false,
+              releaseUrl: RELEASES_URL,
+            });
+          }
+        }
+
+        function triggerCheck() {
+          if (busy) return;
+          if (isEmbedded) {
+            setBusy(true, 'Checking…');
+            showStatus('info', 'Checking for updates…', 'Checking for the latest DB Explorer release…');
+            postToParent({ type: 'help:check-updates' });
+          } else {
+            void standaloneCheckUpdates();
+          }
+        }
+
+        checkBtn.addEventListener('click', triggerCheck);
+        openReleasesBtn.addEventListener('click', function () {
+          openUrl(RELEASES_URL);
+        });
+        footerReleasesLink.addEventListener('click', function () {
+          openUrl(RELEASES_URL);
+        });
+
+        window.addEventListener('keydown', function (e) {
+          if (e.key === 'Escape' && isEmbedded) {
+            postToParent({ type: 'help:close' });
+          }
+        });
+
+        window.addEventListener('message', function (event) {
+          if (event.origin !== window.location.origin) return;
+          const msg = event.data;
+          if (!msg || typeof msg !== 'object') return;
+
+          if (msg.type === 'help:init') {
+            if (msg.mode === 'light' || msg.mode === 'dark') {
+              document.documentElement.dataset.mode = msg.mode;
+            }
+            if (msg.theme === 'blue' || msg.theme === 'teal' || msg.theme === 'violet') {
+              document.documentElement.dataset.theme = msg.theme;
+            }
+            if (msg.version) setVersion(msg.version);
+            if (typeof msg.updaterAvailable === 'boolean') setUpdaterMode(msg.updaterAvailable);
+            if (msg.autoCheck) triggerCheck();
+          } else if (msg.type === 'help:update-result') {
+            renderCheckResult(msg.result);
+          } else if (msg.type === 'help:install-progress') {
+            const p = msg.progress || {};
+            progressWrap.classList.add('visible');
+            if (typeof p.percent === 'number') {
+              progressFill.style.width = Math.max(0, Math.min(100, p.percent)) + '%';
+              progressLabel.textContent =
+                p.phase === 'installing'
+                  ? 'Installing update and restarting…'
+                  : 'Downloading update… ' + p.percent + '%';
+            } else {
+              progressFill.style.width = p.phase === 'installing' ? '100%' : '35%';
+              progressLabel.textContent =
+                p.phase === 'installing' ? 'Installing update and restarting…' : 'Downloading update…';
+            }
+          } else if (msg.type === 'help:install-outcome') {
+            setBusy(false);
+            const outcome = msg.outcome || {};
+            if (outcome.status === 'cancelled' || outcome.status === 'blocked') {
+              showStatus('warn', 'Update not installed', outcome.message || 'Installation was cancelled.');
+            } else if (outcome.status === 'error') {
+              showStatus('err', 'Auto-update failed', outcome.message || 'Could not install update.', {
+                actions: [
+                  {
+                    label: 'Open Releases Page',
+                    primary: true,
+                    onClick: function () {
+                      openUrl(RELEASES_URL);
+                    },
+                  },
+                ],
+              });
+            }
+          }
+        });
+
+        applyQueryDefaults();
+        if (isEmbedded) {
+          postToParent({ type: 'help:ready' });
+        }
+      })();
+    </script>
+  </body>
+</html>
