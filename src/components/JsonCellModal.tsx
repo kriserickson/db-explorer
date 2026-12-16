@@ -353,7 +353,7 @@ export function JsonCellModal({
           ) : viewMode === 'tree' ? (
             validation?.ok ? (
               <JsonTreeView
-                value={validation.value}
+                node={validation.ast}
                 onCopyFeedback={(msg) => setStatusMessage(msg)}
               />
             ) : (

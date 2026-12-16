@@ -232,4 +232,43 @@ public sealed class VaultAndHistoryTests : IDisposable
         Assert.Equal("super-secret-password", db.GetSecret(copy1.SecretRef));
         Assert.Equal("super-secret-password", db.GetSecret(copy2.SecretRef));
     }
+
+    [Fact]
+    public async Task DuplicateConnection_ConcurrentManifestWritesPersistAllDuplicates()
+    {
+        var vault = new VaultService(null);
+        var db = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-concurrent"));
+        var projects = new ProjectService(db);
+
+        var projRoot = Path.Combine(_tempDir, "dup-concurrent-proj");
+        var proj = projects.CreateProject(new CreateProjectRequest("Concurrent Dup Test", projRoot, SeedSample: false));
+        var source = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig
+            {
+                Id = "",
+                Name = "Primary",
+                Kind = DatabaseKind.Postgres,
+                Host = "db.internal",
+                Database = "app"
+            },
+            Password: "pw"
+        ));
+
+        const int parallelDuplicates = 8;
+        var tasks = Enumerable.Range(0, parallelDuplicates)
+            .Select(_ => Task.Run(() => projects.DuplicateConnection(proj.Id, source.Id)))
+            .ToArray();
+
+        var created = await Task.WhenAll(tasks);
+        var reloaded = projects.GetProject(proj.Id);
+
+        Assert.Equal(parallelDuplicates + 1, reloaded.Connections.Count);
+        var reloadedIds = reloaded.Connections.Select(c => c.Id).ToHashSet();
+        foreach (var dup in created)
+        {
+            Assert.Contains(dup.Id, reloadedIds);
+            Assert.Equal("pw", db.GetSecret(dup.SecretRef));
+        }
+        Assert.Equal(reloaded.Connections.Count, reloaded.Connections.Select(c => c.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
 }

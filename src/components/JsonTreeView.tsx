@@ -1,37 +1,52 @@
 import { useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, Search } from 'lucide-react';
-import { formatJsonPath } from '../utils/jsonCell';
+import { formatJsonAst, formatJsonPath, type JsonAstNode } from '../utils/jsonCell';
 
 interface JsonTreeViewProps {
-  value: unknown;
+  node: JsonAstNode;
   onCopyFeedback?: (message: string) => void;
 }
 
 const DEFAULT_EXPAND_DEPTH = 3;
 
-function nodeMatchesQuery(key: string | number | null, value: unknown, query: string): boolean {
+function nodeMatchesQuery(key: string | number | null, node: JsonAstNode, query: string): boolean {
   if (!query) return true;
   if (key !== null && String(key).toLowerCase().includes(query)) return true;
-  if (value === null) return 'null'.includes(query);
-  if (typeof value !== 'object') {
-    return String(value).toLowerCase().includes(query);
+  switch (node.kind) {
+    case 'null':
+      return 'null'.includes(query);
+    case 'boolean':
+      return String(node.value).includes(query);
+    case 'number':
+      return node.raw.toLowerCase().includes(query);
+    case 'string':
+      return node.value.toLowerCase().includes(query);
+    case 'array':
+      return node.items.some((item, idx) => nodeMatchesQuery(idx, item, query));
+    case 'object':
+      return node.entries.some((entry) => nodeMatchesQuery(entry.key, entry.value, query));
   }
-  if (Array.isArray(value)) {
-    return value.some((item, idx) => nodeMatchesQuery(idx, item, query));
-  }
-  return Object.entries(value as Record<string, unknown>).some(([k, v]) => nodeMatchesQuery(k, v, query));
 }
 
-function formatCopyValue(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (value === null) return 'null';
-  if (typeof value === 'object') return JSON.stringify(value, null, 2);
-  return String(value);
+function formatCopyNode(node: JsonAstNode): string {
+  switch (node.kind) {
+    case 'string':
+      return node.value;
+    case 'null':
+      return 'null';
+    case 'boolean':
+      return String(node.value);
+    case 'number':
+      return node.raw;
+    case 'array':
+    case 'object':
+      return formatJsonAst(node, 2);
+  }
 }
 
 interface TreeNodeProps {
   label: string | number | null;
-  value: unknown;
+  node: JsonAstNode;
   path: (string | number)[];
   depth: number;
   query: string;
@@ -42,7 +57,7 @@ interface TreeNodeProps {
 
 function JsonTreeNode({
   label,
-  value,
+  node,
   path,
   depth,
   query,
@@ -50,15 +65,15 @@ function JsonTreeNode({
   copiedKey,
   onCopy,
 }: TreeNodeProps) {
-  const isArray = Array.isArray(value);
-  const isObject = value !== null && typeof value === 'object' && !isArray;
+  const isArray = node.kind === 'array';
+  const isObject = node.kind === 'object';
   const isContainer = isArray || isObject;
 
-  const entries = useMemo(() => {
-    if (isArray) return (value as unknown[]).map((v, i) => [i, v] as [number, unknown]);
-    if (isObject) return Object.entries(value as Record<string, unknown>);
-    return [] as [string | number, unknown][];
-  }, [isArray, isObject, value]);
+  const entries = useMemo((): [string | number, JsonAstNode][] => {
+    if (node.kind === 'array') return node.items.map((item, idx) => [idx, item]);
+    if (node.kind === 'object') return node.entries.map((entry) => [entry.key, entry.value]);
+    return [];
+  }, [node]);
 
   const isEmpty = entries.length === 0;
   const defaultOpen =
@@ -78,34 +93,41 @@ function JsonTreeNode({
   const jsonPath = useMemo(() => formatJsonPath(path), [path]);
   const visibleEntries = useMemo(() => {
     if (!query || !isContainer) return entries;
-    // If this node's own key matches the query, show all its children so the user can inspect it
     if (label !== null && String(label).toLowerCase().includes(query)) return entries;
     return entries.filter(([k, v]) => nodeMatchesQuery(k, v, query));
   }, [entries, isContainer, label, query]);
 
   const keyMatches = Boolean(query && label !== null && String(label).toLowerCase().includes(query));
-  const primitiveMatches = Boolean(
-    query && !isContainer && (value === null ? 'null' : String(value)).toLowerCase().includes(query)
-  );
+  const primitiveText =
+    node.kind === 'null'
+      ? 'null'
+      : node.kind === 'boolean'
+        ? String(node.value)
+        : node.kind === 'number'
+          ? node.raw
+          : node.kind === 'string'
+            ? node.value
+            : '';
+  const primitiveMatches = Boolean(query && !isContainer && primitiveText.toLowerCase().includes(query));
 
   const renderPrimitive = () => {
-    if (value === null) {
+    if (node.kind === 'null') {
       return <span className={`italic text-zinc-500 ${primitiveMatches ? 'rounded bg-amber-500/25 px-0.5' : ''}`}>null</span>;
     }
-    if (typeof value === 'string') {
+    if (node.kind === 'string') {
       return (
         <span className={`break-all text-emerald-300 ${primitiveMatches ? 'rounded bg-amber-500/25 px-0.5' : ''}`}>
-          {JSON.stringify(value)}
+          {node.raw}
         </span>
       );
     }
-    if (typeof value === 'number') {
-      return <span className={`text-amber-300 ${primitiveMatches ? 'rounded bg-amber-500/25 px-0.5' : ''}`}>{String(value)}</span>;
+    if (node.kind === 'number') {
+      return <span className={`text-amber-300 ${primitiveMatches ? 'rounded bg-amber-500/25 px-0.5' : ''}`}>{node.raw}</span>;
     }
-    if (typeof value === 'boolean') {
-      return <span className={`text-violet-300 ${primitiveMatches ? 'rounded bg-amber-500/25 px-0.5' : ''}`}>{String(value)}</span>;
+    if (node.kind === 'boolean') {
+      return <span className={`text-violet-300 ${primitiveMatches ? 'rounded bg-amber-500/25 px-0.5' : ''}`}>{String(node.value)}</span>;
     }
-    return <span className="text-zinc-300">{String(value)}</span>;
+    return null;
   };
 
   const openBracket = isArray ? '[' : '{';
@@ -183,7 +205,7 @@ function JsonTreeNode({
           </button>
           <button
             type="button"
-            onClick={() => onCopy(`${jsonPath}:val`, formatCopyValue(value), `Copied value at ${jsonPath}`)}
+            onClick={() => onCopy(`${jsonPath}:val`, formatCopyNode(node), `Copied value at ${jsonPath}`)}
             className="rounded border border-zinc-800 bg-zinc-950 p-0.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
             title="Copy value"
             aria-label={`Copy value at ${jsonPath}`}
@@ -199,11 +221,11 @@ function JsonTreeNode({
 
       {isContainer && !isEmpty && isOpen && (
         <div>
-          {visibleEntries.map(([childKey, childVal]) => (
+          {visibleEntries.map(([childKey, childNode], idx) => (
             <JsonTreeNode
-              key={String(childKey)}
+              key={`${String(childKey)}-${idx}`}
               label={childKey}
-              value={childVal}
+              node={childNode}
               path={[...path, childKey]}
               depth={depth + 1}
               query={query}
@@ -224,7 +246,7 @@ function JsonTreeNode({
   );
 }
 
-export function JsonTreeView({ value, onCopyFeedback }: JsonTreeViewProps) {
+export function JsonTreeView({ node, onCopyFeedback }: JsonTreeViewProps) {
   const [search, setSearch] = useState('');
   const [expandGeneration, setExpandGeneration] = useState<{ mode: 'default' | 'all' | 'none'; seq: number }>({
     mode: 'default',
@@ -234,8 +256,8 @@ export function JsonTreeView({ value, onCopyFeedback }: JsonTreeViewProps) {
 
   const normalizedQuery = search.trim().toLowerCase();
   const hasMatch = useMemo(
-    () => nodeMatchesQuery(null, value, normalizedQuery),
-    [value, normalizedQuery]
+    () => nodeMatchesQuery(null, node, normalizedQuery),
+    [node, normalizedQuery]
   );
 
   const handleCopy = (id: string, text: string, feedback: string) => {
@@ -291,7 +313,7 @@ export function JsonTreeView({ value, onCopyFeedback }: JsonTreeViewProps) {
         ) : (
           <JsonTreeNode
             label={null}
-            value={value}
+            node={node}
             path={[]}
             depth={0}
             query={normalizedQuery}

@@ -345,7 +345,7 @@ test('views pretty-printed JSON, inspects tree, and saves edits minified without
     CREATE TABLE json_docs (id INTEGER PRIMARY KEY, payload JSON, meta TEXT);
     INSERT INTO json_docs VALUES (
       1,
-      '{"user":{"name":"Ada","active":true},"tags":["sql","db"]}',
+      '{"accountId":9007199254740993,"user":{"name":"Ada","active":true},"tags":["sql","db"]}',
       '{"origin":"text-col"}'
     );
   `)).error).toBeFalsy();
@@ -361,12 +361,13 @@ test('views pretty-printed JSON, inspects tree, and saves edits minified without
   const dialog = page.getByRole('dialog', { name: 'JSON Editor: payload' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('status')).toContainText('Valid JSON');
-  await expect(dialog.getByRole('status')).toContainText('Object · 2 keys');
+  await expect(dialog.getByRole('status')).toContainText('Object · 3 keys');
   await expect(dialog.getByRole('status')).toContainText('Saved without extra spacing');
 
-  // Inspect the interactive Tree view and search within it
+  // Inspect the interactive Tree view (including lossless 64-bit integer) and search within it
   await dialog.getByRole('tab', { name: 'Tree' }).click();
   const tree = dialog.getByRole('tree', { name: 'JSON tree' });
+  await expect(tree).toContainText('9007199254740993');
   await expect(tree).toContainText('"Ada"');
   await expect(tree).toContainText('"tags"');
   await dialog.getByLabel('Filter JSON tree').fill('Ada');
@@ -394,8 +395,8 @@ test('views pretty-printed JSON, inspects tree, and saves edits minified without
   await replaceEditorText('{"broken": }');
   await expect(dialog.getByRole('button', { name: 'Stage Value' })).toBeDisabled();
 
-  // Valid JSON can be compacted & re-formatted in the editor, and saves minified without extra spacing
-  const prettyUpdate = JSON.stringify({ user: { name: 'Grace', active: true }, tags: ['sql', 'json'] }, null, 2);
+  // Valid JSON can be compacted & re-formatted in the editor, and saves minified without extra spacing or numeric precision loss
+  const prettyUpdate = '{\n  "accountId": 9007199254740993,\n  "user": {\n    "name": "Grace",\n    "active": true\n  },\n  "tags": [\n    "sql",\n    "json"\n  ]\n}';
   await replaceEditorText(prettyUpdate);
   await expect(dialog.getByRole('status')).toContainText('Valid JSON');
   await dialog.getByRole('button', { name: 'Compact', exact: true }).click();
@@ -407,10 +408,10 @@ test('views pretty-printed JSON, inspects tree, and saves edits minified without
 
   await page.getByRole('button', { name: 'Apply', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Apply', exact: true })).toBeHidden();
-  await expect(page.getByText('{"user":{"name":"Grace","active":true},"tags":["sql","json"]}', { exact: true })).toBeVisible();
+  await expect(page.getByText('{"accountId":9007199254740993,"user":{"name":"Grace","active":true},"tags":["sql","json"]}', { exact: true })).toBeVisible();
 
   const stored = await execute(request, project.id, connection.id, 'SELECT payload FROM json_docs WHERE id = 1;');
-  expect(stored.rows).toEqual([['{"user":{"name":"Grace","active":true},"tags":["sql","json"]}']]);
+  expect(stored.rows).toEqual([['{"accountId":9007199254740993,"user":{"name":"Grace","active":true},"tags":["sql","json"]}']]);
 
   // Verify read-only viewing works when connection is read-only
   const roRes = await request.post(`/api/projects/${project.id}/connections`, {

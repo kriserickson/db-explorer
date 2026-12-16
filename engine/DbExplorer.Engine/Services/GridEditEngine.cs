@@ -167,18 +167,16 @@ public sealed partial class GridEditEngine
         return new EditabilityReport(true, null, targetSchema, targetTable, keyColumns, editableCols);
     }
 
-    private sealed record PreparedStatement(GeneratedStatement Statement, Dictionary<string, string> ParameterTypes);
+    internal sealed record PreparedStatement(GeneratedStatement Statement, Dictionary<string, string> ParameterTypes);
 
     public List<GeneratedStatement> BuildStatements(IDatabaseProvider provider, GridChangesetRequest changeset)
         => BuildPreparedStatements(provider, changeset).Select(p => p.Statement).ToList();
 
-    private List<PreparedStatement> BuildPreparedStatements(IDatabaseProvider provider, GridChangesetRequest changeset)
+    internal List<PreparedStatement> BuildPreparedStatements(IDatabaseProvider provider, GridChangesetRequest changeset)
     {
         var statements = new List<PreparedStatement>();
         var tableSql = provider.FormatQualifiedTable(changeset.TargetSchema, changeset.TargetTable);
-        var columnTypes = changeset.ColumnTypes is { Count: > 0 }
-            ? new Dictionary<string, string>(changeset.ColumnTypes, StringComparer.OrdinalIgnoreCase)
-            : null;
+        var columnTypes = changeset.ColumnTypes is { Count: > 0 } ? changeset.ColumnTypes : null;
 
         foreach (var update in changeset.Updates)
         {

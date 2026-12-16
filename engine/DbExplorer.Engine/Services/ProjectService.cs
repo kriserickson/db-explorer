@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DbExplorer.Engine.Models;
@@ -14,19 +15,26 @@ public sealed partial class ProjectService
     };
 
     private readonly AppDatabase _appDb;
+    private readonly ConcurrentDictionary<string, Lock> _projectLocks = new(StringComparer.Ordinal);
 
     public ProjectService(AppDatabase appDb)
     {
         _appDb = appDb;
     }
 
+    private Lock GetProjectLock(string projectId) => _projectLocks.GetOrAdd(projectId, static _ => new Lock());
+
     public List<ProjectManifest> ListProjects()
     {
         var roots = _appDb.ListProjectRoots();
         var projects = new List<ProjectManifest>();
-        foreach (var (_, _, rootPath) in roots)
+        foreach (var (id, _, rootPath) in roots)
         {
-            var manifest = TryLoadManifest(rootPath);
+            ProjectManifest? manifest;
+            lock (GetProjectLock(id))
+            {
+                manifest = TryLoadManifest(rootPath);
+            }
             if (manifest is not null)
             {
                 projects.Add(manifest);
@@ -77,69 +85,87 @@ public sealed partial class ProjectService
 
     public ProjectManifest GetProject(string projectId)
     {
-        var match = ListProjects().FirstOrDefault(p => p.Id == projectId);
-        return match ?? throw new KeyNotFoundException($"Project '{projectId}' not found.");
+        var root = _appDb.ListProjectRoots().FirstOrDefault(r => r.Id == projectId);
+        if (string.IsNullOrWhiteSpace(root.RootPath))
+        {
+            throw new KeyNotFoundException($"Project '{projectId}' not found.");
+        }
+
+        lock (GetProjectLock(projectId))
+        {
+            var manifest = TryLoadManifest(root.RootPath);
+            return manifest ?? throw new KeyNotFoundException($"Project '{projectId}' not found.");
+        }
     }
 
     public ProjectManifest UpdateProject(string projectId, UpdateProjectRequest req)
     {
-        var project = GetProject(projectId);
-        var updated = project with { Name = req.Name.Trim() };
-        SaveManifest(updated);
-        _appDb.UpsertProjectRoot(updated.Id, updated.Name, updated.RootPath);
-        return updated;
+        lock (GetProjectLock(projectId))
+        {
+            var project = GetProject(projectId);
+            var updated = project with { Name = req.Name.Trim() };
+            SaveManifest(updated);
+            _appDb.UpsertProjectRoot(updated.Id, updated.Name, updated.RootPath);
+            return updated;
+        }
     }
 
     public void DeleteProject(string projectId)
     {
-        // Unregisters the project from the app index without deleting the user's SQL folder on disk
-        _appDb.DeleteProjectRoot(projectId);
+        lock (GetProjectLock(projectId))
+        {
+            // Unregisters the project from the app index without deleting the user's SQL folder on disk
+            _appDb.DeleteProjectRoot(projectId);
+        }
     }
 
     public SqlFileContentResponse CreateSqlFile(string projectId, CreateSqlFileRequest req)
     {
-        var project = GetProject(projectId);
-        var folderSegment = string.IsNullOrWhiteSpace(req.Folder)
-            ? string.Empty
-            : string.Join('/', req.Folder.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries).Select(Slugify));
-
-        var relPath = string.IsNullOrWhiteSpace(req.RelativePath)
-            ? (string.IsNullOrEmpty(folderSegment)
-                ? $"queries/{Slugify(req.DisplayName)}.sql"
-                : $"queries/{folderSegment}/{Slugify(req.DisplayName)}.sql")
-            : req.RelativePath.Replace('\\', '/');
-
-        var fullPath = ResolveSafePath(project.RootPath, relPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-
-        // Avoid overwriting an existing file with the same slug
-        if (File.Exists(fullPath))
+        lock (GetProjectLock(projectId))
         {
-            var baseName = Path.GetFileNameWithoutExtension(relPath);
-            var dir = Path.GetDirectoryName(relPath)?.Replace('\\', '/') ?? "queries";
-            relPath = $"{dir}/{baseName}-{Random.Shared.Next(100, 999)}.sql";
-            fullPath = ResolveSafePath(project.RootPath, relPath);
+            var project = GetProject(projectId);
+            var folderSegment = string.IsNullOrWhiteSpace(req.Folder)
+                ? string.Empty
+                : string.Join('/', req.Folder.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries).Select(Slugify));
+
+            var relPath = string.IsNullOrWhiteSpace(req.RelativePath)
+                ? (string.IsNullOrEmpty(folderSegment)
+                    ? $"queries/{Slugify(req.DisplayName)}.sql"
+                    : $"queries/{folderSegment}/{Slugify(req.DisplayName)}.sql")
+                : req.RelativePath.Replace('\\', '/');
+
+            var fullPath = ResolveSafePath(project.RootPath, relPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+
+            // Avoid overwriting an existing file with the same slug
+            if (File.Exists(fullPath))
+            {
+                var baseName = Path.GetFileNameWithoutExtension(relPath);
+                var dir = Path.GetDirectoryName(relPath)?.Replace('\\', '/') ?? "queries";
+                relPath = $"{dir}/{baseName}-{Random.Shared.Next(100, 999)}.sql";
+                fullPath = ResolveSafePath(project.RootPath, relPath);
+            }
+
+            var content = req.InitialContent ?? $"-- {req.DisplayName}\nSELECT 1;\n";
+            File.WriteAllText(fullPath, content);
+
+            var entry = new SqlFileEntry
+            {
+                Id = $"file_{Guid.NewGuid():N}",
+                DisplayName = req.DisplayName.Trim(),
+                RelativePath = relPath,
+                Folder = string.IsNullOrWhiteSpace(req.Folder) ? null : req.Folder.Trim(),
+                Tags = req.Tags?.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
+                DefaultConnectionId = req.DefaultConnectionId ?? project.Connections.FirstOrDefault()?.Id,
+                DefaultDatabase = req.DefaultDatabase,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+
+            project.Files.Add(entry);
+            SaveManifest(project);
+            _appDb.RecordFileSnapshot(project.Id, entry.Id, content, "create", "Initial version");
+            return new SqlFileContentResponse(entry, content);
         }
-
-        var content = req.InitialContent ?? $"-- {req.DisplayName}\nSELECT 1;\n";
-        File.WriteAllText(fullPath, content);
-
-        var entry = new SqlFileEntry
-        {
-            Id = $"file_{Guid.NewGuid():N}",
-            DisplayName = req.DisplayName.Trim(),
-            RelativePath = relPath,
-            Folder = string.IsNullOrWhiteSpace(req.Folder) ? null : req.Folder.Trim(),
-            Tags = req.Tags?.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [],
-            DefaultConnectionId = req.DefaultConnectionId ?? project.Connections.FirstOrDefault()?.Id,
-            DefaultDatabase = req.DefaultDatabase,
-            UpdatedAt = DateTimeOffset.UtcNow
-        };
-
-        project.Files.Add(entry);
-        SaveManifest(project);
-        _appDb.RecordFileSnapshot(project.Id, entry.Id, content, "create", "Initial version");
-        return new SqlFileContentResponse(entry, content);
     }
 
     public SqlFileContentResponse GetSqlFile(string projectId, string fileId)
@@ -155,69 +181,78 @@ public sealed partial class ProjectService
 
     public SqlFileContentResponse UpdateSqlFile(string projectId, string fileId, UpdateSqlFileRequest req)
     {
-        var project = GetProject(projectId);
-        var idx = project.Files.FindIndex(f => f.Id == fileId);
-        if (idx < 0) throw new KeyNotFoundException($"SQL file '{fileId}' not found.");
-
-        var entry = project.Files[idx];
-        var updated = entry with
+        lock (GetProjectLock(projectId))
         {
-            DisplayName = string.IsNullOrWhiteSpace(req.DisplayName) ? entry.DisplayName : req.DisplayName.Trim(),
-            DefaultConnectionId = req.DefaultConnectionId ?? entry.DefaultConnectionId,
-            DefaultDatabase = req.DefaultDatabase ?? entry.DefaultDatabase,
-            UpdatedAt = DateTimeOffset.UtcNow
-        };
+            var project = GetProject(projectId);
+            var idx = project.Files.FindIndex(f => f.Id == fileId);
+            if (idx < 0) throw new KeyNotFoundException($"SQL file '{fileId}' not found.");
 
-        var fullPath = ResolveSafePath(project.RootPath, updated.RelativePath);
-        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-        File.WriteAllText(fullPath, req.Content);
+            var entry = project.Files[idx];
+            var updated = entry with
+            {
+                DisplayName = string.IsNullOrWhiteSpace(req.DisplayName) ? entry.DisplayName : req.DisplayName.Trim(),
+                DefaultConnectionId = req.DefaultConnectionId ?? entry.DefaultConnectionId,
+                DefaultDatabase = req.DefaultDatabase ?? entry.DefaultDatabase,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
 
-        project.Files[idx] = updated;
-        SaveManifest(project);
-        _appDb.RecordFileSnapshot(project.Id, updated.Id, req.Content, req.Trigger, req.Label);
+            var fullPath = ResolveSafePath(project.RootPath, updated.RelativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+            File.WriteAllText(fullPath, req.Content);
 
-        return new SqlFileContentResponse(updated, req.Content);
+            project.Files[idx] = updated;
+            SaveManifest(project);
+            _appDb.RecordFileSnapshot(project.Id, updated.Id, req.Content, req.Trigger, req.Label);
+
+            return new SqlFileContentResponse(updated, req.Content);
+        }
     }
 
     public SqlFileEntry UpdateSqlFileMeta(string projectId, string fileId, UpdateSqlFileMetaRequest req)
     {
-        var project = GetProject(projectId);
-        var idx = project.Files.FindIndex(f => f.Id == fileId);
-        if (idx < 0) throw new KeyNotFoundException($"SQL file '{fileId}' not found.");
-
-        var entry = project.Files[idx];
-        var updated = entry with
+        lock (GetProjectLock(projectId))
         {
-            DisplayName = string.IsNullOrWhiteSpace(req.DisplayName) ? entry.DisplayName : req.DisplayName.Trim(),
-            Folder = req.Folder is null ? entry.Folder : (string.IsNullOrWhiteSpace(req.Folder) ? null : req.Folder.Trim()),
-            Description = req.Description ?? entry.Description,
-            Tags = req.Tags is null
-                ? entry.Tags
-                : req.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-            DefaultConnectionId = req.DefaultConnectionId ?? entry.DefaultConnectionId,
-            DefaultDatabase = req.DefaultDatabase ?? entry.DefaultDatabase,
-            UpdatedAt = DateTimeOffset.UtcNow
-        };
+            var project = GetProject(projectId);
+            var idx = project.Files.FindIndex(f => f.Id == fileId);
+            if (idx < 0) throw new KeyNotFoundException($"SQL file '{fileId}' not found.");
 
-        project.Files[idx] = updated;
-        SaveManifest(project);
-        return updated;
+            var entry = project.Files[idx];
+            var updated = entry with
+            {
+                DisplayName = string.IsNullOrWhiteSpace(req.DisplayName) ? entry.DisplayName : req.DisplayName.Trim(),
+                Folder = req.Folder is null ? entry.Folder : (string.IsNullOrWhiteSpace(req.Folder) ? null : req.Folder.Trim()),
+                Description = req.Description ?? entry.Description,
+                Tags = req.Tags is null
+                    ? entry.Tags
+                    : req.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                DefaultConnectionId = req.DefaultConnectionId ?? entry.DefaultConnectionId,
+                DefaultDatabase = req.DefaultDatabase ?? entry.DefaultDatabase,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+
+            project.Files[idx] = updated;
+            SaveManifest(project);
+            return updated;
+        }
     }
 
     public void DeleteSqlFile(string projectId, string fileId, bool deleteFromDisk = false)
     {
-        var project = GetProject(projectId);
-        var idx = project.Files.FindIndex(f => f.Id == fileId);
-        if (idx < 0) return;
-
-        var entry = project.Files[idx];
-        project.Files.RemoveAt(idx);
-        SaveManifest(project);
-
-        if (deleteFromDisk)
+        lock (GetProjectLock(projectId))
         {
-            var fullPath = ResolveSafePath(project.RootPath, entry.RelativePath);
-            if (File.Exists(fullPath)) File.Delete(fullPath);
+            var project = GetProject(projectId);
+            var idx = project.Files.FindIndex(f => f.Id == fileId);
+            if (idx < 0) return;
+
+            var entry = project.Files[idx];
+            project.Files.RemoveAt(idx);
+            SaveManifest(project);
+
+            if (deleteFromDisk)
+            {
+                var fullPath = ResolveSafePath(project.RootPath, entry.RelativePath);
+                if (File.Exists(fullPath)) File.Delete(fullPath);
+            }
         }
     }
 
@@ -285,54 +320,57 @@ public sealed partial class ProjectService
 
     public SqlFileContentResponse RegisterExistingProjectFile(string projectId, string filePath, string? displayName = null)
     {
-        var inspected = InspectExternalSqlFile(projectId, filePath);
-        if (!inspected.IsInProject || string.IsNullOrWhiteSpace(inspected.RelativePath))
+        lock (GetProjectLock(projectId))
         {
-            throw new InvalidOperationException("File is outside the current project directory.");
+            var inspected = InspectExternalSqlFile(projectId, filePath);
+            if (!inspected.IsInProject || string.IsNullOrWhiteSpace(inspected.RelativePath))
+            {
+                throw new InvalidOperationException("File is outside the current project directory.");
+            }
+
+            var project = GetProject(projectId);
+            if (IsInternalProjectMetadataPath(inspected.AbsolutePath, project.RootPath))
+            {
+                throw new InvalidOperationException("Internal project metadata files inside '.dbproj' cannot be registered as SQL files.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(inspected.ExistingFileId))
+            {
+                return GetSqlFile(projectId, inspected.ExistingFileId);
+            }
+
+            var relPath = inspected.RelativePath.Replace('\\', '/');
+            var parentDir = Path.GetDirectoryName(relPath)?.Replace('\\', '/').Trim('/') ?? string.Empty;
+            string? folder = null;
+            if (parentDir.StartsWith("queries/", StringComparison.OrdinalIgnoreCase))
+            {
+                folder = parentDir["queries/".Length..];
+            }
+            else if (!string.IsNullOrEmpty(parentDir) && !parentDir.Equals("queries", StringComparison.OrdinalIgnoreCase))
+            {
+                folder = parentDir;
+            }
+
+            var friendlyName = string.IsNullOrWhiteSpace(displayName)
+                ? Path.GetFileNameWithoutExtension(inspected.FileName)
+                : displayName.Trim();
+
+            var entry = new SqlFileEntry
+            {
+                Id = $"file_{Guid.NewGuid():N}",
+                DisplayName = friendlyName,
+                RelativePath = relPath,
+                Folder = string.IsNullOrWhiteSpace(folder) ? null : folder,
+                Tags = [],
+                DefaultConnectionId = project.Connections.FirstOrDefault()?.Id,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+
+            project.Files.Add(entry);
+            SaveManifest(project);
+            _appDb.RecordFileSnapshot(project.Id, entry.Id, inspected.Content, "import", "Opened from project folder");
+            return new SqlFileContentResponse(entry, inspected.Content);
         }
-
-        var project = GetProject(projectId);
-        if (IsInternalProjectMetadataPath(inspected.AbsolutePath, project.RootPath))
-        {
-            throw new InvalidOperationException("Internal project metadata files inside '.dbproj' cannot be registered as SQL files.");
-        }
-
-        if (!string.IsNullOrWhiteSpace(inspected.ExistingFileId))
-        {
-            return GetSqlFile(projectId, inspected.ExistingFileId);
-        }
-
-        var relPath = inspected.RelativePath.Replace('\\', '/');
-        var parentDir = Path.GetDirectoryName(relPath)?.Replace('\\', '/').Trim('/') ?? string.Empty;
-        string? folder = null;
-        if (parentDir.StartsWith("queries/", StringComparison.OrdinalIgnoreCase))
-        {
-            folder = parentDir["queries/".Length..];
-        }
-        else if (!string.IsNullOrEmpty(parentDir) && !parentDir.Equals("queries", StringComparison.OrdinalIgnoreCase))
-        {
-            folder = parentDir;
-        }
-
-        var friendlyName = string.IsNullOrWhiteSpace(displayName)
-            ? Path.GetFileNameWithoutExtension(inspected.FileName)
-            : displayName.Trim();
-
-        var entry = new SqlFileEntry
-        {
-            Id = $"file_{Guid.NewGuid():N}",
-            DisplayName = friendlyName,
-            RelativePath = relPath,
-            Folder = string.IsNullOrWhiteSpace(folder) ? null : folder,
-            Tags = [],
-            DefaultConnectionId = project.Connections.FirstOrDefault()?.Id,
-            UpdatedAt = DateTimeOffset.UtcNow
-        };
-
-        project.Files.Add(entry);
-        SaveManifest(project);
-        _appDb.RecordFileSnapshot(project.Id, entry.Id, inspected.Content, "import", "Opened from project folder");
-        return new SqlFileContentResponse(entry, inspected.Content);
     }
 
     public void SaveExternalSqlFile(string filePath, string content)
@@ -419,74 +457,80 @@ public sealed partial class ProjectService
 
     public ConnectionConfig UpsertConnection(string projectId, UpsertConnectionRequest req)
     {
-        var project = GetProject(projectId);
-        var conn = req.Connection;
-        if (string.IsNullOrWhiteSpace(conn.Id))
+        lock (GetProjectLock(projectId))
         {
-            conn = conn with { Id = $"conn_{Guid.NewGuid():N}" };
+            var project = GetProject(projectId);
+            var conn = req.Connection;
+            if (string.IsNullOrWhiteSpace(conn.Id))
+            {
+                conn = conn with { Id = $"conn_{Guid.NewGuid():N}" };
+            }
+
+            var existingIdx = project.Connections.FindIndex(c => c.Id == conn.Id);
+            var secretRef = existingIdx >= 0 ? project.Connections[existingIdx].SecretRef : conn.SecretRef;
+
+            if (req.ClearPassword)
+            {
+                _appDb.DeleteSecret(secretRef);
+                secretRef = null;
+            }
+            else if (!string.IsNullOrEmpty(req.Password))
+            {
+                secretRef = _appDb.SaveSecret(secretRef, req.Password);
+            }
+
+            conn = conn with { SecretRef = secretRef };
+            if (existingIdx >= 0) project.Connections[existingIdx] = conn;
+            else project.Connections.Add(conn);
+
+            SaveManifest(project);
+            return conn;
         }
-
-        var existingIdx = project.Connections.FindIndex(c => c.Id == conn.Id);
-        var secretRef = existingIdx >= 0 ? project.Connections[existingIdx].SecretRef : conn.SecretRef;
-
-        if (req.ClearPassword)
-        {
-            _appDb.DeleteSecret(secretRef);
-            secretRef = null;
-        }
-        else if (!string.IsNullOrEmpty(req.Password))
-        {
-            secretRef = _appDb.SaveSecret(secretRef, req.Password);
-        }
-
-        conn = conn with { SecretRef = secretRef };
-        if (existingIdx >= 0) project.Connections[existingIdx] = conn;
-        else project.Connections.Add(conn);
-
-        SaveManifest(project);
-        return conn;
     }
 
     public ConnectionConfig DuplicateConnection(string projectId, string connectionId)
     {
-        var project = GetProject(projectId);
-        var sourceIdx = project.Connections.FindIndex(c => c.Id == connectionId);
-        if (sourceIdx < 0)
+        lock (GetProjectLock(projectId))
         {
-            throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
-        }
-
-        var source = project.Connections[sourceIdx];
-        var copyName = GenerateDuplicateConnectionName(source.Name, project.Connections);
-
-        string? clonedSecretRef = null;
-        if (!string.IsNullOrWhiteSpace(source.SecretRef))
-        {
-            try
+            var project = GetProject(projectId);
+            var sourceIdx = project.Connections.FindIndex(c => c.Id == connectionId);
+            if (sourceIdx < 0)
             {
-                var plaintext = _appDb.GetSecret(source.SecretRef);
-                if (!string.IsNullOrEmpty(plaintext))
+                throw new KeyNotFoundException($"Connection '{connectionId}' not found.");
+            }
+
+            var source = project.Connections[sourceIdx];
+            var copyName = GenerateDuplicateConnectionName(source.Name, project.Connections);
+
+            string? clonedSecretRef = null;
+            if (!string.IsNullOrWhiteSpace(source.SecretRef))
+            {
+                try
                 {
-                    clonedSecretRef = _appDb.SaveSecret(null, plaintext);
+                    var plaintext = _appDb.GetSecret(source.SecretRef);
+                    if (!string.IsNullOrEmpty(plaintext))
+                    {
+                        clonedSecretRef = _appDb.SaveSecret(null, plaintext);
+                    }
+                }
+                catch (System.Security.Cryptography.CryptographicException)
+                {
+                    clonedSecretRef = null;
                 }
             }
-            catch (System.Security.Cryptography.CryptographicException)
+
+            var duplicate = source with
             {
-                clonedSecretRef = null;
-            }
+                Id = $"conn_{Guid.NewGuid():N}",
+                Name = copyName,
+                SecretRef = clonedSecretRef,
+                VisibleDatabases = source.VisibleDatabases is not null ? [.. source.VisibleDatabases] : null
+            };
+
+            project.Connections.Insert(sourceIdx + 1, duplicate);
+            SaveManifest(project);
+            return duplicate;
         }
-
-        var duplicate = source with
-        {
-            Id = $"conn_{Guid.NewGuid():N}",
-            Name = copyName,
-            SecretRef = clonedSecretRef,
-            VisibleDatabases = source.VisibleDatabases is not null ? [.. source.VisibleDatabases] : null
-        };
-
-        project.Connections.Insert(sourceIdx + 1, duplicate);
-        SaveManifest(project);
-        return duplicate;
     }
 
     private static string GenerateDuplicateConnectionName(string sourceName, List<ConnectionConfig> existing)
@@ -523,78 +567,87 @@ public sealed partial class ProjectService
 
     public void DeleteConnection(string projectId, string connectionId)
     {
-        var project = GetProject(projectId);
-        var idx = project.Connections.FindIndex(c => c.Id == connectionId);
-        if (idx < 0) return;
-
-        var conn = project.Connections[idx];
-        project.Connections.RemoveAt(idx);
-        _appDb.DeleteSecret(conn.SecretRef);
-
-        for (var i = 0; i < project.Files.Count; i++)
+        lock (GetProjectLock(projectId))
         {
-            if (project.Files[i].DefaultConnectionId == connectionId)
-            {
-                project.Files[i] = project.Files[i] with { DefaultConnectionId = null, DefaultDatabase = null };
-            }
-        }
+            var project = GetProject(projectId);
+            var idx = project.Connections.FindIndex(c => c.Id == connectionId);
+            if (idx < 0) return;
 
-        SaveManifest(project);
+            var conn = project.Connections[idx];
+            project.Connections.RemoveAt(idx);
+            _appDb.DeleteSecret(conn.SecretRef);
+
+            for (var i = 0; i < project.Files.Count; i++)
+            {
+                if (project.Files[i].DefaultConnectionId == connectionId)
+                {
+                    project.Files[i] = project.Files[i] with { DefaultConnectionId = null, DefaultDatabase = null };
+                }
+            }
+
+            SaveManifest(project);
+        }
     }
 
     public SshProfile UpsertSshProfile(string projectId, UpsertSshProfileRequest req)
     {
-        var project = GetProject(projectId);
-        var profile = req.Profile;
-        if (string.IsNullOrWhiteSpace(profile.Id))
+        lock (GetProjectLock(projectId))
         {
-            profile = profile with { Id = $"ssh_{Guid.NewGuid():N}" };
+            var project = GetProject(projectId);
+            var profile = req.Profile;
+            if (string.IsNullOrWhiteSpace(profile.Id))
+            {
+                profile = profile with { Id = $"ssh_{Guid.NewGuid():N}" };
+            }
+
+            var existingIdx = project.SshProfiles.FindIndex(s => s.Id == profile.Id);
+            var existing = existingIdx >= 0 ? project.SshProfiles[existingIdx] : null;
+            var secretRef = existing?.SecretRef ?? profile.SecretRef;
+            var authTypeChanged = existing is not null && existing.AuthType != profile.AuthType;
+
+            if (req.ClearSecret || (authTypeChanged && string.IsNullOrEmpty(req.Secret)))
+            {
+                _appDb.DeleteSecret(secretRef);
+                secretRef = null;
+            }
+            else if (!string.IsNullOrEmpty(req.Secret))
+            {
+                secretRef = _appDb.SaveSecret(secretRef, req.Secret);
+            }
+
+            profile = profile with { SecretRef = secretRef };
+            if (existingIdx >= 0) project.SshProfiles[existingIdx] = profile;
+            else project.SshProfiles.Add(profile);
+
+            SaveManifest(project);
+            return profile;
         }
-
-        var existingIdx = project.SshProfiles.FindIndex(s => s.Id == profile.Id);
-        var existing = existingIdx >= 0 ? project.SshProfiles[existingIdx] : null;
-        var secretRef = existing?.SecretRef ?? profile.SecretRef;
-        var authTypeChanged = existing is not null && existing.AuthType != profile.AuthType;
-
-        if (req.ClearSecret || (authTypeChanged && string.IsNullOrEmpty(req.Secret)))
-        {
-            _appDb.DeleteSecret(secretRef);
-            secretRef = null;
-        }
-        else if (!string.IsNullOrEmpty(req.Secret))
-        {
-            secretRef = _appDb.SaveSecret(secretRef, req.Secret);
-        }
-
-        profile = profile with { SecretRef = secretRef };
-        if (existingIdx >= 0) project.SshProfiles[existingIdx] = profile;
-        else project.SshProfiles.Add(profile);
-
-        SaveManifest(project);
-        return profile;
     }
 
     public void DeleteSshProfile(string projectId, string sshProfileId)
     {
-        var project = GetProject(projectId);
-        var idx = project.SshProfiles.FindIndex(s => s.Id == sshProfileId);
-        if (idx < 0) return;
-
-        var profile = project.SshProfiles[idx];
-        var dependentConnections = project.Connections
-            .Where(c => c.SshProfileId == sshProfileId)
-            .Select(c => c.Name)
-            .ToList();
-
-        if (dependentConnections.Count > 0)
+        lock (GetProjectLock(projectId))
         {
-            throw new InvalidOperationException(
-                $"Cannot delete SSH profile '{profile.Name}' while it is used by connection(s): {string.Join(", ", dependentConnections)}. Reassign or delete those connections first.");
-        }
+            var project = GetProject(projectId);
+            var idx = project.SshProfiles.FindIndex(s => s.Id == sshProfileId);
+            if (idx < 0) return;
 
-        project.SshProfiles.RemoveAt(idx);
-        _appDb.DeleteSecret(profile.SecretRef);
-        SaveManifest(project);
+            var profile = project.SshProfiles[idx];
+            var dependentConnections = project.Connections
+                .Where(c => c.SshProfileId == sshProfileId)
+                .Select(c => c.Name)
+                .ToList();
+
+            if (dependentConnections.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot delete SSH profile '{profile.Name}' while it is used by connection(s): {string.Join(", ", dependentConnections)}. Reassign or delete those connections first.");
+            }
+
+            project.SshProfiles.RemoveAt(idx);
+            _appDb.DeleteSecret(profile.SecretRef);
+            SaveManifest(project);
+        }
     }
 
     private void SeedSampleData(ProjectManifest manifest)
@@ -698,8 +751,19 @@ public sealed partial class ProjectService
     private static void SaveManifest(ProjectManifest manifest)
     {
         var path = ManifestPath(manifest.RootPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(manifest, JsonOptions));
+        var dir = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(dir);
+        var tmpPath = Path.Combine(dir, $"project.json.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(tmpPath, JsonSerializer.Serialize(manifest, JsonOptions));
+            File.Move(tmpPath, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
     }
 
     private static string ResolveSafePath(string rootPath, string relativePath)

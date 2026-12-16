@@ -58,6 +58,10 @@ describe('cellValueParser', () => {
       ok: true,
       value: '[1,2,3]',
     });
+    expect(parseTypedCellValue('{\n  "accountId": 9007199254740993\n}', 'jsonb')).toEqual({
+      ok: true,
+      value: '{"accountId":9007199254740993}',
+    });
     expect(parseTypedCellValue('{invalid}', 'json').ok).toBe(false);
     expect(isStringLikeType('json')).toBe(false);
     expect(isStringLikeType('jsonb')).toBe(false);

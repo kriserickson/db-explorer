@@ -105,4 +105,26 @@ describe('jsonCell utilities', () => {
     expect(formatByteSize('{"a":1}')).toBe('7 B');
     expect(formatByteSize('a'.repeat(2048))).toBe('2.0 KB');
   });
+
+  it('preserves numeric precision and exact numeric literals across pretty-printing, AST, and compaction', () => {
+    const raw = '{"accountId":9007199254740993,"label":"initial","price":12.30,"tiny":1e-20,"neg":-0}';
+    const viewed = formatJsonForView(raw);
+    expect(viewed.isValid).toBe(true);
+    expect(viewed.text).toContain('"accountId": 9007199254740993');
+    expect(viewed.text).toContain('"price": 12.30');
+    expect(viewed.text).toContain('"tiny": 1e-20');
+    expect(viewed.text).toContain('"neg": -0');
+
+    // Simulate editing only the label while leaving the 64-bit integer untouched
+    const edited = viewed.text.replace('"initial"', '"updated"');
+    const saved = compactJsonForSave(edited);
+    expect(saved.ok).toBe(true);
+    if (saved.ok) {
+      expect(saved.value).toBe('{"accountId":9007199254740993,"label":"updated","price":12.30,"tiny":1e-20,"neg":-0}');
+      expect(saved.ast.kind).toBe('object');
+      if (saved.ast.kind === 'object') {
+        expect(saved.ast.entries[0]).toMatchObject({ key: 'accountId', value: { kind: 'number', raw: '9007199254740993' } });
+      }
+    }
+  });
 });
