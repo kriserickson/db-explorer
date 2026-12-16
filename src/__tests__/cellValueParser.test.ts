@@ -47,4 +47,23 @@ describe('cellValueParser', () => {
     expect(formatTemporalValue(parsed!, 'date')).toBe('2022-06-04');
     expect(formatTemporalValue(parsed!, 'time')).toBe('03:00:00');
   });
+
+  it('validates and compacts JSON and JSONB columns without extra spacing', () => {
+    const pretty = '{\n  "name": "Ada",\n  "tags": [\n    "sql",\n    "json"\n  ]\n}';
+    expect(parseTypedCellValue(pretty, 'jsonb')).toEqual({
+      ok: true,
+      value: '{"name":"Ada","tags":["sql","json"]}',
+    });
+    expect(parseTypedCellValue('  [ 1 , 2 , 3 ]  ', 'JSON')).toEqual({
+      ok: true,
+      value: '[1,2,3]',
+    });
+    expect(parseTypedCellValue('{\n  "accountId": 9007199254740993\n}', 'jsonb')).toEqual({
+      ok: true,
+      value: '{"accountId":9007199254740993}',
+    });
+    expect(parseTypedCellValue('{invalid}', 'json').ok).toBe(false);
+    expect(isStringLikeType('json')).toBe(false);
+    expect(isStringLikeType('jsonb')).toBe(false);
+  });
 });

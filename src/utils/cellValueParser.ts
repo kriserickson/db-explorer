@@ -1,3 +1,5 @@
+import { compactJsonForSave, isJsonColumnType } from './jsonCell';
+
 export type ParsedCellResult =
   | { ok: true; value: unknown }
   | { ok: false; error: string };
@@ -118,11 +120,19 @@ export function formatTemporalValue(parts: ParsedTemporalParts, kind: TemporalCo
 
 export function isStringLikeType(dataTypeName: string): boolean {
   const base = dataTypeName.trim().toLowerCase().split('(')[0].trim();
-  return !(INT_TYPE_RE.test(base) || FLOAT_TYPE_RE.test(base) || BOOL_TYPE_RE.test(base));
+  return !(INT_TYPE_RE.test(base) || FLOAT_TYPE_RE.test(base) || BOOL_TYPE_RE.test(base) || isJsonColumnType(base));
 }
 
 export function parseTypedCellValue(rawInput: string, dataTypeName: string): ParsedCellResult {
   const base = dataTypeName.trim().toLowerCase().split('(')[0].trim();
+
+  if (isJsonColumnType(base)) {
+    const compacted = compactJsonForSave(rawInput);
+    if (!compacted.ok) {
+      return { ok: false, error: `Invalid JSON for ${dataTypeName}: ${compacted.error}` };
+    }
+    return { ok: true, value: compacted.value };
+  }
 
   if (BOOL_TYPE_RE.test(base)) {
     const norm = rawInput.trim().toLowerCase();

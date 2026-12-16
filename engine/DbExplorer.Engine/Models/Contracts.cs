@@ -314,7 +314,8 @@ public sealed record GridChangesetRequest(
     List<Dictionary<string, object?>> Inserts,
     List<Dictionary<string, object?>> Deletes,
     string? Database = null,
-    string? SessionId = null
+    string? SessionId = null,
+    Dictionary<string, string>? ColumnTypes = null
 );
 
 public sealed record GeneratedStatement(string Sql, Dictionary<string, object?> Parameters);

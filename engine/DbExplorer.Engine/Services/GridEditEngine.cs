@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using DbExplorer.Engine.Models;
 using DbExplorer.Engine.Providers;
+using Npgsql;
 
 namespace DbExplorer.Engine.Services;
 
@@ -166,10 +167,16 @@ public sealed partial class GridEditEngine
         return new EditabilityReport(true, null, targetSchema, targetTable, keyColumns, editableCols);
     }
 
+    internal sealed record PreparedStatement(GeneratedStatement Statement, Dictionary<string, string> ParameterTypes);
+
     public List<GeneratedStatement> BuildStatements(IDatabaseProvider provider, GridChangesetRequest changeset)
+        => BuildPreparedStatements(provider, changeset).Select(p => p.Statement).ToList();
+
+    internal List<PreparedStatement> BuildPreparedStatements(IDatabaseProvider provider, GridChangesetRequest changeset)
     {
-        var statements = new List<GeneratedStatement>();
+        var statements = new List<PreparedStatement>();
         var tableSql = provider.FormatQualifiedTable(changeset.TargetSchema, changeset.TargetTable);
+        var columnTypes = changeset.ColumnTypes is { Count: > 0 } ? changeset.ColumnTypes : null;
 
         foreach (var update in changeset.Updates)
         {
@@ -177,17 +184,22 @@ public sealed partial class GridEditEngine
 
             var paramIdx = 0;
             var parameters = new Dictionary<string, object?>();
+            var parameterTypes = new Dictionary<string, string>();
             var setClauses = new List<string>();
             foreach (var (col, val) in update.ChangedValues)
             {
                 var pName = provider.ParameterName(paramIdx++);
                 setClauses.Add($"{provider.QuoteIdentifier(col)} = {pName}");
                 parameters[pName] = UnwrapJsonElement(val);
+                if (columnTypes is not null && columnTypes.TryGetValue(col, out var colType))
+                {
+                    parameterTypes[pName] = colType;
+                }
             }
 
             var whereClauses = BuildWhereClauses(provider, changeset.KeyColumns, update.KeyValues, ref paramIdx, parameters);
             var sql = $"UPDATE {tableSql} SET {string.Join(", ", setClauses)} WHERE {string.Join(" AND ", whereClauses)};";
-            statements.Add(new GeneratedStatement(sql, parameters));
+            statements.Add(new PreparedStatement(new GeneratedStatement(sql, parameters), parameterTypes));
         }
 
         foreach (var insert in changeset.Inserts)
@@ -196,6 +208,7 @@ public sealed partial class GridEditEngine
 
             var paramIdx = 0;
             var parameters = new Dictionary<string, object?>();
+            var parameterTypes = new Dictionary<string, string>();
             var cols = new List<string>();
             var vals = new List<string>();
             foreach (var (col, val) in insert)
@@ -204,10 +217,14 @@ public sealed partial class GridEditEngine
                 cols.Add(provider.QuoteIdentifier(col));
                 vals.Add(pName);
                 parameters[pName] = UnwrapJsonElement(val);
+                if (columnTypes is not null && columnTypes.TryGetValue(col, out var colType))
+                {
+                    parameterTypes[pName] = colType;
+                }
             }
 
             var sql = $"INSERT INTO {tableSql} ({string.Join(", ", cols)}) VALUES ({string.Join(", ", vals)});";
-            statements.Add(new GeneratedStatement(sql, parameters));
+            statements.Add(new PreparedStatement(new GeneratedStatement(sql, parameters), parameterTypes));
         }
 
         foreach (var deleteKey in changeset.Deletes)
@@ -216,10 +233,34 @@ public sealed partial class GridEditEngine
             var parameters = new Dictionary<string, object?>();
             var whereClauses = BuildWhereClauses(provider, changeset.KeyColumns, deleteKey, ref paramIdx, parameters);
             var sql = $"DELETE FROM {tableSql} WHERE {string.Join(" AND ", whereClauses)};";
-            statements.Add(new GeneratedStatement(sql, parameters));
+            statements.Add(new PreparedStatement(new GeneratedStatement(sql, parameters), []));
         }
 
         return statements;
+    }
+
+    internal static void BindStatementParameters(
+        DbCommand cmd,
+        GeneratedStatement stmt,
+        IReadOnlyDictionary<string, string>? parameterTypes)
+    {
+        foreach (var (pName, pVal) in stmt.Parameters)
+        {
+            var p = cmd.CreateParameter();
+            p.ParameterName = pName;
+            p.Value = pVal ?? DBNull.Value;
+            if (p is NpgsqlParameter pgParam &&
+                parameterTypes is not null &&
+                parameterTypes.TryGetValue(pName, out var colType))
+            {
+                var normalized = colType.Trim().ToLowerInvariant().Split('(')[0].Trim();
+                if (normalized is "json" or "jsonb")
+                {
+                    pgParam.DataTypeName = normalized;
+                }
+            }
+            cmd.Parameters.Add(p);
+        }
     }
 
     public async Task<GridApplyResponse> ApplyChangesetAsync(
@@ -229,7 +270,8 @@ public sealed partial class GridEditEngine
         bool dryRun,
         CancellationToken ct)
     {
-        var statements = BuildStatements(provider, changeset);
+        var prepared = BuildPreparedStatements(provider, changeset);
+        var statements = prepared.Select(p => p.Statement).ToList();
         if (dryRun || statements.Count == 0)
         {
             return new GridApplyResponse(false, 0, statements);
@@ -239,19 +281,14 @@ public sealed partial class GridEditEngine
         var affected = 0;
         try
         {
-            foreach (var stmt in statements)
+            foreach (var item in prepared)
             {
+                var stmt = item.Statement;
                 await using var cmd = connection.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = stmt.Sql;
 
-                foreach (var (pName, pVal) in stmt.Parameters)
-                {
-                    var p = cmd.CreateParameter();
-                    p.ParameterName = pName;
-                    p.Value = pVal ?? DBNull.Value;
-                    cmd.Parameters.Add(p);
-                }
+                BindStatementParameters(cmd, stmt, item.ParameterTypes);
 
                 var stmtAffected = await cmd.ExecuteNonQueryAsync(ct);
                 var isSingleRowMutation =
@@ -290,7 +327,8 @@ public sealed partial class GridEditEngine
         GridChangesetRequest changeset,
         CancellationToken ct)
     {
-        var statements = BuildStatements(provider, changeset);
+        var prepared = BuildPreparedStatements(provider, changeset);
+        var statements = prepared.Select(p => p.Statement).ToList();
         if (statements.Count == 0)
         {
             return new GridApplyResponse(false, 0, statements);
@@ -312,19 +350,14 @@ public sealed partial class GridEditEngine
         var affected = 0;
         try
         {
-            foreach (var stmt in statements)
+            foreach (var item in prepared)
             {
+                var stmt = item.Statement;
                 await using var cmd = connection.CreateCommand();
                 if (managedTransaction is not null) cmd.Transaction = managedTransaction;
                 cmd.CommandText = stmt.Sql;
 
-                foreach (var (pName, pVal) in stmt.Parameters)
-                {
-                    var p = cmd.CreateParameter();
-                    p.ParameterName = pName;
-                    p.Value = pVal ?? DBNull.Value;
-                    cmd.Parameters.Add(p);
-                }
+                BindStatementParameters(cmd, stmt, item.ParameterTypes);
 
                 var stmtAffected = await cmd.ExecuteNonQueryAsync(ct);
                 var isSingleRowMutation =

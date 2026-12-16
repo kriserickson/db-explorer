@@ -368,6 +368,7 @@ export interface GridChangesetRequest {
   deletes: Record<string, unknown>[];
   database?: string | null;
   sessionId?: string | null;
+  columnTypes?: Record<string, string>;
 }
 
 export interface GeneratedStatement {

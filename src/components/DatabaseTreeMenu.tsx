@@ -5,6 +5,7 @@ import type { ConnectionConfig, DatabaseKind, SchemaTableInfo } from '../api/typ
 import { alertDialog, confirmDialog, promptDialog } from '../store/useDialogStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { retryWithAzureFirewall } from '../utils/azureFirewall';
+import { isMultiDatabaseKind } from '../utils/databaseVisibility';
 import { isTauriRuntime, pickFile, pickSaveFile } from '../utils/nativeDialogs';
 import { buildPreviewTableSql, formatQualifiedObject, quoteIdentifier } from '../utils/sqlFormatting';
 import { ContextMenu, type MenuAnchor, type MenuItem } from './ContextMenu';
@@ -21,6 +22,7 @@ export interface DatabaseTreeTarget {
   connection: ConnectionConfig;
   database: string | null;
   object?: SchemaTableInfo;
+  isConnectionNode?: boolean;
 }
 
 export interface DatabaseMenuState {
@@ -68,7 +70,16 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
   const [monitor, setMonitor] = useState<DatabaseTreeTarget | null>(null);
   const [sandbox, setSandbox] = useState<DatabaseTreeTarget | null>(null);
   const [csv, setCsv] = useState<DatabaseTreeTarget | null>(null);
-  const { openScratchTab, openTableRows, setStatusMessage, refreshSchema, loadDatabases } = useWorkspaceStore();
+  const {
+    openScratchTab,
+    openTableRows,
+    setStatusMessage,
+    refreshSchema,
+    loadDatabases,
+    openConnectionModal,
+    duplicateConnection,
+    deleteConnection,
+  } = useWorkspaceStore();
 
   const task = (action: () => Promise<void>) => () => {
     void action().catch((error) => {
@@ -154,10 +165,41 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
   };
 
   const itemsFor = (target: DatabaseTreeTarget): MenuItem[] => {
-    const { projectId, connection, database, object } = target;
+    const { projectId, connection, database, object, isConnectionNode } = target;
     const readOnlyReason = connection.readOnly ? 'This connection is read-only.' : undefined;
     const newTable: MenuItem = { label: 'New Table…', action: () => setDesign({ target, mode: 'new' }), disabledReason: readOnlyReason };
+    const connectionManageItems: MenuItem[] = [
+      { label: 'Edit Connection…', action: () => openConnectionModal(connection) },
+      { label: 'Duplicate Connection', action: task(async () => { await duplicateConnection(connection.id); }) },
+      {
+        label: 'Delete Connection…',
+        destructive: true,
+        action: task(async () => {
+          const ok = await confirmDialog({
+            title: 'Delete Connection',
+            message: `Delete connection "${connection.name}"?`,
+            confirmLabel: 'Delete',
+            destructive: true,
+          });
+          if (ok) await deleteConnection(connection.id);
+        }),
+      },
+    ];
     if (!object) {
+      if (isConnectionNode && isMultiDatabaseKind(connection.kind)) {
+        return [
+          ...connectionManageItems.slice(0, 2),
+          {
+            label: 'Refresh Databases',
+            action: task(async () => {
+              if (useWorkspaceStore.getState().activeProjectId === target.projectId) {
+                await loadDatabases(connection.id);
+              }
+            }),
+          },
+          connectionManageItems[2],
+        ];
+      }
       const reason = transferring ? 'A database transfer is in progress.' : undefined;
       const format = transferFormat(connection);
       return [
@@ -169,6 +211,7 @@ export function DatabaseTreeMenu({ menu, close }: { menu: DatabaseMenuState | nu
         { label: `Import ${format.name}…`, action: task(() => transfer(target, 'import')), disabledReason: readOnlyReason ?? reason },
         { label: `Export ${format.name}…`, action: task(() => transfer(target, 'export')), disabledReason: reason },
         { label: 'Refresh Schema', action: task(() => refresh(target)) },
+        ...(isConnectionNode ? connectionManageItems : []),
       ];
     }
 

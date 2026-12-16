@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Database, Eye, FolderOpen, KeyRound, Lock, PlugZap, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { CheckCircle2, Copy, Database, Eye, FolderOpen, KeyRound, Lock, PlugZap, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { ConnectionConfig, ConnectionEnvironment, DatabaseKind, SqlServerAuthMode } from '../api/types';
 import { confirmDialog } from '../store/useDialogStore';
@@ -16,7 +16,9 @@ export function ConnectionModal() {
     databasesByConn,
     showConnectionModal,
     editingConnection,
+    openConnectionModal,
     closeConnectionModal,
+    duplicateConnection,
     reloadProjects,
     loadDatabases,
     refreshSchema,
@@ -49,6 +51,7 @@ export function ConnectionModal() {
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [duplicating, setDuplicating] = useState(false);
 
   const editingConnId = editingConnection?.id ?? null;
   const cachedDatabasesForEditing = editingConnId ? databasesByConn[editingConnId] : undefined;
@@ -250,6 +253,22 @@ export function ConnectionModal() {
       setFeedback({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleDuplicate = async () => {
+    if (!editingConnection) return;
+    setDuplicating(true);
+    setFeedback(null);
+    try {
+      const created = await duplicateConnection(editingConnection.id);
+      if (created) {
+        openConnectionModal(created);
+      }
+    } catch (err) {
+      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setDuplicating(false);
     }
   };
 
@@ -658,31 +677,47 @@ export function ConnectionModal() {
           )}
         </div>
 
-        <div className="flex shrink-0 justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-          <button
-            type="button"
-            onClick={closeConnectionModal}
-            className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleTest()}
-            disabled={testing || saving}
-            className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-          >
-            <PlugZap className="h-3.5 w-3.5 text-sky-400" />
-            {testing ? 'Testing…' : 'Test'}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSave()}
-            disabled={saving || testing}
-            className="rounded bg-emerald-600 px-3.5 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-          >
-            {saving ? 'Saving…' : 'Save'}
-          </button>
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-zinc-800 px-4 py-3">
+          <div>
+            {editingConnection && (
+              <button
+                type="button"
+                onClick={() => void handleDuplicate()}
+                disabled={testing || saving || duplicating}
+                className="flex items-center gap-1.5 rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
+                title="Create a copy of this connection"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {duplicating ? 'Duplicating…' : 'Duplicate'}
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={closeConnectionModal}
+              className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleTest()}
+              disabled={testing || saving || duplicating}
+              className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+            >
+              <PlugZap className="h-3.5 w-3.5 text-sky-400" />
+              {testing ? 'Testing…' : 'Test'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSave()}
+              disabled={saving || testing || duplicating}
+              className="rounded bg-emerald-600 px-3.5 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+          </div>
         </div>
       </div>
     </div>
