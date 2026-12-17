@@ -25,7 +25,7 @@ export const topics = [
     summary: 'Recover an earlier edit or find the exact SQL that ran.',
     sections: [
       ['Find a file', 'Use the SQL Files filter for names or tags. Quick Open also finds files, connections and commands. Use a scratch console for a one-off check and a tracked file for scripts you expect to revisit.'],
-      ['Recover a saved version', 'Right-click a tracked file and choose History & Diffs. Select a revision and compare it with the current text side by side. Save a copy of any edits you want to keep before choosing Revert. Reverting changes the script. It cannot undo a query that already ran.'],
+      ['Recover a saved version', 'On the SQL Files row, click the History icon that appears when you hover or focus the row, or choose History in the editor toolbar. Select a revision and compare it with the current text side by side. Save a copy of any edits you want to keep before choosing Revert. Reverting changes the script. It cannot undo a query that already ran.'],
       ['Find an execution', 'Open Query History below the editor. This tab narrows the last 100 project runs to the current file or console. Choose All tabs to find work from another console or an older session. Filter by SQL, connection, database or error text.'],
       ['Review before replaying', 'Use the open icon to inspect the SQL in a new tab. The play icon can execute it immediately against the recorded target. For a write, open it first and recheck its WHERE clause and destination.'],
     ],
@@ -104,7 +104,7 @@ export const topics = [
     title: 'AI assistant & privacy',
     summary: 'Control the context sent to your configured AI endpoint.',
     sections: [
-      ['Start with schema', 'Open the AI panel from View. Check the endpoint in Settings and the active connection. Choose Schema Only to work with structure. Even table and column names may be sensitive. Keep credentials and private values out of your prompts.'],
+      ['Start with schema', 'Open the AI panel from View. Check the endpoint in Settings and the active connection. Choose Schema Only to send database structure without row samples. Your active SQL editor contents are included in every exposure tier, so remove secrets and sensitive SQL literals before asking a question. Table and column names may also be sensitive.'],
       ['Explain an error', 'Schema + SQL Errors / Plans allows diagnostic context. Check SQL literals and error messages before sharing. Ask for a proposed fix and compare it with the original SQL before running anything.'],
       ['Review sample requests', 'Read-Only Sampling requires approval. Inspect the requested SQL and columns before allowing a local sample of up to five rows. Review the result separately before sending it to the AI. Decline if the sample could expose confidential fields.'],
     ],

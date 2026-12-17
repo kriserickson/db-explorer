@@ -90,10 +90,36 @@ describe('query history', () => {
     expect(history()).toHaveLength(2);
   });
 
-  it('bounds tab IDs to the most recent 100 attempts', async () => {
+  it('discards an older query-history response when a newer refresh finishes first', async () => {
+    let resolveOld!: (runs: QueryRunItem[]) => void;
+    let resolveNew!: (runs: QueryRunItem[]) => void;
+    vi.mocked(api.listQueryRuns)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveNew = resolve; }));
+
+    const older = state().loadQueryRuns();
+    const newer = state().loadQueryRuns();
+    resolveNew([run('new')]);
+    await newer;
+    resolveOld([run('old')]);
+    await older;
+
+    expect(state().queryRuns.map((item) => item.id)).toEqual(['new']);
+  });
+
+  it('preserves prior history IDs when a new execution is not persisted', async () => {
+    vi.mocked(api.listQueryRuns).mockResolvedValue([]);
+    for (let i = 0; i < 100; i++) await state().runActiveQuery();
+    const priorIds = state().tabs[0].historyQueryIds;
+    vi.mocked(api.listQueryRuns).mockRejectedValueOnce(new Error('offline'));
+    await state().runActiveQuery();
+    expect(state().tabs[0].historyQueryIds).toEqual([...priorIds!, state().tabs[0].activeQueryId]);
+  });
+
+  it('tracks query IDs across more than 100 attempts without evicting earlier tab runs', async () => {
     vi.mocked(api.listQueryRuns).mockResolvedValue([]);
     for (let i = 0; i < 101; i++) await state().runActiveQuery();
     expect(api.listQueryRuns).toHaveBeenLastCalledWith('project', 100);
-    expect(state().tabs[0].historyQueryIds).toEqual(vi.mocked(api.executeQuery).mock.calls.slice(1).map((args) => args[5]));
+    expect(state().tabs[0].historyQueryIds).toHaveLength(101);
   });
 });

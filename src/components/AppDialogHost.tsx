@@ -55,7 +55,10 @@ export function AppDialogHost() {
         className="w-full max-w-md rounded-lg border border-zinc-700 bg-zinc-950 text-xs shadow-2xl"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') handleCancel();
+          if (e.key === 'Escape') {
+            e.stopPropagation();
+            handleCancel();
+          }
           else if (e.key === 'Enter' && active.kind === 'confirm') handleConfirm();
         }}
       >

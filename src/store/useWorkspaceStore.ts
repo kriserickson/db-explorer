@@ -104,6 +104,7 @@ export interface AiFixRequestSnapshot {
 export type BottomPanelTab = 'results' | 'plan' | 'history';
 export type QueryHistoryScope = 'tab' | 'all';
 const QUERY_HISTORY_LIMIT = 100;
+let queryRunsRequestGeneration = 0;
 
 export interface TabExplainPlan {
   sql: string;
@@ -154,7 +155,7 @@ export function getQueryHistoryRuns(runs: QueryRunItem[], tab: EditorTab | null)
 function queryAttempt(tab: EditorTab, queryId: string) {
   return {
     activeQueryId: queryId,
-    historyQueryIds: [...(tab.historyQueryIds ?? []), queryId].slice(-QUERY_HISTORY_LIMIT),
+    historyQueryIds: [...(tab.historyQueryIds ?? []), queryId],
   };
 }
 
@@ -1650,9 +1651,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     loadQueryRuns: async () => {
       const { activeProjectId } = get();
       if (!activeProjectId) return;
+      const generation = ++queryRunsRequestGeneration;
       try {
         const queryRuns = await api.listQueryRuns(activeProjectId, QUERY_HISTORY_LIMIT);
-        if (get().activeProjectId === activeProjectId) {
+        if (generation === queryRunsRequestGeneration && get().activeProjectId === activeProjectId) {
           set({ queryRuns });
         }
       } catch {

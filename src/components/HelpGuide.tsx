@@ -43,7 +43,10 @@ export function HelpGuide() {
           ))}
         </div>
       </nav>
-      <article key={current} tabIndex={0} aria-live="polite" className="min-w-0 flex-1 overflow-y-auto p-5 text-[13px] leading-relaxed text-zinc-300 sm:p-7">
+      <div className="sr-only" role="status" aria-live="polite">
+        {search && (matches.length === 0 ? 'No matching help topics.' : `${matches.length} help topics found.`)}
+      </div>
+      <article key={current} tabIndex={0} className="min-w-0 flex-1 overflow-y-auto p-5 text-[13px] leading-relaxed text-zinc-300 sm:p-7">
         {current === undefined ? (
           <>
             <h2 className="text-lg font-semibold text-zinc-100">No matching topics</h2>

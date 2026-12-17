@@ -15,7 +15,7 @@ On first launch, DB Explorer creates **Sample Store (SQLite)**. You can try thes
 1. Choose **Sample Store (SQLite)** in the project picker. Under **SQL Files**, open **Active Customers (Editable)** and choose **Run**.
 2. Double-click a customer name, change it and press Enter. Choose **Preview SQL** to see which row would change. Close the preview and choose **Discard** to leave the database untouched.
 3. Open **Revenue by Customer** and run it. Each row summarizes multiple orders, so the grid cannot map an edit to a single order.
-4. Right-click **Active Customers (Editable)** and choose **History & Diffs**. Compare the saved versions to see when the active-customer filter was added.
+4. On the **Active Customers (Editable)** file row, click the History icon that appears when you hover or focus the row, or use the editor toolbar�s **History** button. Compare the saved versions to see when the active-customer filter was added.
 
 To try a query of your own, open a scratch console, select **Sample Store (Local SQLite)** and run this report. Each row counts active customers in one tier.
 
@@ -52,7 +52,7 @@ A project keeps connection definitions and tracked SQL files together. Give file
 | Run one statement in a script | Clear gutter checks, place the cursor in the statement and choose **Run → Run Current Statement**. |
 | Run several statements | Check the boxes beside the line numbers. **Run Selected** runs them in file order. Highlighting text alone does not select statements to execute. |
 | Inspect a slow query | Choose **Explain** for a single SELECT, then open **Explain Plan**. |
-| Recover a previous edit | Right-click the tracked file and choose **History & Diffs**. **Revert** changes the script and cannot undo database writes. |
+| Recover a previous edit | Click the History icon on the tracked file row, or choose **History** in the editor toolbar. **Revert** changes the script and cannot undo database writes. |
 | Find a previous execution | Open **Query History**. **This tab** filters the latest 100 project runs to the active file or console. **All tabs** includes other consoles and earlier sessions. Open SQL in a new tab to inspect it before rerunning. |
 | Change shortcuts | Open **Settings → Keybindings**. The keyboard reference in Help shows your current bindings. |
 
@@ -99,7 +99,7 @@ On macOS, DB Explorer also checks standard Homebrew and Firebird installation pa
 
 ### Control AI context
 
-Open the AI assistant from **View** and check the configured endpoint in **Settings**. Choose the least data needed for your question.
+Open the AI assistant from **View** and check the configured endpoint in **Settings**. Choose the least data needed for your question. The active SQL editor contents are sent in every exposure tier, including Schema Only. Remove secrets and sensitive SQL literals before asking a question.
 
 | Exposure tier | What it permits |
 | --- | --- |

@@ -18,6 +18,20 @@ interface HelpModalProps {
 
 export function HelpModal({ appVersion }: HelpModalProps) {
   const { helpDialog, closeHelpModal } = useWorkspaceStore();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (helpDialog && !wasOpenRef.current) {
+      returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      wasOpenRef.current = true;
+    } else if (!helpDialog && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      returnFocusRef.current?.focus();
+      returnFocusRef.current = null;
+    }
+  }, [helpDialog]);
   // Listen for Escape in the host window
   useEffect(() => {
     if (!helpDialog) return;
@@ -42,11 +56,27 @@ export function HelpModal({ appVersion }: HelpModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      onKeyDown={(event) => {
+        if (event.key !== 'Tab') return;
+        const focusable = dialogRef.current?.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])'
+        );
+        if (!focusable?.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) closeHelpModal();
       }}
     >
-      <div className={size + " flex flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 shadow-2xl"}>
+      <div ref={dialogRef} className={size + " flex flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 shadow-2xl"}>
         <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-4 py-2.5">
           <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
             <Icon className="h-4 w-4 text-sky-400" />
@@ -78,6 +108,12 @@ function UpdatesFrame({ appVersion }: HelpModalProps) {
   const pendingNativeUpdateRef = useRef<NativeUpdateHandle | null>(null);
   const autoCheckedForOpenRef = useRef(false);
   const [updaterAvailable, setUpdaterAvailable] = useState(false);
+  const baseUrl = (import.meta as ImportMeta & { env: { BASE_URL: string } }).env.BASE_URL;
+  const [iframeSrc] = useState(() =>
+    `${baseUrl}updates.html?mode=${encodeURIComponent(colorMode)}&theme=${encodeURIComponent(
+      colorTheme
+    )}&version=${encodeURIComponent(appVersion)}`
+  );
 
   useEffect(() => {
     let active = true;
@@ -191,10 +227,6 @@ function UpdatesFrame({ appVersion }: HelpModalProps) {
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [appVersion, closeHelpModal, postToUpdates, sendInit, setStatusMessage]);
-
-  const iframeSrc = `/updates.html?mode=${encodeURIComponent(colorMode)}&theme=${encodeURIComponent(
-    colorTheme
-  )}&version=${encodeURIComponent(appVersion)}`;
 
   return (
     <iframe
