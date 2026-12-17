@@ -34,6 +34,16 @@ The `.NET 10` sidecar requires the Hardened Runtime JIT entitlements already con
 | `APPLE_PASSWORD` | App-specific password from `appleid.apple.com` |
 | `APPLE_TEAM_ID` | 10-character Apple Team ID |
 
+With a Developer ID certificate and notarization credentials configured, Tauri signs the app and engine and staples Apple's notarization ticket. The release job verifies the app inside the finished DMG before uploading it to GitHub.
+
+When no Apple certificate or signing identity is configured, the macOS job uses ad-hoc signing (`APPLE_SIGNING_IDENTITY=-`). This gives the complete app bundle a valid signature, including the C# sidecar. Gatekeeper may still require users to approve the app in **System Settings → Privacy & Security → Open Anyway**. Developer ID signing and notarization are required for normal distribution through GitHub downloads.
+
+For a local ad-hoc signed macOS build, use:
+
+```bash
+APPLE_SIGNING_IDENTITY=- pnpm tauri:build --target aarch64-apple-darwin
+```
+
 ## 3. Windows Code Signing
 
 | Secret | Value |

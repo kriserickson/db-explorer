@@ -233,21 +233,28 @@ jobs:
               exportEnv("APPLE_CERTIFICATE_PASSWORD", process.env._APPLE_CERTIFICATE_PASSWORD || "");
             }
 
-            const appleIdentity = process.env._APPLE_SIGNING_IDENTITY || "";
-            if (appleIdentity.trim().length > 0) {
+            const appleIdentity = (process.env._APPLE_SIGNING_IDENTITY || "").trim();
+            const adHocSigning = appleIdentity === "-" ||
+              (process.platform === "darwin" && !appleIdentity && !appleCert.trim());
+            if (appleIdentity) {
               exportEnv("APPLE_SIGNING_IDENTITY", appleIdentity);
+            } else if (adHocSigning) {
+              // Apple silicon needs a valid signature on the entire app bundle.
+              // Without a Developer ID, ask Tauri to sign the bundle and sidecar ad hoc.
+              exportEnv("APPLE_SIGNING_IDENTITY", "-");
+              console.log("::notice::Using ad-hoc macOS signing. Developer ID and notarization credentials are needed for normal Gatekeeper approval.");
             }
 
             const appleId = process.env._APPLE_ID || "";
             const applePassword = process.env._APPLE_PASSWORD || "";
             const appleTeamId = process.env._APPLE_TEAM_ID || "";
-            if (appleId.trim().length > 0) {
+            if (!adHocSigning && appleId.trim().length > 0) {
               exportEnv("APPLE_ID", appleId);
             }
-            if (applePassword.length > 0) {
+            if (!adHocSigning && applePassword.length > 0) {
               exportEnv("APPLE_PASSWORD", applePassword);
             }
-            if (appleTeamId.trim().length > 0) {
+            if (!adHocSigning && appleTeamId.trim().length > 0) {
               exportEnv("APPLE_TEAM_ID", appleTeamId);
             }
           '
@@ -260,4 +267,5 @@ jobs:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'v__VERSION__' }}
           releaseName: ${{ github.ref_type == 'tag' && format('DB Explorer {0}', github.ref_name) || 'DB Explorer v__VERSION__' }}
           releaseDraft: true
+          tauriScript: ${{ matrix.platform == 'macos-latest' && 'bash scripts/build-macos-release.sh' || 'pnpm tauri' }}
           args: ${{ matrix.tauri_args }} ${{ steps.ci-overlay.outputs.extra_args }}
