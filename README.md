@@ -2,16 +2,19 @@
 
 DB Explorer is a desktop SQL client for Windows and macOS. Organize scripts and connections by project, explore tables, compare databases and review changes before writing them.
 
-![DB Explorer hero illustration: connected databases, SQL and results](public/images/db-explorer-hero.png)
-
 [Download a release](https://github.com/kriserickson/db-explorer/releases) · [Help](#help) · [Contributing](#contributing) · [MIT license](LICENSE)
+
+<p align="center"><img src="docs/images/db-explorer-hero.jpg" alt="DB Explorer hero illustration showing connected databases, SQL and query results" width="85%"></p>
 
 ## Screenshots
 
-<p align="center">
-  <img src="docs/screenshots/db-explorer-workspace.png" alt="DB Explorer showing the Sample Store SQL editor, query results and project sidebar" width="49%">
-  <img src="docs/screenshots/db-explorer-help.png" alt="DB Explorer's searchable in-app help guide" width="49%">
-</p>
+The workspace uses the built-in Sample Store database, so you can explore the editor and result grid without configuring a connection.
+
+![DB Explorer showing the Sample Store SQL editor, query results and project sidebar](docs/screenshots/db-explorer-workspace.png)
+
+The searchable guide covers the app's workflows, from connecting a database to reviewing changes.
+
+![DB Explorer's searchable in-app help guide](docs/screenshots/db-explorer-help.png)
 
 ## Help
 
