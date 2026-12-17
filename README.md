@@ -6,23 +6,17 @@ DB Explorer is a desktop SQL client for Windows and macOS. Organize scripts and 
 
 <p align="center"><img src="docs/images/db-explorer-hero.jpg" alt="DB Explorer hero illustration showing connected databases, SQL and query results" width="85%"></p>
 
-## Screenshots
-
-The workspace uses the built-in Sample Store database, so you can explore the editor and result grid without configuring a connection.
-
-![DB Explorer showing the Sample Store SQL editor, query results and project sidebar](docs/screenshots/db-explorer-workspace.png)
-
-The searchable guide covers the app's workflows, from connecting a database to reviewing changes.
-
-![DB Explorer's searchable in-app help guide](docs/screenshots/db-explorer-help.png)
-
 ## Help
 
 Open **Help → DB Explorer Help** or press **F1** to search the built-in guide. **Help → Check for Updates** opens a separate dialog with the installed version, release information and available installation options.
 
+![DB Explorer's searchable in-app help guide](docs/screenshots/db-explorer-help.png)
+
 ### Try it with Sample Store
 
 On first launch, DB Explorer creates **Sample Store (SQLite)**. You can try these steps without a database server or credentials.
+
+![Sample Store workspace showing the SQL editor, query results and project sidebar](docs/screenshots/db-explorer-workspace.png)
 
 1. Choose **Sample Store (SQLite)** in the project picker. Under **SQL Files**, open **Active Customers (Editable)** and choose **Run**.
 2. Double-click a customer name, change it and press Enter. Choose **Preview SQL** to see which row would change. Close the preview and choose **Discard** to leave the database untouched.
@@ -111,7 +105,7 @@ On macOS, DB Explorer also checks standard Homebrew and Firebird installation pa
 
 ### Control AI context
 
-Open the AI assistant from **View** and check the configured endpoint in **Settings**. Choose the least data needed for your question. The active SQL editor contents are sent in every exposure tier, including Schema Only. Remove secrets and sensitive SQL literals before asking a question.
+Open the AI assistant from **View** and configure it in **Settings**. Hosted providers require your own API key (BYOK); DB Explorer supports the OpenAI API, OpenRouter, Anthropic, and Google Gemini. Consumer subscriptions such as ChatGPT Plus are not supported. Local or self-hosted OpenAI-compatible endpoints such as Ollama and LM Studio can be used without a hosted API key. Choose the least data needed for your question. The active SQL editor contents are sent in every exposure tier, including Schema Only. Remove secrets and sensitive SQL literals before asking a question.
 
 | Exposure tier | What it permits |
 | --- | --- |
