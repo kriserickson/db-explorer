@@ -29,7 +29,7 @@ export function HelpGuide() {
       <nav aria-label="Help topics" className="flex max-h-[32%] shrink-0 flex-col border-zinc-800 bg-zinc-900/60 sm:max-h-none sm:w-60 sm:border-r">
         <label className="m-3 flex items-center gap-2 rounded border border-zinc-700 bg-zinc-950 px-2 py-2 focus-within:border-sky-500">
           <Search className="h-4 w-4 text-zinc-400" />
-          <input autoFocus type="search" aria-label="Search help" placeholder="Search help…" value={search}
+          <input type="search" aria-label="Search help" placeholder="Search help…" value={search}
             onChange={(e) => { setSearch(e.target.value); setSelection(-1); }}
             className="min-w-0 flex-1 bg-transparent text-xs text-zinc-100 outline-none" />
         </label>

@@ -4,6 +4,18 @@ DB Explorer is a desktop SQL client for Windows and macOS. Organize scripts and 
 
 [Download a release](https://github.com/kriserickson/db-explorer/releases) · [Help](#help) · [Contributing](#contributing) · [MIT license](LICENSE)
 
+<p align="center"><img src="docs/images/db-explorer-hero.jpg" alt="DB Explorer hero illustration showing connected databases, SQL and query results" width="85%"></p>
+
+## Screenshots
+
+The workspace uses the built-in Sample Store database, so you can explore the editor and result grid without configuring a connection.
+
+![DB Explorer showing the Sample Store SQL editor, query results and project sidebar](docs/screenshots/db-explorer-workspace.png)
+
+The searchable guide covers the app's workflows, from connecting a database to reviewing changes.
+
+![DB Explorer's searchable in-app help guide](docs/screenshots/db-explorer-help.png)
+
 ## Help
 
 Open **Help → DB Explorer Help** or press **F1** to search the built-in guide. **Help → Check for Updates** opens a separate dialog with the installed version, release information and available installation options.
@@ -15,7 +27,7 @@ On first launch, DB Explorer creates **Sample Store (SQLite)**. You can try thes
 1. Choose **Sample Store (SQLite)** in the project picker. Under **SQL Files**, open **Active Customers (Editable)** and choose **Run**.
 2. Double-click a customer name, change it and press Enter. Choose **Preview SQL** to see which row would change. Close the preview and choose **Discard** to leave the database untouched.
 3. Open **Revenue by Customer** and run it. Each row summarizes multiple orders, so the grid cannot map an edit to a single order.
-4. On the **Active Customers (Editable)** file row, click the History icon that appears when you hover or focus the row, or use the editor toolbar�s **History** button. Compare the saved versions to see when the active-customer filter was added.
+4. On the **Active Customers (Editable)** file row, click the History icon that appears when you hover or focus the row, or use the editor toolbar's **History** button. Compare the saved versions to see when the active-customer filter was added.
 
 To try a query of your own, open a scratch console, select **Sample Store (Local SQLite)** and run this report. Each row counts active customers in one tier.
 

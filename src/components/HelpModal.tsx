@@ -26,6 +26,10 @@ export function HelpModal({ appVersion }: HelpModalProps) {
     if (helpDialog && !wasOpenRef.current) {
       returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       wasOpenRef.current = true;
+      const initialFocus = helpDialog === 'help'
+        ? '[aria-label="Search help"]'
+        : '[aria-label="Close updates"]';
+      dialogRef.current?.querySelector<HTMLElement>(initialFocus)?.focus();
     } else if (!helpDialog && wasOpenRef.current) {
       wasOpenRef.current = false;
       returnFocusRef.current?.focus();
@@ -87,7 +91,6 @@ export function HelpModal({ appVersion }: HelpModalProps) {
             onClick={closeHelpModal}
             className="rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
             aria-label={updates ? "Close updates" : "Close help"}
-            autoFocus={updates}
             title="Close (Esc)"
           >
             <X className="h-4 w-4" />
