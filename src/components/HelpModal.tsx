@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HelpCircle, X } from 'lucide-react';
+import { useDialogStore } from '../store/useDialogStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { useColorMode } from '../utils/appearance';
 import {
@@ -78,7 +79,7 @@ export function HelpModal({ appVersion }: HelpModalProps) {
   useEffect(() => {
     if (!showHelpModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !useDialogStore.getState().active) {
         closeHelpModal();
       }
     };
@@ -103,7 +104,9 @@ export function HelpModal({ appVersion }: HelpModalProps) {
       }
 
       if (data.type === 'help:close') {
-        closeHelpModal();
+        if (!useDialogStore.getState().active) {
+          closeHelpModal();
+        }
         return;
       }
 
@@ -167,7 +170,7 @@ export function HelpModal({ appVersion }: HelpModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-[180] flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
       aria-label="DB Explorer Help"

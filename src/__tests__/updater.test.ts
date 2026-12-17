@@ -276,17 +276,24 @@ describe('updater', () => {
     });
   });
 
-  it('installNativeUpdate reports download progress and relaunches', async () => {
+  it('installNativeUpdate uses download() then install(), reports progress, and relaunches', async () => {
     const progressEvents: { phase: string; percent: number | null }[] = [];
-    const downloadAndInstall = vi.fn(async (onEvent?: (e: NativeUpdateDownloadEvent) => void) => {
+    const callOrder: string[] = [];
+    const download = vi.fn(async (onEvent?: (e: NativeUpdateDownloadEvent) => void) => {
+      callOrder.push('download');
       onEvent?.({ event: 'Started', data: { contentLength: 100 } });
       onEvent?.({ event: 'Progress', data: { chunkLength: 50 } });
       onEvent?.({ event: 'Finished' });
     });
-    mockRelaunch.mockResolvedValueOnce(undefined);
+    const install = vi.fn(async () => {
+      callOrder.push('install');
+    });
+    mockRelaunch.mockImplementationOnce(async () => {
+      callOrder.push('relaunch');
+    });
 
     const outcome = await installNativeUpdate(
-      { version: '0.2.0', body: 'Fixes', downloadAndInstall },
+      { version: '0.2.0', body: 'Fixes', download, install },
       {
         skipConfirmationWhenClean: true,
         onProgress: (p) => progressEvents.push({ phase: p.phase, percent: p.percent }),
@@ -294,13 +301,55 @@ describe('updater', () => {
     );
 
     expect(outcome).toEqual({ status: 'installed' });
+    expect(callOrder).toEqual(['download', 'install', 'relaunch']);
     expect(progressEvents).toEqual([
       { phase: 'starting', percent: null },
       { phase: 'downloading', percent: 0 },
       { phase: 'downloading', percent: 50 },
+      { phase: 'downloading', percent: 100 },
       { phase: 'installing', percent: 100 },
     ]);
     expect(mockRelaunch).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks install() and relaunch() if new unsaved SQL is written while download() is pending', async () => {
+    let resolveDownload!: () => void;
+    const download = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          resolveDownload = r;
+        })
+    );
+    const install = vi.fn().mockResolvedValue(undefined);
+    const status = vi.fn();
+
+    const pending = installNativeUpdate(
+      { version: '0.2.0', body: 'Fixes', download, install },
+      { skipConfirmationWhenClean: true, setStatus: status }
+    );
+
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+
+    // User closes Help and writes new unsaved SQL while download is in progress
+    useWorkspaceStore.setState({
+      tabs: [
+        makeTab({
+          tabId: 't_during_download',
+          fileId: null,
+          title: 'Scratch During Download',
+          content: 'SELECT 999;',
+          isDirty: true,
+        }),
+      ],
+    });
+
+    resolveDownload();
+    const outcome = await pending;
+
+    expect(outcome.status).toBe('blocked');
+    expect(install).not.toHaveBeenCalled();
+    expect(mockRelaunch).not.toHaveBeenCalled();
+    expect(status).toHaveBeenCalledWith(expect.stringMatching(/blocked.*during download/i));
   });
 
   it('openExternalUrl uses Tauri opener command in desktop runtime and rejects non-https URLs', async () => {

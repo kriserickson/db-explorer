@@ -34,7 +34,11 @@ export interface NativeUpdateDownloadEvent {
 export interface NativeUpdateHandle {
   version: string;
   body?: string | null;
-  downloadAndInstall: (
+  download?: (
+    onEvent?: (event: NativeUpdateDownloadEvent) => void
+  ) => Promise<void>;
+  install?: () => Promise<void>;
+  downloadAndInstall?: (
     onEvent?: (event: NativeUpdateDownloadEvent) => void
   ) => Promise<void>;
 }
@@ -453,7 +457,7 @@ export async function installNativeUpdate(
     let totalBytes: number | null = null;
     onProgress?.({ phase: 'starting', downloadedBytes: 0, totalBytes: null, percent: null });
 
-    await update.downloadAndInstall((event) => {
+    const handleDownloadEvent = (event: NativeUpdateDownloadEvent) => {
       if (event.event === 'Started') {
         totalBytes = typeof event.data?.contentLength === 'number' ? event.data.contentLength : null;
         onProgress?.({ phase: 'downloading', downloadedBytes: 0, totalBytes, percent: totalBytes ? 0 : null });
@@ -464,10 +468,40 @@ export async function installNativeUpdate(
           : null;
         onProgress?.({ phase: 'downloading', downloadedBytes, totalBytes, percent });
       } else if (event.event === 'Finished') {
-        onProgress?.({ phase: 'installing', downloadedBytes, totalBytes, percent: 100 });
-        setStatus(`Installing DB Explorer ${update.version}…`);
+        onProgress?.({ phase: 'downloading', downloadedBytes, totalBytes, percent: 100 });
       }
-    });
+    };
+
+    if (typeof update.download === 'function' && typeof update.install === 'function') {
+      await update.download(handleDownloadEvent);
+
+      // Re-check immediately before install() because Help can be closed while downloading
+      // and users may edit SQL tabs during the download. On Windows, install() can exit the app.
+      const beforeInstallState = useWorkspaceStore.getState();
+      const unsavedBeforeInstall = collectUnsavedWork(beforeInstallState);
+      if (
+        unsavedBeforeInstall.length > 0 &&
+        fingerprintUnsaved(unsavedBeforeInstall) !== unsavedFingerprintBefore
+      ) {
+        const message = `Update ${update.version} blocked — new unsaved SQL changes detected during download. Save your work and try again.`;
+        setStatus(message);
+        return { status: 'blocked', message };
+      }
+
+      onProgress?.({ phase: 'installing', downloadedBytes, totalBytes, percent: 100 });
+      setStatus(`Installing DB Explorer ${update.version}…`);
+      await update.install();
+    } else if (typeof update.downloadAndInstall === 'function') {
+      await update.downloadAndInstall((event) => {
+        handleDownloadEvent(event);
+        if (event.event === 'Finished') {
+          onProgress?.({ phase: 'installing', downloadedBytes, totalBytes, percent: 100 });
+          setStatus(`Installing DB Explorer ${update.version}…`);
+        }
+      });
+    } else {
+      throw new Error('Updater handle does not support downloading and installing updates.');
+    }
 
     const { relaunch } = await import('@tauri-apps/plugin-process');
     await relaunch();
