@@ -12,16 +12,31 @@ import { ResultsGrid } from './components/ResultsGrid';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { SplitHandle } from './components/SplitPane';
-import { SqlEditorPane, type SqlEditorPaneHandle } from './components/SqlEditorPane';
+import { SqlEditorPane, type EditorEditAction, type SqlEditorPaneHandle } from './components/SqlEditorPane';
 import { SshProfileModal } from './components/SshProfileModal';
 import { TopBar } from './components/TopBar';
+import { useDialogStore } from './store/useDialogStore';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
 import { useAzureFirewallProgress } from './utils/azureFirewall';
 import { useColorMode } from './utils/appearance';
+import {
+  formatKeybinding,
+  isRecordingKeybinding,
+  resolveGlobalShortcutAction,
+} from './utils/keybindings';
 import { isTauriRuntime } from './utils/nativeDialogs';
-import { checkForAppUpdate } from './utils/updater';
+import { GITHUB_RELEASES_URL, checkForAppUpdate, openExternalUrl } from './utils/updater';
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+
+const EDIT_ACTION_MAP: Record<string, EditorEditAction> = {
+  'edit-undo': 'undo',
+  'edit-redo': 'redo',
+  'edit-cut': 'cut',
+  'edit-copy': 'copy',
+  'edit-paste': 'paste',
+  'edit-select-all': 'selectAll',
+};
 
 export function App() {
   const {
@@ -33,7 +48,10 @@ export function App() {
     showAiPanel,
     statusMessage,
     setStatusMessage,
+    keybindings,
   } = useWorkspaceStore();
+
+  const hasActiveProject = Boolean(activeProjectId && projects.some((p) => p.id === activeProjectId));
 
   const theme = useWorkspaceStore((s) => s.colorTheme);
   const colorMode = useColorMode();
@@ -43,13 +61,12 @@ export function App() {
     document.documentElement.dataset.theme = theme;
   }, [colorMode, theme]);
 
-  const hasActiveProject = Boolean(activeProjectId && projects.some((p) => p.id === activeProjectId));
-
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [aiWidth, setAiWidth] = useState(330);
   const [editorHeight, setEditorHeight] = useState(340);
   const [updatingApp, setUpdatingApp] = useState(false);
   const [appVersion, setAppVersion] = useState(sourceVersion);
+  const [devtoolsAvailable, setDevtoolsAvailable] = useState(false);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -58,6 +75,10 @@ export function App() {
       .then(({ getVersion }) => getVersion())
       .then((version) => { if (!cancelled) setAppVersion(version); })
       .catch(() => { /* Keep the source version if native metadata is unavailable. */ });
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke<boolean>('is_devtools_available'))
+      .then((avail) => { if (!cancelled) setDevtoolsAvailable(Boolean(avail)); })
+      .catch(() => { /* Ignore if unavailable. */ });
     return () => { cancelled = true; };
   }, []);
 
@@ -70,6 +91,42 @@ export function App() {
     setEditorHeight(340);
   }, []);
 
+  const triggerEditCommand = useCallback((action: EditorEditAction) => {
+    if (sqlEditorRef.current?.triggerEditAction(action)) {
+      return;
+    }
+    if (action === 'selectAll') {
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+        active.select();
+        return;
+      }
+      document.execCommand('selectAll');
+      return;
+    }
+    if (action === 'paste') {
+      const active = document.activeElement;
+      if (
+        (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) &&
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard?.readText
+      ) {
+        void navigator.clipboard.readText().then((text) => {
+          const start = active.selectionStart ?? active.value.length;
+          const end = active.selectionEnd ?? active.value.length;
+          active.setRangeText(text, start, end, 'end');
+          active.dispatchEvent(new Event('input', { bubbles: true }));
+        }).catch(() => {
+          document.execCommand('paste');
+        });
+        return;
+      }
+      document.execCommand('paste');
+      return;
+    }
+    document.execCommand(action);
+  }, []);
+
   const dispatchMenuAction = useCallback(
     (actionId: string) => {
       const now = Date.now();
@@ -77,6 +134,12 @@ export function App() {
         return;
       }
       lastActionRef.current = { id: actionId, at: now };
+
+      const editAction = EDIT_ACTION_MAP[actionId];
+      if (editAction) {
+        triggerEditCommand(editAction);
+        return;
+      }
 
       const st = useWorkspaceStore.getState();
       switch (actionId) {
@@ -120,6 +183,27 @@ export function App() {
           st.resetLayout();
           resetPaneSizes();
           break;
+        case 'view-fullscreen':
+          if (isTauriRuntime()) {
+            void import('@tauri-apps/api/core')
+              .then(({ invoke }) => invoke('toggle_fullscreen'))
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                st.setStatusMessage(`Could not toggle full screen: ${msg}`);
+              });
+          } else if (document.fullscreenElement) {
+            void document.exitFullscreen().catch(() => {});
+          } else {
+            void document.documentElement.requestFullscreen?.().catch(() => {});
+          }
+          break;
+        case 'view-devtools':
+          if (isTauriRuntime()) {
+            void import('@tauri-apps/api/core')
+              .then(({ invoke }) => invoke('open_devtools'))
+              .catch(() => {});
+          }
+          break;
         case 'query-run':
           sqlEditorRef.current?.runQuery();
           break;
@@ -135,16 +219,39 @@ export function App() {
         case 'help-check-updates':
           st.openHelpModal(true);
           break;
+        case 'help-releases':
+          void openExternalUrl(GITHUB_RELEASES_URL).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            st.setStatusMessage(`Could not open releases page: ${msg}`);
+          });
+          break;
+        case 'open-log-folder':
+          if (isTauriRuntime()) {
+            void import('@tauri-apps/api/core')
+              .then(({ invoke }) => invoke('open_log_folder_command'))
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                st.setStatusMessage(`Could not open log folder: ${msg}`);
+              });
+          }
+          break;
+        case 'app-exit':
+          if (isTauriRuntime()) {
+            void import('@tauri-apps/api/core')
+              .then(({ invoke }) => invoke('exit_app'))
+              .catch(() => {});
+          }
+          break;
       }
     },
-    [resetPaneSizes]
+    [resetPaneSizes, triggerEditCommand]
   );
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
 
-  // Keep native Tauri menu items (New Connection, New/Open SQL File) enabled only when a project is active
+  // Keep native macOS menu items (New Connection, New/Open SQL File) enabled only when a project is active
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void import('@tauri-apps/api/core')
@@ -154,7 +261,7 @@ export function App() {
       });
   }, [hasActiveProject]);
 
-  // Listen for native Tauri menu events (macOS & Windows)
+  // Listen for native Tauri menu events (macOS system menu bar)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | null = null;
@@ -187,64 +294,64 @@ export function App() {
     }
   };
 
-  // Global IDE keyboard shortcuts (works in both browser dev mode and Tauri desktop)
+  // Unified customizable keyboard shortcut handler (capture phase so custom bindings also work inside Monaco)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F1' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      if (isRecordingKeybinding()) return;
+      const hasDialog = Boolean(useDialogStore.getState().active);
+
+      if (
+        !hasDialog &&
+        devtoolsAvailable &&
+        e.key === 'F12' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
         e.preventDefault();
-        dispatchMenuAction('help-open');
+        e.stopPropagation();
+        dispatchMenuAction('view-devtools');
         return;
       }
 
-      if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        dispatchMenuAction('query-format');
-        return;
-      }
+      const st = useWorkspaceStore.getState();
+      const actionId = resolveGlobalShortcutAction(e, st.keybindings, {
+        hasActiveDialog: hasDialog,
+        hasActiveTab: Boolean(st.activeTabId),
+      });
+      if (!actionId) return;
 
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
-      const key = e.key.toLowerCase();
-
-      if (key === 'k') {
-        e.preventDefault();
-        dispatchMenuAction('view-command-palette');
-      } else if (key === ',') {
-        e.preventDefault();
-        dispatchMenuAction('open-settings');
-      } else if (key === 'n' && e.shiftKey) {
-        e.preventDefault();
-        dispatchMenuAction('file-new-scratch');
-      } else if (key === 'n') {
-        e.preventDefault();
-        dispatchMenuAction('file-new');
-      } else if (key === 'o') {
-        e.preventDefault();
-        dispatchMenuAction('file-open');
-      } else if (key === 'w') {
-        const st = useWorkspaceStore.getState();
-        if (st.activeTabId) {
-          e.preventDefault();
-          dispatchMenuAction('file-close-tab');
-        }
-      } else if (key === 'b' && !e.shiftKey) {
-        e.preventDefault();
-        dispatchMenuAction('view-toggle-sidebar');
-      } else if (key === 'j' && !e.shiftKey) {
-        e.preventDefault();
-        dispatchMenuAction('view-toggle-results');
-      } else if (key === 'i' && e.shiftKey) {
-        e.preventDefault();
-        dispatchMenuAction('view-toggle-ai');
-      }
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchMenuAction(actionId);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [dispatchMenuAction]);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [devtoolsAvailable, dispatchMenuAction]);
+
+  const footerHints = [
+    `DB Explorer v${appVersion}`,
+    formatKeybinding(keybindings['view-command-palette'])
+      ? `${formatKeybinding(keybindings['view-command-palette'])} Quick Open`
+      : null,
+    formatKeybinding(keybindings['open-settings'])
+      ? `${formatKeybinding(keybindings['open-settings'])} Settings`
+      : null,
+    formatKeybinding(keybindings['help-open'])
+      ? `${formatKeybinding(keybindings['help-open'])} Help`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <div className="flex h-screen w-screen flex-col bg-zinc-950 text-zinc-100">
-      <TopBar onResetSizes={resetPaneSizes} />
+      <TopBar
+        onResetSizes={resetPaneSizes}
+        onMenuAction={dispatchMenuAction}
+        devtoolsAvailable={devtoolsAvailable}
+      />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {showLeftSidebar && (
@@ -286,7 +393,7 @@ export function App() {
 
       <footer className="flex h-6 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-400">
         <div className="flex items-center gap-3">
-          <span>DB Explorer v{appVersion} · Ctrl+K Quick Open · Ctrl+, Settings · F1 Help</span>
+          <span>{footerHints}</span>
           <button
             onClick={() => void handleCheckUpdates()}
             disabled={updatingApp}

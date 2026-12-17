@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Keyboard,
   KeyRound,
   Maximize2,
   Minimize2,
@@ -20,6 +21,7 @@ import type { AppearanceMode, ColorTheme } from '../utils/appearance';
 import { type SettingsTab, type SqlFilesViewMode, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { checkForAppUpdate } from '../utils/updater';
 import { FlatSelect } from './FlatSelect';
+import { KeybindingsSettingsPanel } from './KeybindingsSettingsPanel';
 import { ModelCombobox } from './ModelCombobox';
 
 interface ProviderPreset {
@@ -424,6 +426,7 @@ export function SettingsModal({ appVersion }: { appVersion: string }) {
 
   const navItems: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
     { id: 'general', label: 'General', icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
+    { id: 'keybindings', label: 'Keybindings', icon: <Keyboard className="h-3.5 w-3.5" /> },
     { id: 'ai', label: 'AI Assistant', icon: <Sparkles className="h-3.5 w-3.5" /> },
   ];
 
@@ -671,6 +674,8 @@ export function SettingsModal({ appVersion }: { appVersion: string }) {
                   </div>
                 </div>
               </div>
+            ) : settingsTab === 'keybindings' ? (
+              <KeybindingsSettingsPanel />
             ) : (
               <div className="space-y-4">
                 <div>

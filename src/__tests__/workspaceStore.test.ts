@@ -702,17 +702,18 @@ describe('useWorkspaceStore', () => {
   });
 
   it('toggles layout sidebars, bottom panel, and opens Settings modal to requested tab', () => {
+    expect(useWorkspaceStore.getState().showAiPanel).toBe(false);
     useWorkspaceStore.getState().setShowLeftSidebar(false);
     useWorkspaceStore.getState().setShowBottomPanel(false);
-    useWorkspaceStore.getState().setShowAiPanel(false);
+    useWorkspaceStore.getState().setShowAiPanel(true);
     expect(useWorkspaceStore.getState().showLeftSidebar).toBe(false);
     expect(useWorkspaceStore.getState().showBottomPanel).toBe(false);
-    expect(useWorkspaceStore.getState().showAiPanel).toBe(false);
+    expect(useWorkspaceStore.getState().showAiPanel).toBe(true);
 
     useWorkspaceStore.getState().resetLayout();
     expect(useWorkspaceStore.getState().showLeftSidebar).toBe(true);
     expect(useWorkspaceStore.getState().showBottomPanel).toBe(true);
-    expect(useWorkspaceStore.getState().showAiPanel).toBe(true);
+    expect(useWorkspaceStore.getState().showAiPanel).toBe(false);
 
     useWorkspaceStore.getState().openSettingsModal('ai');
     expect(useWorkspaceStore.getState().showSettingsModal).toBe(true);

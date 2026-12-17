@@ -18,8 +18,16 @@ import { isMultiDatabaseKind } from '../utils/databaseVisibility';
 import { parseSqlStatements } from '../utils/sqlStatements';
 import { offerAzureFirewallRule, retryWithAzureFirewall } from '../utils/azureFirewall';
 import type { AppearanceMode, ColorTheme } from '../utils/appearance';
+import {
+  DEFAULT_KEYBINDINGS,
+  assignKeybinding,
+  loadStoredKeybindings,
+  saveStoredKeybindings,
+  type KeybindingActionId,
+  type KeybindingsMap,
+} from '../utils/keybindings';
 
-export type SettingsTab = 'general' | 'ai';
+export type SettingsTab = 'general' | 'keybindings' | 'ai';
 export type SqlFilesViewMode = 'list' | 'tree';
 
 function readStoredPref<T>(key: string, fallback: T): T {
@@ -190,6 +198,7 @@ interface WorkspaceState {
   editorWordWrap: boolean;
   editorMinimap: boolean;
   tablesCollapsedByDefault: boolean;
+  keybindings: KeybindingsMap;
   gridPageSize: number;
   pendingAiDiff: {
     projectId: string;
@@ -306,6 +315,9 @@ interface WorkspaceState {
       tablesCollapsedByDefault: boolean;
     }>
   ) => void;
+  setKeybinding: (actionId: KeybindingActionId, binding: string) => void;
+  resetKeybinding: (actionId: KeybindingActionId) => void;
+  resetAllKeybindings: () => void;
   openAiDiffModal: (proposedSql: string) => void;
   closeAiDiffModal: () => void;
   applyAiSqlToTab: (projectId: string, tabId: string, proposedSql: string) => Promise<boolean>;
@@ -536,7 +548,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     showCommandPalette: false,
     showLeftSidebar: true,
     showBottomPanel: true,
-    showAiPanel: true,
+    showAiPanel: false,
     showSettingsModal: false,
     settingsTab: 'general',
     showAiSettingsModal: false,
@@ -554,6 +566,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     editorWordWrap: readStoredPref<boolean>('dbexplorer.editorWordWrap', false),
     editorMinimap: readStoredPref<boolean>('dbexplorer.editorMinimap', false),
     tablesCollapsedByDefault: readStoredPref<boolean>('dbexplorer.tablesCollapsedByDefault', true),
+    keybindings: loadStoredKeybindings(),
     gridPageSize: readStoredPref<number>('dbexplorer.gridPageSize', 100),
     pendingAiDiff: null,
     pendingAiFixPrompt: null,
@@ -1837,7 +1850,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     setShowLeftSidebar: (open) => set({ showLeftSidebar: open }),
     setShowBottomPanel: (open) => set({ showBottomPanel: open }),
     setShowAiPanel: (open) => set({ showAiPanel: open }),
-    resetLayout: () => set({ showLeftSidebar: true, showBottomPanel: true, showAiPanel: true }),
+    resetLayout: () => set({ showLeftSidebar: true, showBottomPanel: true, showAiPanel: false }),
     openSettingsModal: (tab = 'general') =>
       set({ showSettingsModal: true, settingsTab: tab, showAiSettingsModal: tab === 'ai' }),
     closeSettingsModal: () => set({ showSettingsModal: false, showAiSettingsModal: false }),
@@ -1858,6 +1871,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         writeStoredPref('dbexplorer.tablesCollapsedByDefault', patch.tablesCollapsedByDefault);
       }
       set(patch);
+    },
+    setKeybinding: (actionId, binding) => {
+      const { next } = assignKeybinding(get().keybindings, actionId, binding);
+      saveStoredKeybindings(next);
+      set({ keybindings: next });
+    },
+    resetKeybinding: (actionId) => {
+      const { next } = assignKeybinding(get().keybindings, actionId, DEFAULT_KEYBINDINGS[actionId]);
+      saveStoredKeybindings(next);
+      set({ keybindings: next });
+    },
+    resetAllKeybindings: () => {
+      const next: KeybindingsMap = { ...DEFAULT_KEYBINDINGS };
+      saveStoredKeybindings(next);
+      set({ keybindings: next });
     },
 
     openAiDiffModal: (proposedSql) => {

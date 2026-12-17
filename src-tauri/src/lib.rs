@@ -8,10 +8,11 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use keyring::Entry;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_os = "macos"))]
-use tauri::menu::PredefinedMenuItem;
+#[cfg(target_os = "macos")]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
-use tauri::{Emitter, Manager, State};
+#[cfg(target_os = "macos")]
+use tauri::Emitter;
+use tauri::{Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
@@ -40,6 +41,7 @@ struct UpdaterState {
     enabled: bool,
 }
 
+#[cfg(target_os = "macos")]
 struct ProjectMenuItems<R: tauri::Runtime> {
     new_connection: tauri::menu::MenuItem<R>,
     new_sql: tauri::menu::MenuItem<R>,
@@ -68,23 +70,69 @@ fn open_external_url(url: String, app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_project_menu_items_enabled(
-    enabled: bool,
-    state: State<ProjectMenuItems<tauri::Wry>>,
-) -> Result<(), String> {
-    state
-        .new_connection
-        .set_enabled(enabled)
-        .map_err(|e| e.to_string())?;
-    state
-        .new_sql
-        .set_enabled(enabled)
-        .map_err(|e| e.to_string())?;
-    state
-        .open_sql
-        .set_enabled(enabled)
-        .map_err(|e| e.to_string())?;
+fn open_log_folder_command(app: tauri::AppHandle) -> Result<(), String> {
+    let directory = app.path().app_log_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(directory.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_fullscreen(app: tauri::AppHandle) -> Result<bool, String> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Err("Main window not found.".to_string());
+    };
+    let current = window.is_fullscreen().map_err(|e| e.to_string())?;
+    let next = !current;
+    window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn is_devtools_available() -> bool {
+    cfg!(debug_assertions) && tauri::is_dev()
+}
+
+#[tauri::command]
+fn set_project_menu_items_enabled(enabled: bool, app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(state) = app.try_state::<ProjectMenuItems<tauri::Wry>>() {
+            state
+                .new_connection
+                .set_enabled(enabled)
+                .map_err(|e| e.to_string())?;
+            state
+                .new_sql
+                .set_enabled(enabled)
+                .map_err(|e| e.to_string())?;
+            state
+                .open_sql
+                .set_enabled(enabled)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (enabled, app);
     Ok(())
+}
+
+#[tauri::command]
+fn open_devtools(app: tauri::AppHandle) {
+    #[cfg(debug_assertions)]
+    if tauri::is_dev() {
+        if let Some(window) = app.get_webview_window("main") {
+            window.open_devtools();
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = app;
 }
 
 fn has_valid_updater_config(updater_cfg: Option<&serde_json::Value>) -> bool {
@@ -139,6 +187,7 @@ fn record_desktop_failure(directory: &Path, event: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn open_log_folder(app: &tauri::AppHandle) {
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let directory = app.path().app_log_dir()?;
@@ -155,36 +204,40 @@ fn open_log_folder(app: &tauri::AppHandle) {
     }
 }
 
-fn build_app_menu<R: tauri::Runtime>(
+#[cfg(target_os = "macos")]
+fn build_macos_app_menu<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> tauri::Result<(tauri::menu::Menu<R>, ProjectMenuItems<R>)> {
-    let open_settings = MenuItemBuilder::with_id("open-settings", "Settings…")
-        .accelerator("CmdOrCtrl+,")
-        .build(app)?;
+    let open_settings = MenuItemBuilder::with_id("open-settings", "Settings…").build(app)?;
+    let app_menu = SubmenuBuilder::new(app, "DB Explorer")
+        .about(None)
+        .separator()
+        .item(&open_settings)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
 
     let new_sql = MenuItemBuilder::with_id("file-new", "New SQL File…")
-        .accelerator("CmdOrCtrl+N")
         .enabled(false)
         .build(app)?;
-    let new_scratch = MenuItemBuilder::with_id("file-new-scratch", "New Scratch Console")
-        .accelerator("CmdOrCtrl+Shift+N")
-        .build(app)?;
+    let new_scratch = MenuItemBuilder::with_id("file-new-scratch", "New Scratch Console").build(app)?;
     let open_sql = MenuItemBuilder::with_id("file-open", "Open SQL File…")
-        .accelerator("CmdOrCtrl+O")
         .enabled(false)
         .build(app)?;
-    let save_file = MenuItemBuilder::with_id("file-save", "Save")
-        .accelerator("CmdOrCtrl+S")
-        .build(app)?;
-    let close_tab = MenuItemBuilder::with_id("file-close-tab", "Close Tab")
-        .accelerator("CmdOrCtrl+W")
-        .build(app)?;
+    let save_file = MenuItemBuilder::with_id("file-save", "Save").build(app)?;
+    let close_tab = MenuItemBuilder::with_id("file-close-tab", "Close Tab").build(app)?;
     let manage_projects = MenuItemBuilder::with_id("project-manage", "Manage Projects…").build(app)?;
     let new_connection = MenuItemBuilder::with_id("connection-new", "New Connection…")
         .enabled(false)
         .build(app)?;
 
-    let file_builder = SubmenuBuilder::new(app, "File")
+    let file_menu = SubmenuBuilder::new(app, "File")
         .item(&new_sql)
         .item(&new_scratch)
         .item(&open_sql)
@@ -193,16 +246,8 @@ fn build_app_menu<R: tauri::Runtime>(
         .item(&close_tab)
         .separator()
         .item(&manage_projects)
-        .item(&new_connection);
-
-    #[cfg(not(target_os = "macos"))]
-    let file_builder = file_builder
-        .separator()
-        .item(&open_settings)
-        .separator()
-        .item(&PredefinedMenuItem::quit(app, Some("Exit"))?);
-
-    let file_menu = file_builder.build()?;
+        .item(&new_connection)
+        .build()?;
 
     let edit_menu = SubmenuBuilder::new(app, "Edit")
         .undo()
@@ -214,18 +259,10 @@ fn build_app_menu<R: tauri::Runtime>(
         .select_all()
         .build()?;
 
-    let cmd_palette = MenuItemBuilder::with_id("view-command-palette", "Command Palette…")
-        .accelerator("CmdOrCtrl+K")
-        .build(app)?;
-    let toggle_sidebar = MenuItemBuilder::with_id("view-toggle-sidebar", "Toggle Left Sidebar")
-        .accelerator("CmdOrCtrl+B")
-        .build(app)?;
-    let toggle_results = MenuItemBuilder::with_id("view-toggle-results", "Toggle Results Panel")
-        .accelerator("CmdOrCtrl+J")
-        .build(app)?;
-    let toggle_ai = MenuItemBuilder::with_id("view-toggle-ai", "Toggle AI Assistant")
-        .accelerator("CmdOrCtrl+Shift+I")
-        .build(app)?;
+    let cmd_palette = MenuItemBuilder::with_id("view-command-palette", "Command Palette…").build(app)?;
+    let toggle_sidebar = MenuItemBuilder::with_id("view-toggle-sidebar", "Toggle Left Sidebar").build(app)?;
+    let toggle_results = MenuItemBuilder::with_id("view-toggle-results", "Toggle Results Panel").build(app)?;
+    let toggle_ai = MenuItemBuilder::with_id("view-toggle-ai", "Toggle AI Assistant").build(app)?;
     let reset_layout = MenuItemBuilder::with_id("view-reset-layout", "Reset Layout").build(app)?;
 
     let view_menu = SubmenuBuilder::new(app, "View")
@@ -240,9 +277,7 @@ fn build_app_menu<R: tauri::Runtime>(
         .fullscreen();
     #[cfg(debug_assertions)]
     let view_menu = if tauri::is_dev() {
-        let devtools = MenuItemBuilder::with_id("view-devtools", "Open Developer Tools")
-            .accelerator("F12")
-            .build(app)?;
+        let devtools = MenuItemBuilder::with_id("view-devtools", "Open Developer Tools").build(app)?;
         view_menu.separator().item(&devtools)
     } else {
         view_menu
@@ -251,9 +286,7 @@ fn build_app_menu<R: tauri::Runtime>(
 
     let run_query = MenuItemBuilder::with_id("query-run", "Run Query").build(app)?;
     let cancel_query = MenuItemBuilder::with_id("query-cancel", "Cancel Running Query").build(app)?;
-    let format_sql = MenuItemBuilder::with_id("query-format", "Format SQL")
-        .accelerator("Alt+Shift+F")
-        .build(app)?;
+    let format_sql = MenuItemBuilder::with_id("query-format", "Format SQL").build(app)?;
     let query_menu = SubmenuBuilder::new(app, "Query")
         .item(&run_query)
         .item(&cancel_query)
@@ -261,58 +294,42 @@ fn build_app_menu<R: tauri::Runtime>(
         .item(&format_sql)
         .build()?;
 
-    let mut menu_builder = MenuBuilder::new(app);
-
-    #[cfg(target_os = "macos")]
-    {
-        let app_menu = SubmenuBuilder::new(app, "DB Explorer")
-            .about(None)
-            .separator()
-            .item(&open_settings)
-            .separator()
-            .services()
-            .separator()
-            .hide()
-            .hide_others()
-            .show_all()
-            .separator()
-            .quit()
-            .build()?;
-        menu_builder = menu_builder.item(&app_menu);
-    }
-
-    menu_builder = menu_builder
-        .item(&file_menu)
-        .item(&edit_menu)
-        .item(&view_menu)
-        .item(&query_menu);
-
-    #[cfg(target_os = "macos")]
-    {
-        let window_menu = SubmenuBuilder::new(app, "Window")
-            .minimize()
-            .maximize()
-            .separator()
-            .close_window()
-            .build()?;
-        menu_builder = menu_builder.item(&window_menu);
-    }
-
-    let open_help = MenuItemBuilder::with_id("help-open", "DB Explorer Help…")
-        .accelerator("F1")
+    // Avoid predefined `.close_window()` because muda binds it to Cmd+W on macOS,
+    // which would intercept Cmd+W before the webview can close the active SQL tab.
+    let close_window = MenuItemBuilder::with_id("window-close", "Close Window")
+        .accelerator("CmdOrCtrl+Shift+W")
         .build(app)?;
+    let window_menu = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .maximize()
+        .separator()
+        .item(&close_window)
+        .build()?;
+
+    let open_help = MenuItemBuilder::with_id("help-open", "DB Explorer Help…").build(app)?;
     let check_updates =
         MenuItemBuilder::with_id("help-check-updates", "Check for Updates…").build(app)?;
     let open_logs = MenuItemBuilder::with_id("open-log-folder", "Open Log Folder").build(app)?;
+    let open_releases =
+        MenuItemBuilder::with_id("help-releases", "View Releases on GitHub").build(app)?;
     let help_menu = SubmenuBuilder::new(app, "Help")
         .item(&open_help)
         .item(&check_updates)
         .separator()
         .item(&open_logs)
+        .item(&open_releases)
         .build()?;
-    menu_builder = menu_builder.item(&help_menu);
 
-    let menu = menu_builder.build()?;
+    let menu = MenuBuilder::new(app)
+        .item(&app_menu)
+        .item(&file_menu)
+        .item(&edit_menu)
+        .item(&view_menu)
+        .item(&query_menu)
+        .item(&window_menu)
+        .item(&help_menu)
+        .build()?;
+
     let project_items = ProjectMenuItems {
         new_connection,
         new_sql,
@@ -349,9 +366,12 @@ pub fn run() {
                     record_desktop_failure(directory, event);
                 }
             };
-            let (menu, project_menu_items) = build_app_menu(app.handle())?;
-            app.set_menu(menu)?;
-            app.manage(project_menu_items);
+            #[cfg(target_os = "macos")]
+            {
+                let (menu, project_menu_items) = build_macos_app_menu(app.handle())?;
+                app.set_menu(menu)?;
+                app.manage(project_menu_items);
+            }
 
             let session_token = generate_session_token();
             let vault_master_key = load_or_create_vault_key().map_err(|error| {
@@ -449,23 +469,39 @@ pub fn run() {
             Ok(())
         })
         .on_menu_event(|app, event| {
-            if event.id().as_ref() == "open-log-folder" {
-                open_log_folder(app);
-                return;
-            }
-            #[cfg(debug_assertions)]
-            if tauri::is_dev() && event.id().as_ref() == "view-devtools" {
-                if let Some(window) = app.get_webview_window("main") {
-                    window.open_devtools();
+            #[cfg(target_os = "macos")]
+            {
+                if event.id().as_ref() == "open-log-folder" {
+                    open_log_folder(app);
+                    return;
                 }
-                return;
+                if event.id().as_ref() == "window-close" {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.close();
+                    }
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                if tauri::is_dev() && event.id().as_ref() == "view-devtools" {
+                    if let Some(window) = app.get_webview_window("main") {
+                        window.open_devtools();
+                    }
+                    return;
+                }
+                let _ = app.emit("menu-action", event.id().as_ref());
             }
-            let _ = app.emit("menu-action", event.id().as_ref());
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_connection,
             is_updater_enabled,
             open_external_url,
+            open_log_folder_command,
+            toggle_fullscreen,
+            exit_app,
+            is_devtools_available,
+            open_devtools,
             set_project_menu_items_enabled
         ])
         .build(context)

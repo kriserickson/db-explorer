@@ -18,6 +18,7 @@ import {
 import type * as monacoNs from 'monaco-editor';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
 import { useColorMode } from '../utils/appearance';
+import { formatKeybinding } from '../utils/keybindings';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { getVisibleDatabases, isMultiDatabaseKind } from '../utils/databaseVisibility';
 import { runEditorQuery } from '../utils/runEditorQuery';
@@ -43,8 +44,11 @@ interface SqlEditorPaneProps {
   ref?: Ref<SqlEditorPaneHandle>;
 }
 
+export type EditorEditAction = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll';
+
 export interface SqlEditorPaneHandle {
   runQuery: () => void;
+  triggerEditAction: (action: EditorEditAction) => boolean;
 }
 
 export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPaneProps) {
@@ -128,12 +132,61 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
     setCursorOffset(0);
   }, [activeTab?.tabId]);
 
+  const keybindings = useWorkspaceStore((s) => s.keybindings);
+  const runShortcut = formatKeybinding(keybindings['query-run']);
+  const saveShortcut = formatKeybinding(keybindings['file-save']);
+  const formatShortcut = formatKeybinding(keybindings['query-format']);
+  const quickOpenShortcut = formatKeybinding(keybindings['view-command-palette']);
+
   const runQuery = useCallback(() => {
     const mounted = mountedEditor.current;
     if (mounted) void runEditorQuery(mounted.editor, mounted.tabId);
   }, []);
 
-  useImperativeHandle(ref, () => ({ runQuery }), [runQuery]);
+  const triggerEditAction = useCallback((action: EditorEditAction): boolean => {
+    const mounted = mountedEditor.current;
+    if (!mounted || !mounted.editor.hasTextFocus()) return false;
+    const editor = mounted.editor;
+    if (action === 'undo') {
+      editor.trigger('menu', 'undo', null);
+      return true;
+    }
+    if (action === 'redo') {
+      editor.trigger('menu', 'redo', null);
+      return true;
+    }
+    if (action === 'selectAll') {
+      const model = editor.getModel();
+      if (model) {
+        editor.setSelection(model.getFullModelRange());
+        return true;
+      }
+      return false;
+    }
+    if (action === 'cut') {
+      document.execCommand('cut');
+      return true;
+    }
+    if (action === 'copy') {
+      document.execCommand('copy');
+      return true;
+    }
+    if (action === 'paste') {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+        void navigator.clipboard.readText().then((text) => {
+          if (text) editor.trigger('menu', 'type', { text });
+        }).catch(() => {
+          document.execCommand('paste');
+        });
+      } else {
+        document.execCommand('paste');
+      }
+      return true;
+    }
+    return false;
+  }, []);
+
+  useImperativeHandle(ref, () => ({ runQuery, triggerEditAction }), [runQuery, triggerEditAction]);
 
   const explain = () => {
     if (!activeProjectId || !activeTab || !activeConn) return;
@@ -255,8 +308,8 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
                 }`}
                 title={
                   validSelectedIndices.length > 0
-                    ? `Run ${validSelectedIndices.length} gutter-selected statement(s) (Ctrl+Enter)`
-                    : 'Run SQL (Ctrl+Enter)'
+                    ? `Run ${validSelectedIndices.length} gutter-selected statement(s)${runShortcut ? ` (${runShortcut})` : ''}`
+                    : `Run SQL${runShortcut ? ` (${runShortcut})` : ''}`
                 }
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
@@ -359,7 +412,11 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
               onClick={() => void saveActiveTab('save')}
               disabled={!activeTab}
               className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
-              title={activeTab?.fileId ? 'Save file & snapshot (Ctrl+S)' : 'Save scratch console to project (Ctrl+S)'}
+              title={
+                activeTab?.fileId
+                  ? `Save file & snapshot${saveShortcut ? ` (${saveShortcut})` : ''}`
+                  : `Save scratch console to project${saveShortcut ? ` (${saveShortcut})` : ''}`
+              }
             >
               <Save className="h-3.5 w-3.5" />
               Save{activeTab?.isDirty ? ' *' : ''}
@@ -369,7 +426,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
               onClick={() => formatActiveSql()}
               disabled={!activeTab || !activeTab.content.trim()}
               className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700 hover:text-zinc-100 disabled:opacity-40"
-              title="Format SQL (Shift+Alt+F)"
+              title={`Format SQL${formatShortcut ? ` (${formatShortcut})` : ''}`}
             >
               <AlignLeft className="h-3.5 w-3.5 text-sky-400" />
               Format
@@ -399,11 +456,11 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
             <button
               onClick={() => setShowCommandPalette(true)}
               className="hidden items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 xl:flex"
-              title="Quick Switcher (Ctrl+K)"
+              title={`Quick Switcher${quickOpenShortcut ? ` (${quickOpenShortcut})` : ''}`}
             >
               <Search className="h-3 w-3" />
               <span>Quick Open</span>
-              <kbd className="rounded bg-zinc-800 px-1 text-[10px]">Ctrl+K</kbd>
+              {quickOpenShortcut && <kbd className="rounded bg-zinc-800 px-1 text-[10px]">{quickOpenShortcut}</kbd>}
             </button>
           </div>
         </div>
@@ -497,21 +554,6 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
                 mouseDisposable.dispose();
                 decorations.clear();
                 if (mountedEditor.current?.editor === editor) mountedEditor.current = null;
-              });
-
-              editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
-                void runEditorQuery(editor, tabId);
-              });
-              editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-                void useWorkspaceStore.getState().saveActiveTab('save');
-              });
-              editor.addAction({
-                id: 'dbexplorer.formatSql',
-                label: 'Format SQL',
-                keybindings: [monaco.KeyMod.Alt | monaco.KeyMod.Shift | monaco.KeyCode.KeyF],
-                run: () => {
-                  useWorkspaceStore.getState().formatActiveSql();
-                },
               });
             }}
             options={{
