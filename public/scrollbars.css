@@ -1,0 +1,10 @@
+/* Match the square overlay thumbs in Monaco. */
+::-webkit-scrollbar { width: 14px; height: 12px; }
+::-webkit-scrollbar-button { display: none; }
+::-webkit-scrollbar-corner, ::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(121, 121, 121, .4); }
+::-webkit-scrollbar-thumb:hover { background: rgba(100, 100, 100, .7); }
+::-webkit-scrollbar-thumb:active { background: rgba(160, 160, 160, .8); }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-color: rgba(121, 121, 121, .6) transparent; scrollbar-width: thin; }
+}
