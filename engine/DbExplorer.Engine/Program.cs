@@ -6,6 +6,7 @@ using DbExplorer.Engine.Providers;
 using DbExplorer.Engine.Services;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Data.SqlClient;
 using Serilog;
 
 var isDevMode = args.Contains("--dev") || Environment.GetEnvironmentVariable("DBEXPLORER_DEV") == "1";
@@ -25,7 +26,7 @@ AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
 string? sessionToken = null;
 string? vaultMasterKey = null;
 
-// When launched as a Tauri sidecar, read {"sessionToken","vaultMasterKey"} from stdin
+// When launched as a Tauri sidecar, read the desktop handshake from stdin.
 if (!isDevMode && Console.IsInputRedirected)
 {
     var handshakeLine = await Console.In.ReadLineAsync();
@@ -34,6 +35,16 @@ if (!isDevMode && Console.IsInputRedirected)
         using var doc = JsonDocument.Parse(handshakeLine);
         if (doc.RootElement.TryGetProperty("sessionToken", out var tok)) sessionToken = tok.GetString();
         if (doc.RootElement.TryGetProperty("vaultMasterKey", out var key)) vaultMasterKey = key.GetString();
+        if (OperatingSystem.IsWindows()
+            && doc.RootElement.TryGetProperty("parentWindowHandle", out var handle)
+            && handle.ValueKind == JsonValueKind.Number
+            && handle.TryGetInt64(out var hwnd)
+            && hwnd != 0)
+        {
+            var provider = new ActiveDirectoryAuthenticationProvider();
+            provider.SetParentActivityOrWindowFunc(() => (nint)hwnd);
+            SqlAuthenticationProvider.SetProvider(SqlAuthenticationMethod.ActiveDirectoryInteractive, provider);
+        }
     }
 }
 
@@ -79,6 +90,7 @@ builder.Services.AddSingleton<QueryExecutionService>();
 builder.Services.AddSingleton<DatabaseObjectService>();
 builder.Services.AddSingleton<DatabaseTransferService>();
 builder.Services.AddSingleton<SchemaCompareService>();
+builder.Services.AddSingleton<DataCompareService>();
 builder.Services.AddSingleton<CsvImportService>();
 builder.Services.AddSingleton<DatabaseInsightsService>();
 builder.Services.AddMemoryCache();
@@ -238,6 +250,17 @@ api.MapPost("/projects/{projectId}/connections", async (
     if (connection.ReadOnly) await sessions.CloseConnectionSessionsAsync(projectId, connection.Id);
     return Results.Ok(connection);
 });
+api.MapPost("/projects/{projectId}/connections/{connectionId}/duplicate", (string projectId, string connectionId, ProjectService svc) =>
+{
+    try
+    {
+        return Results.Ok(svc.DuplicateConnection(projectId, connectionId));
+    }
+    catch (KeyNotFoundException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+});
 api.MapDelete("/projects/{projectId}/connections/{connectionId}", (string projectId, string connectionId, ProjectService svc) =>
 {
     svc.DeleteConnection(projectId, connectionId);
@@ -307,6 +330,9 @@ databaseActions.MapPost("/azure/firewall", async (AddAzureFirewallRequest req, A
 
 databaseActions.MapPost("/projects/{projectId}/schema/compare",
     async (string projectId, SchemaCompareRequest request, SchemaCompareService svc, CancellationToken ct) =>
+        Results.Ok(await svc.CompareAsync(projectId, request, ct)));
+databaseActions.MapPost("/projects/{projectId}/data/compare",
+    async (string projectId, DataCompareRequest request, DataCompareService svc, CancellationToken ct) =>
         Results.Ok(await svc.CompareAsync(projectId, request, ct)));
 databaseActions.MapPost("/projects/{projectId}/connections/{connectionId}/csv/preview",
     async (string projectId, string connectionId, CsvImportRequest request, CsvImportService svc, CancellationToken ct) =>

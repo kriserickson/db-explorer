@@ -1,0 +1,81 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "DB Explorer (Desktop Debug, Windows)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/node_modules/@tauri-apps/cli/tauri.js",
+      "args": ["dev", "--no-watch"],
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Publish C# sidecar (Debug)",
+      "console": "internalConsole",
+      "outputCapture": "std",
+      "autoAttachChildProcesses": false,
+      "env": {
+        "DBEXPLORER_VSCODE_DEBUG": "1",
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "--remote-debugging-port=9223",
+        "WEBVIEW2_USER_DATA_FOLDER": "${workspaceFolder}/src-tauri/target/vscode-webview2"
+      },
+      "serverReadyAction": {
+        "pattern": "DB Explorer desktop sidecar ready",
+        "action": "startDebugging",
+        "name": "Attach desktop debuggers"
+      },
+      "cascadeTerminateToConfigurations": ["Desktop C# sidecar", "Desktop JavaScript"]
+    },
+    {
+      "name": "DB Explorer (Browser)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "pnpm dev",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "Desktop C# sidecar",
+      "type": "coreclr",
+      "request": "attach",
+      "processName": "db-explorer-engine.exe",
+      "presentation": {
+        "hidden": true
+      }
+    },
+    {
+      "name": "Desktop JavaScript",
+      "type": "msedge",
+      "request": "attach",
+      "address": "127.0.0.1",
+      "port": 9223,
+      "urlFilter": "http://localhost:5173/*",
+      "webRoot": "${workspaceFolder}",
+      "cascadeTerminateToConfigurations": ["DB Explorer (Desktop Debug, Windows)"],
+      "presentation": {
+        "hidden": true
+      }
+    },
+    {
+      "name": "Debug C# engine (Standalone API)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "Build C# engine",
+      "program": "${workspaceFolder}/engine/DbExplorer.Engine/bin/Debug/net10.0/DbExplorer.Engine.dll",
+      "args": ["--dev"],
+      "cwd": "${workspaceFolder}/engine/DbExplorer.Engine",
+      "console": "internalConsole",
+      "launchSettingsProfile": "",
+      "env": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Attach desktop debuggers",
+      "configurations": ["Desktop C# sidecar", "Desktop JavaScript"],
+      "stopAll": true,
+      "presentation": {
+        "hidden": true
+      }
+    }
+  ]
+}

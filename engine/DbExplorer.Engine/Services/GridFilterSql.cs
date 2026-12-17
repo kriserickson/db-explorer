@@ -1,4 +1,5 @@
 
+using System.Globalization;
 using DbExplorer.Engine.Models;
 using DbExplorer.Engine.Providers;
 
@@ -37,7 +38,7 @@ internal static class GridFilterSql
     }
 
     public static string Apply(string source, IDatabaseProvider provider, List<ResultFilter> filters,
-        List<(string Name, string Value)> parameters)
+        List<(string Name, object Value)> parameters)
     {
         if (filters.Count > 8) throw new ArgumentException("Use at most eight column filters.");
         var clauses = new List<string>();
@@ -55,6 +56,19 @@ internal static class GridFilterSql
             if (filter.Operator is not ("equals" or "contains") || filter.Value is null || filter.Value.Length > 2_048)
                 throw new ArgumentException("Choose a filter operator and a value of at most 2,048 characters.");
 
+            string parameter;
+            do { parameter = provider.ParameterName(parameterIndex++); }
+            while (source.Contains(parameter, StringComparison.OrdinalIgnoreCase));
+
+            if (filter.Operator == "equals" &&
+                string.Equals(filter.ValueType, "number", StringComparison.OrdinalIgnoreCase) &&
+                TryParseNumericFilterValue(filter.Value, provider.Kind, out var numericValue))
+            {
+                clauses.Add($"{identifier} = {parameter}");
+                parameters.Add((parameter, numericValue));
+                continue;
+            }
+
             var cast = provider.Kind switch
             {
                 DatabaseKind.SqlServer => "nvarchar(max)",
@@ -63,9 +77,6 @@ internal static class GridFilterSql
                 _ => "text"
             };
             var expression = $"CAST({identifier} AS {cast})";
-            string parameter;
-            do { parameter = provider.ParameterName(parameterIndex++); }
-            while (source.Contains(parameter, StringComparison.OrdinalIgnoreCase));
             if (filter.Operator == "equals")
             {
                 clauses.Add($"{expression} = {parameter}");
@@ -89,5 +100,28 @@ internal static class GridFilterSql
             }
         }
         return source + " WHERE " + string.Join(" AND ", clauses);
+    }
+
+    private static bool TryParseNumericFilterValue(string raw, DatabaseKind kind, out object value)
+    {
+        if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var int64))
+        {
+            value = int64;
+            return true;
+        }
+        // Microsoft.Data.Sqlite binds decimal parameters as TEXT, which fails numeric equality against REAL columns.
+        if (kind != DatabaseKind.Sqlite &&
+            decimal.TryParse(raw, NumberStyles.Number, CultureInfo.InvariantCulture, out var dec))
+        {
+            value = dec;
+            return true;
+        }
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var dbl) && double.IsFinite(dbl))
+        {
+            value = dbl;
+            return true;
+        }
+        value = raw;
+        return false;
     }
 }

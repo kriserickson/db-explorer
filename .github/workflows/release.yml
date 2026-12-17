@@ -10,21 +10,21 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build:ui
-      - run: dotnet test engine/DbExplorer.slnx --configuration Release
+      - run: dotnet test --solution engine/DbExplorer.slnx --configuration Release
 
   build-tauri:
     needs: verify
@@ -43,18 +43,18 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -268,4 +268,5 @@ jobs:
           releaseName: ${{ github.ref_type == 'tag' && format('DB Explorer {0}', github.ref_name) || 'DB Explorer v__VERSION__' }}
           releaseDraft: true
           tauriScript: ${{ matrix.platform == 'macos-latest' && 'bash scripts/build-macos-release.sh' || 'pnpm tauri' }}
+          retryAttempts: 3
           args: ${{ matrix.tauri_args }} ${{ steps.ci-overlay.outputs.extra_args }}

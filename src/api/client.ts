@@ -13,6 +13,8 @@ import type {
   ConnectionConfig,
   CsvImportPreview,
   CsvImportRequest,
+  DataCompareRequest,
+  DataCompareResponse,
   QueryPlanResponse,
   ResultFilter,
   SandboxDataPreview,
@@ -168,6 +170,11 @@ export const api = {
       method: 'POST', body: JSON.stringify({ source, target }),
     }),
 
+  compareData: (projectId: string, payload: DataCompareRequest) =>
+    request<DataCompareResponse>(`/api/projects/${projectId}/data/compare`, {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+
   previewCsv: (projectId: string, connectionId: string, csv: CsvImportRequest) =>
     request<CsvImportPreview>(`/api/projects/${projectId}/connections/${connectionId}/csv/preview`, {
       method: 'POST', body: JSON.stringify(csv),
@@ -319,6 +326,11 @@ export const api = {
     request<ConnectionConfig>(`/api/projects/${projectId}/connections`, {
       method: 'POST',
       body: JSON.stringify({ connection, password, ...(clearPassword ? { clearPassword: true } : {}) }),
+    }),
+
+  duplicateConnection: (projectId: string, connectionId: string) =>
+    request<ConnectionConfig>(`/api/projects/${projectId}/connections/${connectionId}/duplicate`, {
+      method: 'POST',
     }),
 
   deleteConnection: (projectId: string, connectionId: string) =>

@@ -2,6 +2,7 @@ using DbExplorer.Engine.Models;
 using DbExplorer.Engine.Providers;
 using DbExplorer.Engine.Services;
 using Microsoft.Data.Sqlite;
+using Npgsql;
 
 namespace DbExplorer.Engine.Tests;
 
@@ -113,8 +114,9 @@ public sealed class GridEditEngineTests : IDisposable
         var provider = new SqliteProvider();
         var config = new ConnectionConfig { Id = "c1", Name = "SQLite", Kind = DatabaseKind.Sqlite, FilePath = dbPath };
 
+        var ct = TestContext.Current.CancellationToken;
         await using var conn = provider.CreateConnection(config, null, null, null);
-        await conn.OpenAsync();
+        await conn.OpenAsync(ct);
 
         await using (var setup = conn.CreateCommand())
         {
@@ -124,7 +126,7 @@ public sealed class GridEditEngineTests : IDisposable
                 CREATE TABLE dupes (tag TEXT, label TEXT);
                 INSERT INTO dupes VALUES ('same', 'one'), ('same', 'two');
                 """;
-            await setup.ExecuteNonQueryAsync();
+            await setup.ExecuteNonQueryAsync(ct);
         }
 
         // Atomic UPDATE + INSERT (with NULL) + DELETE
@@ -135,7 +137,7 @@ public sealed class GridEditEngineTests : IDisposable
             Deletes: [new() { ["id"] = 2 }]
         );
 
-        var applyRes = await _engine.ApplyChangesetAsync(conn, provider, cs, dryRun: false, CancellationToken.None);
+        var applyRes = await _engine.ApplyChangesetAsync(conn, provider, cs, dryRun: false, ct);
         Assert.True(applyRes.Applied);
         Assert.Equal(3, applyRes.AffectedRows);
         Assert.Null(applyRes.Error);
@@ -147,14 +149,80 @@ public sealed class GridEditEngineTests : IDisposable
             Inserts: [],
             Deletes: [new() { ["tag"] = "same" }]
         );
-        var unsafeRes = await _engine.ApplyChangesetAsync(conn, provider, unsafeCs, dryRun: false, CancellationToken.None);
+        var unsafeRes = await _engine.ApplyChangesetAsync(conn, provider, unsafeCs, dryRun: false, ct);
         Assert.False(unsafeRes.Applied);
         Assert.Contains("Safety abort", unsafeRes.Error, StringComparison.OrdinalIgnoreCase);
 
         // Confirm rollback preserved both rows in `dupes`
         await using var check = conn.CreateCommand();
         check.CommandText = "SELECT COUNT(*) FROM dupes;";
-        var count = Convert.ToInt64(await check.ExecuteScalarAsync());
+        var count = Convert.ToInt64(await check.ExecuteScalarAsync(ct));
         Assert.Equal(2, count);
+    }
+
+    [Fact]
+    public void BindStatementParameters_SetsNpgsqlDataTypeNameForJsonColumns()
+    {
+        var stmt = new GeneratedStatement(
+            "UPDATE \"public\".\"events\" SET \"payload\" = @p0, \"meta\" = @p1, \"title\" = @p2 WHERE \"id\" = @p3;",
+            new Dictionary<string, object?>
+            {
+                ["@p0"] = "{\"ok\":true}",
+                ["@p1"] = "[1,2]",
+                ["@p2"] = "hello",
+                ["@p3"] = 1
+            });
+
+        var parameterTypes = new Dictionary<string, string>
+        {
+            ["@p0"] = "jsonb",
+            ["@p1"] = "JSON",
+            ["@p2"] = "text"
+        };
+
+        using var cmd = new NpgsqlCommand();
+        GridEditEngine.BindStatementParameters(cmd, stmt, parameterTypes);
+
+        Assert.Equal(4, cmd.Parameters.Count);
+        Assert.Equal("jsonb", cmd.Parameters["@p0"].DataTypeName);
+        Assert.Equal("json", cmd.Parameters["@p1"].DataTypeName);
+        Assert.NotEqual("json", cmd.Parameters["@p2"].DataTypeName);
+        Assert.NotEqual("jsonb", cmd.Parameters["@p2"].DataTypeName);
+    }
+
+    [Fact]
+    public void BuildStatements_PreservesCaseDistinctColumnTypeMetadata()
+    {
+        var provider = new PostgresProvider();
+        var changeset = new GridChangesetRequest(
+            "proj_1", "conn_1", "public", "events", ["id"],
+            Updates:
+            [
+                new GridRowUpdate(
+                    new() { ["id"] = 1 },
+                    new() { ["payload"] = "{\"a\":1}", ["Payload"] = "plain text", ["other"] = "x" }
+                )
+            ],
+            Inserts: [],
+            Deletes: [],
+            ColumnTypes: new Dictionary<string, string>
+            {
+                ["id"] = "int4",
+                ["payload"] = "jsonb",
+                ["Payload"] = "text",
+                ["other"] = "text"
+            }
+        );
+
+        var stmts = _engine.BuildStatements(provider, changeset);
+        Assert.Single(stmts);
+
+        var prepared = _engine.BuildPreparedStatements(provider, changeset);
+        using var cmd = new NpgsqlCommand();
+        GridEditEngine.BindStatementParameters(cmd, prepared[0].Statement, prepared[0].ParameterTypes);
+
+        Assert.Equal("jsonb", cmd.Parameters["@p0"].DataTypeName);
+        Assert.NotEqual("jsonb", cmd.Parameters["@p1"].DataTypeName);
+        Assert.NotEqual("json", cmd.Parameters["@p1"].DataTypeName);
     }
 }

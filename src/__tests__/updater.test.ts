@@ -30,10 +30,16 @@ vi.mock('../utils/nativeDialogs', () => ({
 
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import {
+  GITHUB_RELEASES_URL,
   checkForAppUpdate,
+  checkForUpdates,
   collectUnsavedWork,
+  compareVersions,
+  installNativeUpdate,
   isAppUpdaterAvailable,
   isUpdateOperationInFlight,
+  openExternalUrl,
+  type NativeUpdateDownloadEvent,
 } from '../utils/updater';
 
 function makeTab(overrides: Partial<EditorTab>): EditorTab {
@@ -195,5 +201,162 @@ describe('updater', () => {
     await first;
     expect(isUpdateOperationInFlight()).toBe(false);
     expect(mockRelaunch).toHaveBeenCalledTimes(1);
+  });
+
+  it('compareVersions handles v-prefixes, numeric segments, and prereleases', () => {
+    expect(compareVersions('0.2.0', '0.1.0')).toBeGreaterThan(0);
+    expect(compareVersions('v1.10.0', '1.2.9')).toBeGreaterThan(0);
+    expect(compareVersions('v0.1.0', '0.1.0')).toBe(0);
+    expect(compareVersions('1.0.0', '1.0.0-beta.1')).toBeGreaterThan(0);
+    expect(compareVersions('1.0.0-beta.2', '1.0.0-beta.1')).toBeGreaterThan(0);
+    expect(compareVersions('0.1.0', '0.2.0')).toBeLessThan(0);
+  });
+
+  it('falls back to GitHub Releases when native updater is unavailable', async () => {
+    mockIsTauriRuntime.mockReturnValue(false);
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tag_name: 'v0.3.0',
+        name: 'DB Explorer v0.3.0',
+        body: 'Added Help menu & updater',
+        html_url: 'https://github.com/kriserickson/db-explorer/releases/tag/v0.3.0',
+      }),
+    });
+
+    const result = await checkForUpdates('0.1.0', mockFetch as unknown as typeof fetch);
+    expect(result).toEqual({
+      status: 'update-available',
+      currentVersion: '0.1.0',
+      latestVersion: '0.3.0',
+      releaseName: 'DB Explorer v0.3.0',
+      releaseNotes: 'Added Help menu & updater',
+      releaseUrl: 'https://github.com/kriserickson/db-explorer/releases/tag/v0.3.0',
+      publishedAt: undefined,
+      canAutoUpdate: false,
+    });
+  });
+
+  it('falls back to GitHub Releases when native updater check throws', async () => {
+    mockCheck.mockRejectedValueOnce(new Error('platform not found in latest.json'));
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tag_name: 'v0.1.0',
+        html_url: 'https://github.com/kriserickson/db-explorer/releases/tag/v0.1.0',
+      }),
+    });
+
+    const result = await checkForUpdates('0.1.0', mockFetch as unknown as typeof fetch);
+    expect(result).toEqual({
+      status: 'up-to-date',
+      currentVersion: '0.1.0',
+      latestVersion: '0.1.0',
+      canAutoUpdate: false,
+      releaseUrl: 'https://github.com/kriserickson/db-explorer/releases/tag/v0.1.0',
+      publishedAt: undefined,
+    });
+  });
+
+  it('reports no-releases when GitHub returns 404', async () => {
+    mockIsTauriRuntime.mockReturnValue(false);
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+    });
+
+    const result = await checkForUpdates('0.1.0', mockFetch as unknown as typeof fetch);
+    expect(result).toEqual({
+      status: 'no-releases',
+      currentVersion: '0.1.0',
+      canAutoUpdate: false,
+      releaseUrl: GITHUB_RELEASES_URL,
+    });
+  });
+
+  it('installNativeUpdate uses download() then install(), reports progress, and relaunches', async () => {
+    const progressEvents: { phase: string; percent: number | null }[] = [];
+    const callOrder: string[] = [];
+    const download = vi.fn(async (onEvent?: (e: NativeUpdateDownloadEvent) => void) => {
+      callOrder.push('download');
+      onEvent?.({ event: 'Started', data: { contentLength: 100 } });
+      onEvent?.({ event: 'Progress', data: { chunkLength: 50 } });
+      onEvent?.({ event: 'Finished' });
+    });
+    const install = vi.fn(async () => {
+      callOrder.push('install');
+    });
+    mockRelaunch.mockImplementationOnce(async () => {
+      callOrder.push('relaunch');
+    });
+
+    const outcome = await installNativeUpdate(
+      { version: '0.2.0', body: 'Fixes', download, install },
+      {
+        skipConfirmationWhenClean: true,
+        onProgress: (p) => progressEvents.push({ phase: p.phase, percent: p.percent }),
+      }
+    );
+
+    expect(outcome).toEqual({ status: 'installed' });
+    expect(callOrder).toEqual(['download', 'install', 'relaunch']);
+    expect(progressEvents).toEqual([
+      { phase: 'starting', percent: null },
+      { phase: 'downloading', percent: 0 },
+      { phase: 'downloading', percent: 50 },
+      { phase: 'downloading', percent: 100 },
+      { phase: 'installing', percent: 100 },
+    ]);
+    expect(mockRelaunch).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks install() and relaunch() if new unsaved SQL is written while download() is pending', async () => {
+    let resolveDownload!: () => void;
+    const download = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          resolveDownload = r;
+        })
+    );
+    const install = vi.fn().mockResolvedValue(undefined);
+    const status = vi.fn();
+
+    const pending = installNativeUpdate(
+      { version: '0.2.0', body: 'Fixes', download, install },
+      { skipConfirmationWhenClean: true, setStatus: status }
+    );
+
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+
+    // User closes Help and writes new unsaved SQL while download is in progress
+    useWorkspaceStore.setState({
+      tabs: [
+        makeTab({
+          tabId: 't_during_download',
+          fileId: null,
+          title: 'Scratch During Download',
+          content: 'SELECT 999;',
+          isDirty: true,
+        }),
+      ],
+    });
+
+    resolveDownload();
+    const outcome = await pending;
+
+    expect(outcome.status).toBe('blocked');
+    expect(install).not.toHaveBeenCalled();
+    expect(mockRelaunch).not.toHaveBeenCalled();
+    expect(status).toHaveBeenCalledWith(expect.stringMatching(/blocked.*during download/i));
+  });
+
+  it('openExternalUrl uses Tauri opener command in desktop runtime and rejects non-https URLs', async () => {
+    await expect(openExternalUrl('http://example.com')).rejects.toThrow(/https:\/\//i);
+
+    mockInvoke.mockResolvedValueOnce(undefined);
+    await openExternalUrl(GITHUB_RELEASES_URL);
+    expect(mockInvoke).toHaveBeenCalledWith('open_external_url', { url: GITHUB_RELEASES_URL });
   });
 });

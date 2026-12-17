@@ -179,4 +179,96 @@ public sealed class VaultAndHistoryTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => projects.RegisterExistingProjectFile(proj.Id, hiddenSql));
         Assert.Throws<InvalidOperationException>(() => projects.SaveExternalSqlFile(hiddenSql, "SELECT 1;"));
     }
+
+    [Fact]
+    public void DuplicateConnection_ClonesConfigAndSecretIndependentlyWithUniqueNames()
+    {
+        var vault = new VaultService(null);
+        var db = new AppDatabase(vault, Path.Combine(_tempDir, "appdata"));
+        var projects = new ProjectService(db);
+
+        var projRoot = Path.Combine(_tempDir, "dup-proj");
+        var proj = projects.CreateProject(new CreateProjectRequest("Duplicate Conn Test", projRoot, SeedSample: false));
+
+        var source = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig
+            {
+                Id = "",
+                Name = "Kardevsql01",
+                Kind = DatabaseKind.SqlServer,
+                Environment = ConnectionEnvironment.Development,
+                ReadOnly = true,
+                Host = "kardevsql01",
+                Port = 1433,
+                Database = "InvoiceReview_Test",
+                Username = "sa",
+                SqlServerAuthMode = SqlServerAuthMode.SqlLogin,
+                VisibleDatabases = ["InvoiceReview_Test", "Altiumtest"]
+            },
+            Password: "super-secret-password"
+        ));
+
+        var copy1 = projects.DuplicateConnection(proj.Id, source.Id);
+        Assert.NotEqual(source.Id, copy1.Id);
+        Assert.Equal("Kardevsql01 (Copy)", copy1.Name);
+        Assert.Equal(source.Host, copy1.Host);
+        Assert.Equal(source.Database, copy1.Database);
+        Assert.Equal(source.Environment, copy1.Environment);
+        Assert.Equal(source.ReadOnly, copy1.ReadOnly);
+        Assert.Equal(source.VisibleDatabases, copy1.VisibleDatabases);
+        Assert.NotNull(copy1.SecretRef);
+        Assert.NotEqual(source.SecretRef, copy1.SecretRef);
+        Assert.Equal("super-secret-password", db.GetSecret(copy1.SecretRef));
+
+        // Duplicating again (either source or copy1) produces "(Copy 2)" instead of "(Copy) (Copy)"
+        var copy2 = projects.DuplicateConnection(proj.Id, copy1.Id);
+        Assert.Equal("Kardevsql01 (Copy 2)", copy2.Name);
+        Assert.NotEqual(copy1.SecretRef, copy2.SecretRef);
+        Assert.Equal("super-secret-password", db.GetSecret(copy2.SecretRef));
+
+        // Deleting original must NOT delete the duplicated connection's secret
+        projects.DeleteConnection(proj.Id, source.Id);
+        Assert.Null(db.GetSecret(source.SecretRef));
+        Assert.Equal("super-secret-password", db.GetSecret(copy1.SecretRef));
+        Assert.Equal("super-secret-password", db.GetSecret(copy2.SecretRef));
+    }
+
+    [Fact]
+    public async Task DuplicateConnection_ConcurrentManifestWritesPersistAllDuplicates()
+    {
+        var vault = new VaultService(null);
+        var db = new AppDatabase(vault, Path.Combine(_tempDir, "appdata-concurrent"));
+        var projects = new ProjectService(db);
+
+        var projRoot = Path.Combine(_tempDir, "dup-concurrent-proj");
+        var proj = projects.CreateProject(new CreateProjectRequest("Concurrent Dup Test", projRoot, SeedSample: false));
+        var source = projects.UpsertConnection(proj.Id, new UpsertConnectionRequest(
+            new ConnectionConfig
+            {
+                Id = "",
+                Name = "Primary",
+                Kind = DatabaseKind.Postgres,
+                Host = "db.internal",
+                Database = "app"
+            },
+            Password: "pw"
+        ));
+
+        const int parallelDuplicates = 8;
+        var tasks = Enumerable.Range(0, parallelDuplicates)
+            .Select(_ => Task.Run(() => projects.DuplicateConnection(proj.Id, source.Id)))
+            .ToArray();
+
+        var created = await Task.WhenAll(tasks);
+        var reloaded = projects.GetProject(proj.Id);
+
+        Assert.Equal(parallelDuplicates + 1, reloaded.Connections.Count);
+        var reloadedIds = reloaded.Connections.Select(c => c.Id).ToHashSet();
+        foreach (var dup in created)
+        {
+            Assert.Contains(dup.Id, reloadedIds);
+            Assert.Equal("pw", db.GetSecret(dup.SecretRef));
+        }
+        Assert.Equal(reloaded.Connections.Count, reloaded.Connections.Select(c => c.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
 }

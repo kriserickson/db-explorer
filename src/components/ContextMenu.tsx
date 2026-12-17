@@ -1,5 +1,4 @@
-
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 
 export interface MenuItem {
@@ -16,86 +15,168 @@ export interface MenuAnchor {
   element: HTMLElement;
 }
 
+const menuClass = 'fixed z-[80] max-h-[calc(100vh-8px)] w-56 max-w-[calc(100vw-8px)] overflow-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl';
+
+function enabledButtons(menu: HTMLElement) {
+  return Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+}
+
 export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; items: MenuItem[]; close: () => void }) {
+  const group = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const [submenuLabel, setSubmenuLabel] = useState<string | null>(null);
-  const submenu = items.find((item) => item.label === submenuLabel && item.children);
+  const flyout = useRef<HTMLDivElement>(null);
+  const hoverTimer = useRef<number>(undefined);
+  const flyoutId = useId();
+  const [open, setOpen] = useState<{ anchor: MenuAnchor; label: string; focus: boolean } | null>(null);
+  const active = open?.anchor === anchor ? open : null;
+  const submenu = items.find((item) => item.label === active?.label && item.children);
 
   useLayoutEffect(() => {
-    const element = menu.current!;
-    const place = () => {
-      const { offsetWidth, offsetHeight } = element;
-      element.style.left = `${Math.max(4, Math.min(anchor.x, window.innerWidth - offsetWidth - 4))}px`;
-      element.style.top = `${Math.max(4, Math.min(anchor.y, window.innerHeight - offsetHeight - 4))}px`;
-    };
+    const element = group.current!;
     const dismiss = (event: PointerEvent) => {
       if (!element.contains(event.target as Node)) close();
     };
     document.addEventListener('pointerdown', dismiss);
-    window.addEventListener('resize', place);
-    place();
-    (element.querySelector<HTMLButtonElement>('button[data-label]:not(:disabled)') ??
-      element.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
-    return () => {
-      document.removeEventListener('pointerdown', dismiss);
-      window.removeEventListener('resize', place);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, [close]);
+
+  useLayoutEffect(() => {
+    const element = menu.current!;
+    const place = () => {
+      element.style.left = `${Math.max(4, Math.min(anchor.x, window.innerWidth - element.offsetWidth - 4))}px`;
+      element.style.top = `${Math.max(4, Math.min(anchor.y, window.innerHeight - element.offsetHeight - 4))}px`;
+
+      const child = flyout.current;
+      const trigger = element.querySelector('[aria-expanded="true"]');
+      if (!child || !trigger) return;
+
+      const parent = element.getBoundingClientRect();
+      const rightSpace = window.innerWidth - parent.right - 4;
+      const leftSpace = parent.left - 4;
+      const opensLeft = child.offsetWidth > rightSpace && leftSpace > rightSpace;
+      const left = opensLeft ? parent.left - child.offsetWidth : parent.right;
+      const top = trigger.getBoundingClientRect().top - child.clientTop - 4;
+      child.style.left = `${Math.max(4, Math.min(left, window.innerWidth - child.offsetWidth - 4))}px`;
+      child.style.top = `${Math.max(4, Math.min(top, window.innerHeight - child.offsetHeight - 4))}px`;
+      child.dataset.side = opensLeft ? 'left' : 'right';
     };
-  }, [anchor, close, submenu?.label]);
+    place();
+    window.addEventListener('resize', place);
+    element.addEventListener('scroll', place);
+    return () => {
+      window.removeEventListener('resize', place);
+      element.removeEventListener('scroll', place);
+    };
+  }, [anchor, submenu?.label]);
+
+  useLayoutEffect(() => {
+    enabledButtons(menu.current!)[0]?.focus({ preventScroll: true });
+    return () => window.clearTimeout(hoverTimer.current);
+  }, [anchor]);
+
+  useLayoutEffect(() => {
+    if (active?.focus && flyout.current) enabledButtons(flyout.current)[0]?.focus();
+  }, [active]);
 
   const dismissToAnchor = () => {
     close();
     anchor.element.focus({ preventScroll: true });
   };
 
+  const closeSubmenu = () => {
+    window.clearTimeout(hoverTimer.current);
+    if (flyout.current?.contains(document.activeElement)) {
+      menu.current?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')?.focus({ preventScroll: true });
+    }
+    setOpen(null);
+  };
+
+  const scheduleSubmenuClose = () => {
+    if (!submenu) return;
+    window.clearTimeout(hoverTimer.current);
+    // Give the pointer time to cross to a submenu item on a diagonal.
+    hoverTimer.current = window.setTimeout(closeSubmenu, 180);
+  };
+
+  const openSubmenu = (label: string, focus: boolean) => {
+    window.clearTimeout(hoverTimer.current);
+    setOpen((current) => !focus && current?.anchor === anchor && current.label === label
+      ? current : { anchor, label, focus });
+  };
+
+  const navigate = (event: KeyboardEvent<HTMLDivElement>, inSubmenu: boolean) => {
+    if (event.key === 'Tab' || (event.key === 'Escape' && !inSubmenu)) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissToAnchor();
+    } else if (inSubmenu && (event.key === 'Escape' || event.key === 'ArrowLeft')) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSubmenu();
+    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      if (!inSubmenu) closeSubmenu();
+      const buttons = enabledButtons(event.currentTarget);
+      const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+        : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+      buttons[next]?.focus();
+    }
+  };
+
+  const renderItem = (item: MenuItem, inSubmenu = false) => {
+    const hasSubmenu = !inSubmenu && Boolean(item.children);
+    const expanded = hasSubmenu && submenu?.label === item.label;
+    return (
+      <button key={item.label} role="menuitem" type="button"
+        aria-haspopup={hasSubmenu ? 'menu' : undefined}
+        aria-expanded={hasSubmenu ? expanded : undefined}
+        aria-controls={expanded ? flyoutId : undefined}
+        disabled={Boolean(item.disabledReason)} title={item.disabledReason}
+        onPointerEnter={!inSubmenu ? (event) => {
+          if (event.pointerType === 'touch') return;
+          if (hasSubmenu && !item.disabledReason) openSubmenu(item.label, false);
+          else scheduleSubmenuClose();
+        } : undefined}
+        onKeyDown={hasSubmenu ? (event) => {
+          if (event.key !== 'ArrowRight') return;
+          event.preventDefault();
+          openSubmenu(item.label, true);
+        } : undefined}
+        onClick={() => {
+          if (hasSubmenu) openSubmenu(item.label, true);
+          else {
+            dismissToAnchor();
+            item.action?.();
+          }
+        }}
+        className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-xs outline-none disabled:opacity-45 ${
+          item.destructive ? 'text-red-400 enabled:hover:bg-red-600 enabled:hover:text-white focus-visible:bg-red-600 focus-visible:text-white'
+            : 'text-zinc-200 enabled:hover:bg-sky-600 enabled:hover:text-white focus-visible:bg-sky-600 focus-visible:text-white aria-expanded:bg-sky-600 aria-expanded:text-white'
+        }`}>
+        <span>{item.label}</span>
+        {hasSubmenu && <span aria-hidden="true">›</span>}
+      </button>
+    );
+  };
+
   return createPortal(
-    <div ref={menu} role="menu" aria-label={submenu?.label ?? 'Context menu'}
-      className="fixed z-[80] max-h-[calc(100vh-8px)] w-56 overflow-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl"
-      onContextMenu={(event) => event.preventDefault()}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' || event.key === 'Tab') {
-          event.preventDefault();
-          event.stopPropagation();
-          dismissToAnchor();
-        } else if (event.key === 'ArrowLeft' && submenu) {
-          event.preventDefault();
-          setSubmenuLabel(null);
-        } else if (event.key === 'ArrowRight') {
-          const active = document.activeElement;
-          const entry = items.find((item) => item.label === active?.getAttribute('data-label'));
-          if (entry?.children) setSubmenuLabel(entry.label);
-        } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
-          event.preventDefault();
-          const buttons = Array.from(menu.current!.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
-          const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
-          const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
-            : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
-          buttons[next]?.focus();
-        }
+    <div ref={group} onContextMenu={(event) => event.preventDefault()}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== 'touch' && !flyout.current?.contains(document.activeElement)) scheduleSubmenuClose();
       }}>
+      <div ref={menu} role="menu" aria-label="Context menu" className={menuClass}
+        onKeyDown={(event) => navigate(event, false)}>
+        {items.map((item) => renderItem(item))}
+      </div>
       {submenu && (
-        <button role="menuitem" type="button" onClick={() => setSubmenuLabel(null)}
-          className="w-full border-b border-zinc-800 px-3 py-1.5 text-left text-xs text-zinc-400 hover:bg-zinc-800">
-          ‹ {submenu.label}
-        </button>
+        <div key={submenu.label} ref={flyout} id={flyoutId} role="menu" aria-label={submenu.label}
+          className={`${menuClass} context-menu-flyout`}
+          onPointerEnter={() => window.clearTimeout(hoverTimer.current)}
+          onKeyDown={(event) => navigate(event, true)}>
+          {submenu.children?.map((item) => renderItem(item, true))}
+        </div>
       )}
-      {(submenu?.children ?? items).map((item) => (
-        <button key={item.label} role="menuitem" type="button" data-label={item.label} aria-haspopup={item.children ? 'menu' : undefined}
-          disabled={Boolean(item.disabledReason)} title={item.disabledReason}
-          onClick={() => {
-            if (item.children) setSubmenuLabel(item.label);
-            else {
-              dismissToAnchor();
-              item.action?.();
-            }
-          }}
-          className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-xs outline-none disabled:opacity-45 ${
-            item.destructive ? 'text-red-400 enabled:hover:bg-red-600 enabled:hover:text-white focus-visible:bg-red-600 focus-visible:text-white'
-              : 'text-zinc-200 enabled:hover:bg-sky-600 enabled:hover:text-white focus-visible:bg-sky-600 focus-visible:text-white'
-          }`}>
-          <span>{item.label}</span>
-          {item.children && <span aria-hidden="true">›</span>}
-        </button>
-      ))}
     </div>,
     document.body,
   );

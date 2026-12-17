@@ -130,6 +130,50 @@ export interface SchemaComparison {
   hasExecutableSql: boolean;
 }
 
+export interface DataTableEndpoint {
+  connectionId: string;
+  database: string | null;
+  schema: string;
+  table: string;
+}
+
+export interface DataCompareRequest {
+  source: DataTableEndpoint;
+  target: DataTableEndpoint;
+  keyColumns?: string[] | null;
+  compareColumns?: string[] | null;
+  maxRows?: number;
+}
+
+export interface DataRowDiff {
+  kind: 'missing-in-target' | 'only-in-target' | 'different' | 'inconclusive';
+  keyValues: Record<string, unknown>;
+  sourceValues?: Record<string, unknown> | null;
+  targetValues?: Record<string, unknown> | null;
+  changedColumns: string[];
+}
+
+export interface DataCompareResponse {
+  keyColumns: string[];
+  comparedColumns: string[];
+  sourceOnlyColumns: string[];
+  targetOnlyColumns: string[];
+  sourceRowCount: number;
+  targetRowCount: number;
+  matchingRowCount: number;
+  missingInTargetCount: number;
+  onlyInTargetCount: number;
+  differentRowCount: number;
+  inconclusiveRowCount: number;
+  duplicateSourceKeys: number;
+  duplicateTargetKeys: number;
+  sourceTruncated: boolean;
+  targetTruncated: boolean;
+  differences: DataRowDiff[];
+  syncSql: string;
+  hasExecutableSql: boolean;
+}
+
 export interface CsvMapping {
   sourceIndex: number;
   targetColumn: string;
@@ -220,6 +264,7 @@ export interface ResultFilter {
   column: string;
   operator: 'equals' | 'contains' | 'is-null' | 'is-not-null';
   value?: string;
+  valueType?: 'number' | 'text';
 }
 
 export interface PlanNode {
@@ -323,6 +368,7 @@ export interface GridChangesetRequest {
   deletes: Record<string, unknown>[];
   database?: string | null;
   sessionId?: string | null;
+  columnTypes?: Record<string, string>;
 }
 
 export interface GeneratedStatement {
