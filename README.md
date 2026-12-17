@@ -15,7 +15,7 @@ On first launch, DB Explorer creates **Sample Store (SQLite)**. You can try thes
 1. Choose **Sample Store (SQLite)** in the project picker. Under **SQL Files**, open **Active Customers (Editable)** and choose **Run**.
 2. Double-click a customer name, change it and press Enter. Choose **Preview SQL** to see which row would change. Close the preview and choose **Discard** to leave the database untouched.
 3. Open **Revenue by Customer** and run it. Each row summarizes multiple orders, so the grid cannot map an edit to a single order.
-4. On the **Active Customers (Editable)** file row, click the History icon that appears when you hover or focus the row, or use the editor toolbar’s **History** button. Compare the saved versions to see when the active-customer filter was added.
+4. On the **Active Customers (Editable)** file row, click the History icon that appears when you hover or focus the row, or use the editor toolbar's **History** button. Compare the saved versions to see when the active-customer filter was added.
 
 To try a query of your own, open a scratch console, select **Sample Store (Local SQLite)** and run this report. Each row counts active customers in one tier.
 
