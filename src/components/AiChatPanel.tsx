@@ -6,7 +6,6 @@ import {
   GitCompare,
   Play,
   Send,
-  Settings,
   Shield,
   Sparkles,
   Square,
@@ -140,7 +139,6 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
     aiEndpointScopeKey,
     pendingAiFixPrompt,
     setAiExposureMode,
-    openSettingsModal,
     openAiDiffModal,
     applyAiSqlToTab,
     openScratchTab,
@@ -366,13 +364,6 @@ export function AiChatPanel({ width }: AiChatPanelProps) {
             <Sparkles className="h-4 w-4 text-sky-400" />
             DB-Aware AI Assistant
           </div>
-          <button
-            onClick={() => openSettingsModal('ai')}
-            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            title="Open AI Assistant settings (Ctrl+,)"
-          >
-            <Settings className="h-3.5 w-3.5" />
-          </button>
         </div>
 
         <label className="mb-1 flex items-center gap-1 text-[10px] tracking-wider text-zinc-400 uppercase">

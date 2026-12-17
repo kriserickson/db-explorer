@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Database, FileCode2, FolderOpen, FolderPlus, HelpCircle, KeyRound, Plus, RefreshCw, Search, Settings, Table2, Terminal } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { formatKeybinding, type KeybindingActionId } from '../utils/keybindings';
 import { buildPreviewTableSql } from '../utils/sqlFormatting';
 
 interface PaletteItem {
@@ -31,6 +32,7 @@ export function CommandPalette() {
     openHelpModal,
     setShowProjectModal,
     setShowSshModal,
+    keybindings,
   } = useWorkspaceStore();
 
   const [query, setQuery] = useState('');
@@ -92,11 +94,16 @@ export function CommandPalette() {
       }
     }
 
+    const fmt = (id: KeybindingActionId) => {
+      const s = formatKeybinding(keybindings[id]);
+      return s ? ` (${s})` : '';
+    };
+
     list.push({
       id: 'act:format-sql',
       group: 'Actions',
       label: 'Format SQL',
-      subtitle: 'Cleanly format the active SQL editor query (Shift+Alt+F)',
+      subtitle: `Cleanly format the active SQL editor query${fmt('query-format')}`,
       icon: 'action',
       run: () => formatActiveSql(),
     });
@@ -105,7 +112,7 @@ export function CommandPalette() {
       id: 'act:console',
       group: 'Actions',
       label: 'New Scratch SQL Console',
-      subtitle: 'Open a new untitled query tab',
+      subtitle: `Open a new untitled query tab${fmt('file-new-scratch')}`,
       icon: 'console',
       run: () => openScratchTab(),
     });
@@ -116,7 +123,7 @@ export function CommandPalette() {
           id: 'act:new-file',
           group: 'Actions',
           label: 'New Named SQL File…',
-          subtitle: 'Create a tracked .sql file in the current project (Ctrl+N)',
+          subtitle: `Create a tracked .sql file in the current project${fmt('file-new')}`,
           icon: 'action',
           run: () => void promptNewSqlFile(),
         },
@@ -124,7 +131,7 @@ export function CommandPalette() {
           id: 'act:open-file',
           group: 'Actions',
           label: 'Open SQL File from Disk…',
-          subtitle: 'Open any .sql file (prompts to import if outside current project) (Ctrl+O)',
+          subtitle: `Open any .sql file (prompts to import if outside current project)${fmt('file-open')}`,
           icon: 'open',
           run: () => void openSqlFileFromDisk(),
         },
@@ -152,9 +159,17 @@ export function CommandPalette() {
         id: 'act:settings',
         group: 'Actions',
         label: 'Settings…',
-        subtitle: 'General workspace, editor, and AI provider settings (Ctrl+,)',
+        subtitle: `General workspace, editor, keybindings, and AI provider settings${fmt('open-settings')}`,
         icon: 'settings',
         run: () => openSettingsModal('general'),
+      },
+      {
+        id: 'act:keybindings',
+        group: 'Actions',
+        label: 'Keyboard Shortcuts…',
+        subtitle: 'Customize all keyboard bindings in Settings',
+        icon: 'settings',
+        run: () => openSettingsModal('keybindings'),
       },
       {
         id: 'act:ai-settings',
@@ -168,7 +183,7 @@ export function CommandPalette() {
         id: 'act:project',
         group: 'Actions',
         label: 'Manage / Create Projects…',
-        subtitle: 'Open or create a local SQL project folder',
+        subtitle: `Open or create a local SQL project folder${fmt('project-manage')}`,
         icon: 'project',
         run: () => setShowProjectModal(true),
       },
@@ -176,7 +191,7 @@ export function CommandPalette() {
         id: 'act:help',
         group: 'Actions',
         label: 'DB Explorer Help…',
-        subtitle: 'Quick help instructions, shortcuts, and updates (F1)',
+        subtitle: `Quick help instructions, shortcuts, and updates${fmt('help-open')}`,
         icon: 'help',
         run: () => openHelpModal(false),
       },
@@ -211,6 +226,7 @@ export function CommandPalette() {
     openHelpModal,
     setShowProjectModal,
     setShowSshModal,
+    keybindings,
   ]);
 
   useEffect(() => {

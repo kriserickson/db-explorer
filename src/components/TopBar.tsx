@@ -1,19 +1,36 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlignLeft,
+  Check,
+  Clipboard,
+  Copy,
   Database,
   ExternalLink,
   FileCode2,
   FolderOpen,
   FolderPlus,
   HelpCircle,
+  LogOut,
+  Maximize,
+  Play,
   Plus,
+  Redo2,
   RefreshCw,
+  RotateCcw,
   Save,
+  Scissors,
   Search,
   Settings,
+  Square,
   Terminal,
+  TextSelect,
+  Undo2,
+  Wrench,
+  X,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { formatKeybinding, isMacPlatform, type KeybindingActionId } from '../utils/keybindings';
+import { isTauriRuntime } from '../utils/nativeDialogs';
 import { GITHUB_RELEASES_URL, openExternalUrl } from '../utils/updater';
 
 function LayoutSplitIcon({ active }: { active: boolean }) {
@@ -65,56 +82,57 @@ function PanelRightIcon({ active }: { active: boolean }) {
   );
 }
 
+type MenuId = 'file' | 'edit' | 'view' | 'query' | 'help';
+
 interface TopBarProps {
   onResetSizes?: () => void;
+  onMenuAction: (actionId: string) => void;
+  devtoolsAvailable?: boolean;
 }
 
-export function TopBar({ onResetSizes }: TopBarProps) {
+export function TopBar({ onResetSizes, onMenuAction, devtoolsAvailable = false }: TopBarProps) {
   const {
     projects,
     activeProjectId,
+    tabs,
     activeTabId,
     showLeftSidebar,
     showBottomPanel,
     showAiPanel,
+    keybindings,
     setShowLeftSidebar,
     setShowBottomPanel,
     setShowAiPanel,
     resetLayout,
     openSettingsModal,
-    openHelpModal,
     setShowCommandPalette,
-    promptNewSqlFile,
-    openScratchTab,
-    openSqlFileFromDisk,
-    saveActiveTab,
-    setShowProjectModal,
-    openConnectionModal,
     setStatusMessage,
   } = useWorkspaceStore();
 
-  const [fileMenuOpen, setFileMenuOpen] = useState(false);
-  const [helpMenuOpen, setHelpMenuOpen] = useState(false);
-  const fileMenuRef = useRef<HTMLDivElement>(null);
-  const helpMenuRef = useRef<HTMLDivElement>(null);
+  const [openMenu, setOpenMenu] = useState<MenuId | null>(null);
+  const menuBarRef = useRef<HTMLDivElement>(null);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
-  const allPanelsOpen = showLeftSidebar && showBottomPanel && showAiPanel;
+  const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+  const allPanelsOpen = showLeftSidebar && showBottomPanel;
+  const isDesktop = isTauriRuntime();
+  const isMac = isMacPlatform();
+  // On macOS desktop, the OS top menu bar holds File/Edit/View/Query/Help;
+  // on Windows/Linux (and browser dev mode), show them in-app instead of a double menu bar.
+  const showInAppMenus = !(isDesktop && isMac);
+
+  const kbd = (id: KeybindingActionId) => formatKeybinding(keybindings[id], isMac);
 
   useEffect(() => {
-    if (!fileMenuOpen && !helpMenuOpen) return;
+    if (!openMenu) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (fileMenuOpen && !fileMenuRef.current?.contains(e.target as Node)) {
-        setFileMenuOpen(false);
-      }
-      if (helpMenuOpen && !helpMenuRef.current?.contains(e.target as Node)) {
-        setHelpMenuOpen(false);
+      if (!menuBarRef.current?.contains(e.target as Node)) {
+        setOpenMenu(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setFileMenuOpen(false);
-        setHelpMenuOpen(false);
+        setOpenMenu(null);
       }
     };
     window.addEventListener('mousedown', onMouseDown);
@@ -123,11 +141,15 @@ export function TopBar({ onResetSizes }: TopBarProps) {
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [fileMenuOpen, helpMenuOpen]);
+  }, [openMenu]);
+
+  const runAction = (actionId: string) => {
+    setOpenMenu(null);
+    onMenuAction(actionId);
+  };
 
   const handleToggleLayoutPreset = () => {
     if (allPanelsOpen) {
-      // Compact focus layout: hide sidebars, keep editor + results
       setShowLeftSidebar(false);
       setShowAiPanel(false);
       setShowBottomPanel(true);
@@ -137,225 +159,577 @@ export function TopBar({ onResetSizes }: TopBarProps) {
     }
   };
 
+  const menuButtonClass = (id: MenuId) =>
+    `rounded px-2 py-1 text-[11px] transition-colors ${
+      openMenu === id
+        ? 'bg-zinc-800 text-zinc-100'
+        : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-100'
+    }`;
+
+  const itemClass =
+    'flex w-full items-center justify-between gap-4 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent';
+
+  const quickOpenKbd = kbd('view-command-palette');
+  const settingsKbd = kbd('open-settings');
+  const sidebarKbd = kbd('view-toggle-sidebar');
+  const resultsKbd = kbd('view-toggle-results');
+  const aiKbd = kbd('view-toggle-ai');
+
   return (
     <header className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-2.5 text-xs select-none">
-      {/* Left: Brand + Quick File Menu */}
-      <div className="flex items-center gap-1.5">
-        <div className="flex items-center gap-1.5 pr-1 text-zinc-200">
+      {/* Left: Brand + Unified Menu Bar */}
+      <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5 pr-1.5 text-zinc-200">
           <Database className="h-3.5 w-3.5 text-sky-400" />
           <span className="font-semibold tracking-tight">DB Explorer</span>
         </div>
 
-        <div ref={fileMenuRef} className="relative">
-          <button
-            type="button"
-            onClick={() => setFileMenuOpen((v) => !v)}
-            className={`rounded px-2 py-1 text-[11px] transition-colors ${
-              fileMenuOpen
-                ? 'bg-zinc-800 text-zinc-100'
-                : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-100'
-            }`}
-          >
-            File
-          </button>
-
-          {fileMenuOpen && (
-            <div className="absolute left-0 top-full z-[150] mt-1 w-60 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl">
-              <button
-                type="button"
-                disabled={!activeProject}
-                onClick={() => {
-                  setFileMenuOpen(false);
-                  void promptNewSqlFile();
-                }}
-                title={activeProject ? undefined : 'Create or select a project first'}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
-              >
-                <span className="flex items-center gap-2">
-                  <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
-                  New SQL File…
-                </span>
-                <kbd className="text-[10px] text-zinc-500">Ctrl+N</kbd>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setFileMenuOpen(false);
-                  openScratchTab();
-                }}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                <span className="flex items-center gap-2">
-                  <Terminal className="h-3.5 w-3.5 text-amber-400" />
-                  New Scratch Console
-                </span>
-                <kbd className="text-[10px] text-zinc-500">Ctrl+Shift+N</kbd>
-              </button>
-              <button
-                type="button"
-                disabled={!activeProject}
-                onClick={() => {
-                  setFileMenuOpen(false);
-                  void openSqlFileFromDisk();
-                }}
-                title={activeProject ? undefined : 'Create or select a project first'}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
-              >
-                <span className="flex items-center gap-2">
-                  <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
-                  Open SQL File…
-                </span>
-                <kbd className="text-[10px] text-zinc-500">Ctrl+O</kbd>
-              </button>
-              <div className="my-1 border-t border-zinc-800" />
-              <button
-                type="button"
-                disabled={!activeTabId}
-                onClick={() => {
-                  setFileMenuOpen(false);
-                  void saveActiveTab('save');
-                }}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
-              >
-                <span className="flex items-center gap-2">
-                  <Save className="h-3.5 w-3.5 text-zinc-400" />
-                  Save
-                </span>
-                <kbd className="text-[10px] text-zinc-500">Ctrl+S</kbd>
-              </button>
-              <div className="my-1 border-t border-zinc-800" />
-              <button
-                type="button"
-                onClick={() => {
-                  setFileMenuOpen(false);
-                  setShowProjectModal(true);
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                <FolderPlus className="h-3.5 w-3.5 text-sky-400" />
-                Manage Projects…
-              </button>
-              <button
-                type="button"
-                disabled={!activeProject}
-                onClick={() => {
-                  setFileMenuOpen(false);
-                  openConnectionModal(null);
-                }}
-                title={activeProject ? undefined : 'Create or select a project first'}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
-              >
-                <Plus className="h-3.5 w-3.5 text-emerald-400" />
-                New Connection…
-              </button>
-              <div className="my-1 border-t border-zinc-800" />
-              <button
-                type="button"
-                onClick={() => {
-                  setFileMenuOpen(false);
-                  openSettingsModal('general');
-                }}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                <span className="flex items-center gap-2">
-                  <Settings className="h-3.5 w-3.5 text-zinc-400" />
-                  Settings…
-                </span>
-                <kbd className="text-[10px] text-zinc-500">Ctrl+,</kbd>
-              </button>
-            </div>
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => openSettingsModal('general')}
-          className="rounded px-2 py-1 text-[11px] text-zinc-400 transition-colors hover:bg-zinc-800/70 hover:text-zinc-100"
-          title="Open Settings (Ctrl+,)"
-        >
-          Settings
-        </button>
-
-        <div ref={helpMenuRef} className="relative">
-          <button
-            type="button"
-            onClick={() => {
-              setFileMenuOpen(false);
-              setHelpMenuOpen((v) => !v);
-            }}
-            className={`rounded px-2 py-1 text-[11px] transition-colors ${
-              helpMenuOpen
-                ? 'bg-zinc-800 text-zinc-100'
-                : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-100'
-            }`}
-            aria-haspopup="menu"
-            aria-expanded={helpMenuOpen}
-          >
-            Help
-          </button>
-
-          {helpMenuOpen && (
-            <div
-              role="menu"
-              className="absolute left-0 top-full z-[150] mt-1 w-60 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
+        {showInAppMenus && (
+        <nav ref={menuBarRef} className="flex items-center gap-0.5" aria-label="Main menu">
+          {/* File Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setOpenMenu((m) => (m === 'file' ? null : 'file'))}
+              onMouseEnter={() => { if (openMenu) setOpenMenu('file'); }}
+              className={menuButtonClass('file')}
+              aria-haspopup="menu"
+              aria-expanded={openMenu === 'file'}
             >
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setHelpMenuOpen(false);
-                  openHelpModal(false);
-                }}
-                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+              File
+            </button>
+            {openMenu === 'file' && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full z-[150] mt-1 w-64 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
               >
-                <span className="flex items-center gap-2">
-                  <HelpCircle className="h-3.5 w-3.5 text-sky-400" />
-                  DB Explorer Help…
-                </span>
-                <kbd className="text-[10px] text-zinc-500">F1</kbd>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setHelpMenuOpen(false);
-                  openHelpModal(true);
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeProject}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('file-new')}
+                  title={activeProject ? undefined : 'Create or select a project first'}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+                    New SQL File…
+                  </span>
+                  {kbd('file-new') && <kbd className="text-[10px] text-zinc-500">{kbd('file-new')}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('file-new-scratch')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Terminal className="h-3.5 w-3.5 text-amber-400" />
+                    New Scratch Console
+                  </span>
+                  {kbd('file-new-scratch') && <kbd className="text-[10px] text-zinc-500">{kbd('file-new-scratch')}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeProject}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('file-open')}
+                  title={activeProject ? undefined : 'Create or select a project first'}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
+                    Open SQL File…
+                  </span>
+                  {kbd('file-open') && <kbd className="text-[10px] text-zinc-500">{kbd('file-open')}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeTabId}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('file-save')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Save className="h-3.5 w-3.5 text-zinc-400" />
+                    Save
+                  </span>
+                  {kbd('file-save') && <kbd className="text-[10px] text-zinc-500">{kbd('file-save')}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeTabId}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('file-close-tab')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <X className="h-3.5 w-3.5 text-zinc-400" />
+                    Close Tab
+                  </span>
+                  {kbd('file-close-tab') && <kbd className="text-[10px] text-zinc-500">{kbd('file-close-tab')}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('project-manage')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <FolderPlus className="h-3.5 w-3.5 text-sky-400" />
+                    Manage Projects…
+                  </span>
+                  {kbd('project-manage') && <kbd className="text-[10px] text-zinc-500">{kbd('project-manage')}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeProject}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('connection-new')}
+                  title={activeProject ? undefined : 'Create or select a project first'}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Plus className="h-3.5 w-3.5 text-emerald-400" />
+                    New Connection…
+                  </span>
+                  {kbd('connection-new') && <kbd className="text-[10px] text-zinc-500">{kbd('connection-new')}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('open-settings')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Settings className="h-3.5 w-3.5 text-zinc-400" />
+                    Settings…
+                  </span>
+                  {settingsKbd && <kbd className="text-[10px] text-zinc-500">{settingsKbd}</kbd>}
+                </button>
+                {isDesktop && (
+                  <>
+                    <div className="my-1 border-t border-zinc-800" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => runAction('app-exit')}
+                      className={itemClass}
+                    >
+                      <span className="flex items-center gap-2">
+                        <LogOut className="h-3.5 w-3.5 text-zinc-400" />
+                        Exit
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Edit Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setOpenMenu((m) => (m === 'edit' ? null : 'edit'))}
+              onMouseEnter={() => { if (openMenu) setOpenMenu('edit'); }}
+              className={menuButtonClass('edit')}
+              aria-haspopup="menu"
+              aria-expanded={openMenu === 'edit'}
+            >
+              Edit
+            </button>
+            {openMenu === 'edit' && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full z-[150] mt-1 w-56 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
               >
-                <RefreshCw className="h-3.5 w-3.5 text-emerald-400" />
-                Check for Updates…
-              </button>
-              <div className="my-1 border-t border-zinc-800" />
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setHelpMenuOpen(false);
-                  void openExternalUrl(GITHUB_RELEASES_URL).catch((err) => {
-                    const msg = err instanceof Error ? err.message : String(err);
-                    setStatusMessage(`Could not open releases page: ${msg}`);
-                  });
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('edit-undo')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Undo2 className="h-3.5 w-3.5 text-zinc-400" />
+                    Undo
+                  </span>
+                  <kbd className="text-[10px] text-zinc-500">{isMac ? '⌘Z' : 'Ctrl+Z'}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('edit-redo')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Redo2 className="h-3.5 w-3.5 text-zinc-400" />
+                    Redo
+                  </span>
+                  <kbd className="text-[10px] text-zinc-500">{isMac ? '⌘⇧Z' : 'Ctrl+Y'}</kbd>
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('edit-cut')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Scissors className="h-3.5 w-3.5 text-zinc-400" />
+                    Cut
+                  </span>
+                  <kbd className="text-[10px] text-zinc-500">{isMac ? '⌘X' : 'Ctrl+X'}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('edit-copy')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Copy className="h-3.5 w-3.5 text-zinc-400" />
+                    Copy
+                  </span>
+                  <kbd className="text-[10px] text-zinc-500">{isMac ? '⌘C' : 'Ctrl+C'}</kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('edit-paste')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Clipboard className="h-3.5 w-3.5 text-zinc-400" />
+                    Paste
+                  </span>
+                  <kbd className="text-[10px] text-zinc-500">{isMac ? '⌘V' : 'Ctrl+V'}</kbd>
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('edit-select-all')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <TextSelect className="h-3.5 w-3.5 text-zinc-400" />
+                    Select All
+                  </span>
+                  <kbd className="text-[10px] text-zinc-500">{isMac ? '⌘A' : 'Ctrl+A'}</kbd>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* View Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setOpenMenu((m) => (m === 'view' ? null : 'view'))}
+              onMouseEnter={() => { if (openMenu) setOpenMenu('view'); }}
+              className={menuButtonClass('view')}
+              aria-haspopup="menu"
+              aria-expanded={openMenu === 'view'}
+            >
+              View
+            </button>
+            {openMenu === 'view' && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full z-[150] mt-1 w-64 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
               >
-                <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
-                View Releases on GitHub
-              </button>
-            </div>
-          )}
-        </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('view-command-palette')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Search className="h-3.5 w-3.5 text-sky-400" />
+                    Command Palette…
+                  </span>
+                  {quickOpenKbd && <kbd className="text-[10px] text-zinc-500">{quickOpenKbd}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={showLeftSidebar}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('view-toggle-sidebar')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="flex h-3.5 w-3.5 items-center justify-center">
+                      {showLeftSidebar && <Check className="h-3.5 w-3.5 text-sky-400" />}
+                    </span>
+                    Toggle Left Sidebar
+                  </span>
+                  {sidebarKbd && <kbd className="text-[10px] text-zinc-500">{sidebarKbd}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={showBottomPanel}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('view-toggle-results')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="flex h-3.5 w-3.5 items-center justify-center">
+                      {showBottomPanel && <Check className="h-3.5 w-3.5 text-sky-400" />}
+                    </span>
+                    Toggle Results Panel
+                  </span>
+                  {resultsKbd && <kbd className="text-[10px] text-zinc-500">{resultsKbd}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={showAiPanel}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('view-toggle-ai')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="flex h-3.5 w-3.5 items-center justify-center">
+                      {showAiPanel && <Check className="h-3.5 w-3.5 text-sky-400" />}
+                    </span>
+                    Toggle AI Assistant
+                  </span>
+                  {aiKbd && <kbd className="text-[10px] text-zinc-500">{aiKbd}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('view-reset-layout')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <RotateCcw className="h-3.5 w-3.5 text-zinc-400" />
+                    Reset Layout
+                  </span>
+                  {kbd('view-reset-layout') && <kbd className="text-[10px] text-zinc-500">{kbd('view-reset-layout')}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('view-fullscreen')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Maximize className="h-3.5 w-3.5 text-zinc-400" />
+                    Toggle Full Screen
+                  </span>
+                  {kbd('view-fullscreen') && <kbd className="text-[10px] text-zinc-500">{kbd('view-fullscreen')}</kbd>}
+                </button>
+                {devtoolsAvailable && (
+                  <>
+                    <div className="my-1 border-t border-zinc-800" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => runAction('view-devtools')}
+                      className={itemClass}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Wrench className="h-3.5 w-3.5 text-amber-400" />
+                        Open Developer Tools
+                      </span>
+                      <kbd className="text-[10px] text-zinc-500">F12</kbd>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Query Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setOpenMenu((m) => (m === 'query' ? null : 'query'))}
+              onMouseEnter={() => { if (openMenu) setOpenMenu('query'); }}
+              className={menuButtonClass('query')}
+              aria-haspopup="menu"
+              aria-expanded={openMenu === 'query'}
+            >
+              Query
+            </button>
+            {openMenu === 'query' && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full z-[150] mt-1 w-64 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeTab || !activeTab.connectionId || activeTab.isExecuting}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('query-run')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Play className="h-3.5 w-3.5 text-emerald-400" />
+                    Run Query
+                  </span>
+                  {kbd('query-run') && <kbd className="text-[10px] text-zinc-500">{kbd('query-run')}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeTab?.isExecuting}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('query-cancel')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <Square className="h-3.5 w-3.5 text-red-400" />
+                    Cancel Running Query
+                  </span>
+                  {kbd('query-cancel') && <kbd className="text-[10px] text-zinc-500">{kbd('query-cancel')}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!activeTab}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('query-format')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <AlignLeft className="h-3.5 w-3.5 text-sky-400" />
+                    Format SQL
+                  </span>
+                  {kbd('query-format') && <kbd className="text-[10px] text-zinc-500">{kbd('query-format')}</kbd>}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Help Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setOpenMenu((m) => (m === 'help' ? null : 'help'))}
+              onMouseEnter={() => { if (openMenu) setOpenMenu('help'); }}
+              className={menuButtonClass('help')}
+              aria-haspopup="menu"
+              aria-expanded={openMenu === 'help'}
+            >
+              Help
+            </button>
+            {openMenu === 'help' && (
+              <div
+                role="menu"
+                className="absolute left-0 top-full z-[150] mt-1 w-64 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('help-open')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <HelpCircle className="h-3.5 w-3.5 text-sky-400" />
+                    DB Explorer Help…
+                  </span>
+                  {kbd('help-open') && <kbd className="text-[10px] text-zinc-500">{kbd('help-open')}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('help-check-updates')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 text-emerald-400" />
+                    Check for Updates…
+                  </span>
+                  {kbd('help-check-updates') && <kbd className="text-[10px] text-zinc-500">{kbd('help-check-updates')}</kbd>}
+                </button>
+                <div className="my-1 border-t border-zinc-800" />
+                {isDesktop && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => runAction('open-log-folder')}
+                    className={itemClass}
+                  >
+                    <span className="flex items-center gap-2">
+                      <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
+                      Open Log Folder
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    void openExternalUrl(GITHUB_RELEASES_URL).catch((err) => {
+                      const msg = err instanceof Error ? err.message : String(err);
+                      setStatusMessage(`Could not open releases page: ${msg}`);
+                    });
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+                    View Releases on GitHub
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        </nav>
+        )}
 
         {activeProject && (
           <button
             type="button"
             onClick={() => setShowCommandPalette(true)}
             className="ml-2 hidden items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900/70 px-2.5 py-0.5 text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200 md:flex"
-            title="Quick Switcher (Ctrl+K)"
+            title={`Quick Switcher${quickOpenKbd ? ` (${quickOpenKbd})` : ''}`}
           >
             <Search className="h-3 w-3 text-zinc-500" />
             <span className="max-w-44 truncate">{activeProject.name}</span>
-            <kbd className="ml-1 rounded bg-zinc-800 px-1 text-[9px] text-zinc-400">Ctrl+K</kbd>
+            {quickOpenKbd && <kbd className="ml-1 rounded bg-zinc-800 px-1 text-[9px] text-zinc-400">{quickOpenKbd}</kbd>}
           </button>
         )}
       </div>
@@ -384,7 +758,7 @@ export function TopBar({ onResetSizes }: TopBarProps) {
               ? 'text-zinc-200 hover:bg-zinc-800 hover:text-white'
               : 'text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200'
           }`}
-          title={`${showLeftSidebar ? 'Hide' : 'Show'} Left Sidebar (Ctrl+B)`}
+          title={`${showLeftSidebar ? 'Hide' : 'Show'} Left Sidebar${sidebarKbd ? ` (${sidebarKbd})` : ''}`}
           aria-label="Toggle left sidebar"
           aria-pressed={showLeftSidebar}
         >
@@ -399,7 +773,7 @@ export function TopBar({ onResetSizes }: TopBarProps) {
               ? 'text-zinc-200 hover:bg-zinc-800 hover:text-white'
               : 'text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200'
           }`}
-          title={`${showBottomPanel ? 'Hide' : 'Show'} Results Panel (Ctrl+J)`}
+          title={`${showBottomPanel ? 'Hide' : 'Show'} Results Panel${resultsKbd ? ` (${resultsKbd})` : ''}`}
           aria-label="Toggle bottom results panel"
           aria-pressed={showBottomPanel}
         >
@@ -414,7 +788,7 @@ export function TopBar({ onResetSizes }: TopBarProps) {
               ? 'text-zinc-200 hover:bg-zinc-800 hover:text-white'
               : 'text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200'
           }`}
-          title={`${showAiPanel ? 'Hide' : 'Show'} AI Assistant Sidebar (Ctrl+Shift+I)`}
+          title={`${showAiPanel ? 'Hide' : 'Show'} AI Assistant Sidebar${aiKbd ? ` (${aiKbd})` : ''}`}
           aria-label="Toggle AI assistant sidebar"
           aria-pressed={showAiPanel}
         >
@@ -427,7 +801,7 @@ export function TopBar({ onResetSizes }: TopBarProps) {
           type="button"
           onClick={() => openSettingsModal('general')}
           className="rounded p-1.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-          title="Settings (Ctrl+,)"
+          title={`Settings${settingsKbd ? ` (${settingsKbd})` : ''}`}
           aria-label="Open settings"
         >
           <Settings className="h-3.5 w-3.5" />
