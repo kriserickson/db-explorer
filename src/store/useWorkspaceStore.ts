@@ -102,6 +102,8 @@ export interface AiFixRequestSnapshot {
 }
 
 export type BottomPanelTab = 'results' | 'plan' | 'history';
+export type QueryHistoryScope = 'tab' | 'all';
+const QUERY_HISTORY_LIMIT = 100;
 
 export interface TabExplainPlan {
   sql: string;
@@ -130,6 +132,8 @@ export interface EditorTab {
   database: string | null;
   isExecuting: boolean;
   activeQueryId: string | null;
+  historyQueryIds?: string[];
+  historyScope?: QueryHistoryScope;
   queryResult: ExecuteQueryResponse | null;
   resultTarget: ResultTarget | null;
   resultStale: boolean;
@@ -137,6 +141,21 @@ export interface EditorTab {
   stagedByResult: Record<string, StagedResultChanges>; // key: `${queryId}::${resultSetIndex}`
   explainPlan?: TabExplainPlan | null;
   bottomTab?: BottomPanelTab;
+}
+
+export function getQueryHistoryRuns(runs: QueryRunItem[], tab: EditorTab | null) {
+  if (!tab) return [];
+  if (tab.historyScope === 'all') return runs;
+  // A saved console also owns its earlier scratch runs, which have no file ID.
+  const ids = new Set(tab.historyQueryIds);
+  return runs.filter((run) => (tab.fileId != null && run.fileId === tab.fileId) || ids.has(run.id));
+}
+
+function queryAttempt(tab: EditorTab, queryId: string) {
+  return {
+    activeQueryId: queryId,
+    historyQueryIds: [...(tab.historyQueryIds ?? []), queryId].slice(-QUERY_HISTORY_LIMIT),
+  };
 }
 
 export function generateSessionId(): string {
@@ -274,6 +293,7 @@ interface WorkspaceState {
   setTabSelectedStatements: (tabId: string, indices: number[]) => void;
   clearTabSelectedStatements: (tabId: string) => void;
   loadQueryRuns: () => Promise<void>;
+  setActiveHistoryScope: (scope: QueryHistoryScope) => void;
   setActiveResultSetIndex: (index: number) => void;
   setActiveBottomTab: (tab: BottomPanelTab) => void;
   explainActiveStatement: (sql: string) => Promise<void>;
@@ -425,7 +445,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       ...t,
       sessionId: ownsTabSession ? (t.sessionId ?? sessionId ?? undefined) : t.sessionId,
       isExecuting: true,
-      activeQueryId: queryId,
+      ...queryAttempt(t, queryId),
       resultStale: false,
       stagedByResult: {},
       bottomTab: 'results',
@@ -448,10 +468,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           ?.find((item) => item.tabId === tabId);
         if (tab?.activeQueryId === queryId && tab.isExecuting) {
           queryId = generateQueryId();
-          updateProjectTab(projectId, tabId, (item) => ({ ...item, activeQueryId: queryId }));
+          updateProjectTab(projectId, tabId, (item) => ({ ...item, ...queryAttempt(item, queryId) }));
           result = await execute();
         }
       }
+      if (get().activeProjectId === projectId) void get().loadQueryRuns();
       if (result.error && queryOpts?.preserveResultOnError) {
         updateProjectTab(projectId, tabId, (tab) => tab.activeQueryId === queryId
           ? { ...tab, isExecuting: false, activeQueryId: targetTab?.activeQueryId ?? null } : tab);
@@ -496,7 +517,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         void get().refreshSchema(connectionId, false, liveDatabase);
       }
       if (get().activeProjectId === projectId) {
-        void get().loadQueryRuns();
         if (!result.error && targetTab?.refreshSchemaAfterRun &&
             get().tabs.some((tab) => tab.tabId === tabId && tab.activeQueryId === queryId)) {
           const changesSchema = parseSqlStatements(sql, kind).some(({ sql: statement }) =>
@@ -1631,13 +1651,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { activeProjectId } = get();
       if (!activeProjectId) return;
       try {
-        const queryRuns = await api.listQueryRuns(activeProjectId, 100);
+        const queryRuns = await api.listQueryRuns(activeProjectId, QUERY_HISTORY_LIMIT);
         if (get().activeProjectId === activeProjectId) {
           set({ queryRuns });
         }
       } catch {
         // Best effort
       }
+    },
+
+    setActiveHistoryScope: (historyScope) => {
+      const { activeTabId } = get();
+      if (activeTabId) updateTab(activeTabId, (tab) => ({ ...tab, historyScope }));
     },
 
     // Preserve staged changes per result set; selecting the active set is a no-op
