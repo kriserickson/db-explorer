@@ -191,9 +191,9 @@ export function CommandPalette() {
         id: 'act:help',
         group: 'Actions',
         label: 'DB Explorer Help…',
-        subtitle: `Quick help instructions, shortcuts, and updates${fmt('help-open')}`,
+        subtitle: `Search guides, troubleshooting and keyboard shortcuts${fmt('help-open')}`,
         icon: 'help',
-        run: () => openHelpModal(false),
+        run: () => openHelpModal('help'),
       },
       {
         id: 'act:check-updates',
@@ -201,7 +201,7 @@ export function CommandPalette() {
         label: 'Check for Updates…',
         subtitle: 'Check GitHub Releases and install updates',
         icon: 'updates',
-        run: () => openHelpModal(true),
+        run: () => openHelpModal('updates'),
       }
     );
 

@@ -153,14 +153,14 @@ export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
     id: 'help-open',
     category: 'Help',
     label: 'DB Explorer Help',
-    description: 'Open Help instructions and updater',
+    description: 'Search guides and keyboard shortcuts',
     defaultBinding: 'F1',
   },
   {
     id: 'help-check-updates',
     category: 'Help',
     label: 'Check for Updates',
-    description: 'Open Help and check GitHub Releases for updates',
+    description: 'Open Updates and check GitHub Releases',
     defaultBinding: '',
   },
 ];

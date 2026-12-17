@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { HelpCircle, X } from 'lucide-react';
+import { HelpGuide } from './HelpGuide';
+import { HelpCircle, RefreshCw, X } from 'lucide-react';
 import { useDialogStore } from '../store/useDialogStore';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { useColorMode } from '../utils/appearance';
@@ -16,68 +17,24 @@ interface HelpModalProps {
 }
 
 export function HelpModal({ appVersion }: HelpModalProps) {
-  const {
-    showHelpModal,
-    helpAutoCheckUpdates,
-    closeHelpModal,
-    colorTheme,
-    setStatusMessage,
-  } = useWorkspaceStore();
-  const colorMode = useColorMode();
-
-  const iframeRef = useRef<HTMLIFrameElement>(null);
-  const pendingNativeUpdateRef = useRef<NativeUpdateHandle | null>(null);
-  const autoCheckedForOpenRef = useRef(false);
-  const [updaterAvailable, setUpdaterAvailable] = useState(false);
+  const { helpDialog, closeHelpModal } = useWorkspaceStore();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!showHelpModal) {
-      pendingNativeUpdateRef.current = null;
-      autoCheckedForOpenRef.current = false;
-      return;
+    if (helpDialog && !wasOpenRef.current) {
+      returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      wasOpenRef.current = true;
+    } else if (!helpDialog && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      returnFocusRef.current?.focus();
+      returnFocusRef.current = null;
     }
-    let active = true;
-    void isAppUpdaterAvailable().then((avail) => {
-      if (active) setUpdaterAvailable(avail);
-    });
-    return () => {
-      active = false;
-    };
-  }, [showHelpModal]);
-
-  const postToHelp = useCallback((payload: Record<string, unknown>) => {
-    const win = iframeRef.current?.contentWindow;
-    if (!win) return;
-    win.postMessage(payload, window.location.origin);
-  }, []);
-
-  const sendInit = useCallback(
-    (allowAutoCheck: boolean) => {
-      const shouldAutoCheck = allowAutoCheck && helpAutoCheckUpdates && !autoCheckedForOpenRef.current;
-      if (shouldAutoCheck) {
-        autoCheckedForOpenRef.current = true;
-      }
-      postToHelp({
-        type: 'help:init',
-        mode: colorMode,
-        theme: colorTheme,
-        version: appVersion,
-        updaterAvailable,
-        autoCheck: shouldAutoCheck,
-      });
-    },
-    [appVersion, colorMode, colorTheme, helpAutoCheckUpdates, postToHelp, updaterAvailable]
-  );
-
-  // Keep theme/version/updater capability synced while open
-  useEffect(() => {
-    if (!showHelpModal) return;
-    sendInit(false);
-  }, [showHelpModal, sendInit]);
-
+  }, [helpDialog]);
   // Listen for Escape in the host window
   useEffect(() => {
-    if (!showHelpModal) return;
+    if (!helpDialog) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !useDialogStore.getState().active) {
         closeHelpModal();
@@ -85,32 +42,140 @@ export function HelpModal({ appVersion }: HelpModalProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showHelpModal, closeHelpModal]);
+  }, [helpDialog, closeHelpModal]);
 
-  // Bridge messages from /help.html iframe
+  if (!helpDialog) return null;
+  const updates = helpDialog === 'updates';
+  const title = updates ? 'DB Explorer Updates' : 'DB Explorer Help';
+  const Icon = updates ? RefreshCw : HelpCircle;
+  const size = updates ? 'h-[min(460px,88vh)] w-[min(660px,94vw)]' : 'h-[min(690px,90vh)] w-[min(940px,94vw)]';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      onKeyDown={(event) => {
+        if (event.key !== 'Tab') return;
+        const focusable = dialogRef.current?.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])'
+        );
+        if (!focusable?.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) closeHelpModal();
+      }}
+    >
+      <div ref={dialogRef} className={size + " flex flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 shadow-2xl"}>
+        <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-4 py-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+            <Icon className="h-4 w-4 text-sky-400" />
+            <span>{title}</span>
+          </div>
+          <button
+            type="button"
+            onClick={closeHelpModal}
+            className="rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
+            aria-label={updates ? "Close updates" : "Close help"}
+            autoFocus={updates}
+            title="Close (Esc)"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {updates ? <UpdatesFrame appVersion={appVersion} /> : <HelpGuide />}
+      </div>
+    </div>
+  );
+}
+
+function UpdatesFrame({ appVersion }: HelpModalProps) {
+  const { colorTheme, setStatusMessage, closeHelpModal } = useWorkspaceStore();
+  const colorMode = useColorMode();
+
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const pendingNativeUpdateRef = useRef<NativeUpdateHandle | null>(null);
+  const autoCheckedForOpenRef = useRef(false);
+  const [updaterAvailable, setUpdaterAvailable] = useState(false);
+  const baseUrl = (import.meta as ImportMeta & { env: { BASE_URL: string } }).env.BASE_URL;
+  const [iframeSrc] = useState(() =>
+    `${baseUrl}updates.html?mode=${encodeURIComponent(colorMode)}&theme=${encodeURIComponent(
+      colorTheme
+    )}&version=${encodeURIComponent(appVersion)}`
+  );
+
   useEffect(() => {
-    if (!showHelpModal) return;
+    let active = true;
+    void isAppUpdaterAvailable().then((avail) => {
+      if (active) setUpdaterAvailable(avail);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
+  const postToUpdates = useCallback((payload: Record<string, unknown>) => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(payload, window.location.origin);
+  }, []);
+
+  const sendInit = useCallback(
+    (allowAutoCheck: boolean) => {
+      const shouldAutoCheck = allowAutoCheck && !autoCheckedForOpenRef.current;
+      if (shouldAutoCheck) {
+        autoCheckedForOpenRef.current = true;
+      }
+      postToUpdates({
+        type: 'updates:init',
+        mode: colorMode,
+        theme: colorTheme,
+        version: appVersion,
+        updaterAvailable,
+        autoCheck: shouldAutoCheck,
+      });
+    },
+    [appVersion, colorMode, colorTheme, postToUpdates, updaterAvailable]
+  );
+
+  // Keep theme/version/updater capability synced while open
+  useEffect(() => {
+    sendInit(false);
+  }, [sendInit]);
+
+  // Bridge messages from /updates.html iframe
+  useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
-      if (iframeRef.current && event.source !== iframeRef.current.contentWindow) return;
+      if (event.source !== iframeRef.current?.contentWindow) return;
 
       const data = event.data as { type?: string; url?: string } | null;
       if (!data || typeof data.type !== 'string') return;
 
-      if (data.type === 'help:ready') {
+      if (data.type === 'updates:ready') {
         sendInit(true);
         return;
       }
 
-      if (data.type === 'help:close') {
+      if (data.type === 'updates:close') {
         if (!useDialogStore.getState().active) {
           closeHelpModal();
         }
         return;
       }
 
-      if (data.type === 'help:open-url' && typeof data.url === 'string') {
+      if (data.type === 'updates:open-url' && typeof data.url === 'string') {
         void openExternalUrl(data.url).catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           setStatusMessage(`Could not open URL: ${msg}`);
@@ -118,8 +183,9 @@ export function HelpModal({ appVersion }: HelpModalProps) {
         return;
       }
 
-      if (data.type === 'help:check-updates') {
+      if (data.type === 'updates:check-updates') {
         void checkForUpdates(appVersion).then((result) => {
+          if (event.source !== iframeRef.current?.contentWindow) return;
           pendingNativeUpdateRef.current =
             result.status === 'update-available' && result.nativeUpdate ? result.nativeUpdate : null;
 
@@ -128,16 +194,16 @@ export function HelpModal({ appVersion }: HelpModalProps) {
             result.status === 'update-available' ? result : { ...result, nativeUpdate: undefined };
           void _omitted;
 
-          postToHelp({ type: 'help:update-result', result: serializable });
+          postToUpdates({ type: 'updates:update-result', result: serializable });
         });
         return;
       }
 
-      if (data.type === 'help:install-update') {
+      if (data.type === 'updates:install-update') {
         const handle = pendingNativeUpdateRef.current;
         if (!handle) {
-          postToHelp({
-            type: 'help:install-outcome',
+          postToUpdates({
+            type: 'updates:install-outcome',
             outcome: {
               status: 'error',
               message: 'No downloadable update is loaded. Please check for updates again.',
@@ -150,58 +216,24 @@ export function HelpModal({ appVersion }: HelpModalProps) {
           setStatus: setStatusMessage,
           skipConfirmationWhenClean: true,
           onProgress: (progress) => {
-            postToHelp({ type: 'help:install-progress', progress });
+            postToUpdates({ type: 'updates:install-progress', progress });
           },
         }).then((outcome) => {
-          postToHelp({ type: 'help:install-outcome', outcome });
+          postToUpdates({ type: 'updates:install-outcome', outcome });
         });
       }
     };
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [appVersion, closeHelpModal, postToHelp, sendInit, setStatusMessage, showHelpModal]);
-
-  if (!showHelpModal) return null;
-
-  const iframeSrc = `/help.html?mode=${encodeURIComponent(colorMode)}&theme=${encodeURIComponent(
-    colorTheme
-  )}&version=${encodeURIComponent(appVersion)}`;
+  }, [appVersion, closeHelpModal, postToUpdates, sendInit, setStatusMessage]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-label="DB Explorer Help"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) closeHelpModal();
-      }}
-    >
-      <div className="flex h-[min(640px,88vh)] w-[min(820px,94vw)] flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 shadow-2xl">
-        <div className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-4 py-2.5">
-          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
-            <HelpCircle className="h-4 w-4 text-sky-400" />
-            <span>Help &amp; Updates</span>
-          </div>
-          <button
-            type="button"
-            onClick={closeHelpModal}
-            className="rounded p-1 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"
-            aria-label="Close help"
-            title="Close (Esc)"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <iframe
-          ref={iframeRef}
-          src={iframeSrc}
-          title="DB Explorer Help"
-          className="min-h-0 w-full flex-1 border-0 bg-zinc-950"
-        />
-      </div>
-    </div>
+    <iframe
+      ref={iframeRef}
+      src={iframeSrc}
+      title="Update details"
+      className="min-h-0 w-full flex-1 border-0 bg-zinc-950"
+    />
   );
 }

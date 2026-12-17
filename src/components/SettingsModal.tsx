@@ -19,7 +19,6 @@ import { api } from '../api/client';
 import type { AiExposureMode, AiModelInfo } from '../api/types';
 import type { AppearanceMode, ColorTheme } from '../utils/appearance';
 import { type SettingsTab, type SqlFilesViewMode, useWorkspaceStore } from '../store/useWorkspaceStore';
-import { checkForAppUpdate } from '../utils/updater';
 import { FlatSelect } from './FlatSelect';
 import { KeybindingsSettingsPanel } from './KeybindingsSettingsPanel';
 import { ModelCombobox } from './ModelCombobox';
@@ -115,6 +114,7 @@ export function SettingsModal({ appVersion }: { appVersion: string }) {
     settingsTab,
     openSettingsModal,
     closeSettingsModal,
+    openHelpModal,
     sqlFilesViewMode,
     appearanceMode,
     colorTheme,
@@ -167,9 +167,6 @@ export function SettingsModal({ appVersion }: { appVersion: string }) {
     provider: 'openai',
     baseUrl: AI_PROVIDER_PRESETS.openai.baseUrl,
   });
-
-  // Updater state for General tab
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   const fetchModels = useCallback(async (targetProvider: string, targetBaseUrl: string, targetApiKey?: string) => {
     const normalizedUrl = targetBaseUrl.trim();
@@ -409,16 +406,6 @@ export function SettingsModal({ appVersion }: { appVersion: string }) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleCheckUpdates = async () => {
-    if (checkingUpdate) return;
-    setCheckingUpdate(true);
-    try {
-      await checkForAppUpdate(setStatusMessage, appVersion);
-    } finally {
-      setCheckingUpdate(false);
     }
   };
 
@@ -664,12 +651,11 @@ export function SettingsModal({ appVersion }: { appVersion: string }) {
                     </div>
                     <button
                       type="button"
-                      disabled={checkingUpdate}
-                      onClick={() => void handleCheckUpdates()}
+                      onClick={() => openHelpModal('updates')}
                       className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
-                      {checkingUpdate ? 'Checking…' : 'Check for Updates'}
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Check for Updates
                     </button>
                   </div>
                 </div>

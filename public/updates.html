@@ -3,7 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>DB Explorer Help &amp; Updates</title>
+    <title>DB Explorer Updates</title>
+    <link rel="stylesheet" href="./scrollbars.css" />
     <style>
       :root {
         color-scheme: dark;
@@ -156,71 +157,6 @@
         gap: 10px;
       }
 
-      .grid {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 12px;
-      }
-
-      @media (max-width: 620px) {
-        .grid {
-          grid-template-columns: 1fr;
-        }
-      }
-
-      ul.tips {
-        margin: 0;
-        padding-left: 16px;
-        color: var(--text-muted);
-        display: flex;
-        flex-direction: column;
-        gap: 5px;
-      }
-
-      ul.tips li strong {
-        color: var(--text);
-        font-weight: 600;
-      }
-
-      .shortcuts {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 6px 18px;
-      }
-
-      @media (max-width: 560px) {
-        .shortcuts {
-          grid-template-columns: 1fr;
-        }
-      }
-
-      .shortcut-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        padding: 4px 0;
-        border-bottom: 1px solid var(--border);
-        font-size: 12px;
-      }
-
-      .shortcut-row span {
-        color: var(--text-muted);
-      }
-
-      kbd {
-        display: inline-block;
-        padding: 1px 6px;
-        border-radius: 4px;
-        border: 1px solid var(--border-strong);
-        background: var(--surface-2);
-        color: var(--text);
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 11px;
-        white-space: nowrap;
-      }
-
-      /* Updates Card */
       .updater-header {
         display: flex;
         flex-wrap: wrap;
@@ -410,47 +346,11 @@
     <main>
       <header class="hero">
         <div>
-          <h1>DB Explorer Help</h1>
-          <p>Quick reference for projects, SQL editing, database tools, and software updates.</p>
+          <h1>DB Explorer</h1>
+          <p>Save your work before installing an update.</p>
         </div>
         <span class="version-pill" id="version-pill">Version —</span>
       </header>
-
-      <section class="grid" aria-label="Quick help instructions">
-        <div class="card">
-          <h2>1. Projects &amp; Connections</h2>
-          <ul class="tips">
-            <li><strong>Projects</strong> group your connections and tracked <code>.sql</code> files on disk.</li>
-            <li>Add <strong>SQL Server / Azure SQL</strong>, <strong>PostgreSQL</strong>, <strong>MySQL / MariaDB</strong>, <strong>Firebird</strong>, or <strong>SQLite</strong> connections from the sidebar or <strong>File → New Connection…</strong>.</li>
-            <li>Double-click a table to preview rows, or right-click databases and tables for DDL, backups, CSV import, ER diagrams, and schema compare.</li>
-          </ul>
-        </div>
-
-        <div class="card">
-          <h2>2. Querying &amp; Results</h2>
-          <ul class="tips">
-            <li>Run the active query or selected statements with <kbd>Ctrl/Cmd+Enter</kbd>. Use the editor gutter checkboxes to pick specific statements.</li>
-            <li>Edit cells inline in the results grid, then use <strong>Preview SQL</strong> and <strong>Apply</strong> to commit changes in a transaction.</li>
-            <li>Use <strong>Filters</strong> for server-side filtering, click JSON cells to inspect/edit them, and use <strong>Explain</strong> to inspect query plans.</li>
-          </ul>
-        </div>
-      </section>
-
-      <section class="card" aria-label="Keyboard shortcuts">
-        <h2>Keyboard Shortcuts</h2>
-        <div class="shortcuts">
-          <div class="shortcut-row"><span>Quick Open / Command Palette</span><kbd>Ctrl/Cmd + K</kbd></div>
-          <div class="shortcut-row"><span>Run Query</span><kbd>Ctrl/Cmd + Enter</kbd></div>
-          <div class="shortcut-row"><span>New SQL File</span><kbd>Ctrl/Cmd + N</kbd></div>
-          <div class="shortcut-row"><span>New Scratch Console</span><kbd>Ctrl/Cmd + Shift + N</kbd></div>
-          <div class="shortcut-row"><span>Save Active File</span><kbd>Ctrl/Cmd + S</kbd></div>
-          <div class="shortcut-row"><span>Format SQL</span><kbd>Alt + Shift + F</kbd></div>
-          <div class="shortcut-row"><span>Toggle Sidebar / Results</span><kbd>Ctrl/Cmd + B / J</kbd></div>
-          <div class="shortcut-row"><span>Toggle AI Assistant</span><kbd>Ctrl/Cmd + Shift + I</kbd></div>
-          <div class="shortcut-row"><span>Settings</span><kbd>Ctrl/Cmd + ,</kbd></div>
-          <div class="shortcut-row"><span>Open Help</span><kbd>F1</kbd></div>
-        </div>
-      </section>
 
       <section class="card" aria-label="Software updates">
         <div class="updater-header">
@@ -479,7 +379,6 @@
       </section>
 
       <footer>
-        <span>Diagnostic logs: <strong>Help → Open Log Folder</strong> in the desktop app.</span>
         <button type="button" class="link-inline" id="footer-releases-link">
           github.com/kriserickson/db-explorer/releases
         </button>
@@ -545,7 +444,7 @@
         function openUrl(url) {
           const safeUrl = typeof url === 'string' && url.startsWith('https://') ? url : RELEASES_URL;
           if (isEmbedded) {
-            postToParent({ type: 'help:open-url', url: safeUrl });
+            postToParent({ type: 'updates:open-url', url: safeUrl });
           } else {
             window.open(safeUrl, '_blank', 'noopener,noreferrer');
           }
@@ -672,7 +571,7 @@
                 onClick: function () {
                   if (busy) return;
                   setBusy(true, 'Installing…');
-                  postToParent({ type: 'help:install-update' });
+                  postToParent({ type: 'updates:install-update' });
                 },
               });
               actions.push({
@@ -831,7 +730,7 @@
           if (isEmbedded) {
             setBusy(true, 'Checking…');
             showStatus('info', 'Checking for updates…', 'Checking for the latest DB Explorer release…');
-            postToParent({ type: 'help:check-updates' });
+            postToParent({ type: 'updates:check-updates' });
           } else {
             void standaloneCheckUpdates();
           }
@@ -847,7 +746,7 @@
 
         window.addEventListener('keydown', function (e) {
           if (e.key === 'Escape' && isEmbedded) {
-            postToParent({ type: 'help:close' });
+            postToParent({ type: 'updates:close' });
           }
         });
 
@@ -856,7 +755,7 @@
           const msg = event.data;
           if (!msg || typeof msg !== 'object') return;
 
-          if (msg.type === 'help:init') {
+          if (msg.type === 'updates:init') {
             if (msg.mode === 'light' || msg.mode === 'dark') {
               document.documentElement.dataset.mode = msg.mode;
             }
@@ -866,9 +765,9 @@
             if (msg.version) setVersion(msg.version);
             if (typeof msg.updaterAvailable === 'boolean') setUpdaterMode(msg.updaterAvailable);
             if (msg.autoCheck) triggerCheck();
-          } else if (msg.type === 'help:update-result') {
+          } else if (msg.type === 'updates:update-result') {
             renderCheckResult(msg.result);
-          } else if (msg.type === 'help:install-progress') {
+          } else if (msg.type === 'updates:install-progress') {
             const p = msg.progress || {};
             progressWrap.classList.add('visible');
             if (typeof p.percent === 'number') {
@@ -882,7 +781,7 @@
               progressLabel.textContent =
                 p.phase === 'installing' ? 'Installing update and restarting…' : 'Downloading update…';
             }
-          } else if (msg.type === 'help:install-outcome') {
+          } else if (msg.type === 'updates:install-outcome') {
             setBusy(false);
             const outcome = msg.outcome || {};
             if (outcome.status === 'cancelled' || outcome.status === 'blocked') {
@@ -905,7 +804,7 @@
 
         applyQueryDefaults();
         if (isEmbedded) {
-          postToParent({ type: 'help:ready' });
+          postToParent({ type: 'updates:ready' });
         }
       })();
     </script>

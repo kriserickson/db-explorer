@@ -30,6 +30,7 @@ import type { DatabaseKind, GeneratedStatement, GridChangesetRequest, QueryResul
 import { confirmDialog } from '../store/useDialogStore';
 import {
   EMPTY_STAGED_CHANGES,
+  getQueryHistoryRuns,
   stagedResultKey,
   schemaCacheKey,
   useWorkspaceStore,
@@ -143,6 +144,7 @@ export function ResultsGrid() {
   } = useWorkspaceStore();
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+  const historyRuns = useMemo(() => getQueryHistoryRuns(queryRuns, activeTab), [queryRuns, activeTab]);
   const queryResult = activeTab?.queryResult ?? null;
   const resultTarget = activeTab?.resultTarget ?? null;
   const activeResultSetIndex = activeTab?.activeResultSetIndex ?? 0;
@@ -816,7 +818,7 @@ export function ResultsGrid() {
             }`}
           >
             <Clock className="h-3 w-3" />
-            Query History <span className="text-zinc-500">({queryRuns.length})</span>
+            Query History <span className="text-zinc-500">({historyRuns.length})</span>
           </button>
         </div>
 
@@ -902,7 +904,7 @@ export function ResultsGrid() {
           onClear={clearActiveExplainPlan}
         />
       ) : bottomView === 'history' ? (
-        <QueryHistoryPanel />
+        <QueryHistoryPanel key={activeTabId} queryRuns={historyRuns} scope={activeTab?.historyScope ?? 'tab'} />
       ) : !queryResult ? (
         <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
           Press <kbd className="mx-1 rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-300">Ctrl+Enter</kbd> or click Run to execute SQL.

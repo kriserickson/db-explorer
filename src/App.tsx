@@ -25,7 +25,7 @@ import {
   resolveGlobalShortcutAction,
 } from './utils/keybindings';
 import { isTauriRuntime } from './utils/nativeDialogs';
-import { GITHUB_RELEASES_URL, checkForAppUpdate, openExternalUrl } from './utils/updater';
+import { GITHUB_RELEASES_URL, openExternalUrl } from './utils/updater';
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
@@ -47,7 +47,7 @@ export function App() {
     showBottomPanel,
     showAiPanel,
     statusMessage,
-    setStatusMessage,
+    openHelpModal,
     keybindings,
   } = useWorkspaceStore();
 
@@ -64,7 +64,6 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [aiWidth, setAiWidth] = useState(330);
   const [editorHeight, setEditorHeight] = useState(340);
-  const [updatingApp, setUpdatingApp] = useState(false);
   const [appVersion, setAppVersion] = useState(sourceVersion);
   const [devtoolsAvailable, setDevtoolsAvailable] = useState(false);
 
@@ -214,10 +213,10 @@ export function App() {
           st.formatActiveSql();
           break;
         case 'help-open':
-          st.openHelpModal(false);
+          st.openHelpModal('help');
           break;
         case 'help-check-updates':
-          st.openHelpModal(true);
+          st.openHelpModal('updates');
           break;
         case 'help-releases':
           void openExternalUrl(GITHUB_RELEASES_URL).catch((err) => {
@@ -283,16 +282,6 @@ export function App() {
       unlisten?.();
     };
   }, [dispatchMenuAction]);
-
-  const handleCheckUpdates = async () => {
-    if (updatingApp) return;
-    setUpdatingApp(true);
-    try {
-      await checkForAppUpdate(setStatusMessage, appVersion);
-    } finally {
-      setUpdatingApp(false);
-    }
-  };
 
   // Unified customizable keyboard shortcut handler (capture phase so custom bindings also work inside Monaco)
   useEffect(() => {
@@ -395,12 +384,11 @@ export function App() {
         <div className="flex items-center gap-3">
           <span>{footerHints}</span>
           <button
-            onClick={() => void handleCheckUpdates()}
-            disabled={updatingApp}
+            onClick={() => openHelpModal('updates')}
             className="text-zinc-500 hover:text-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
             title="Check for DB Explorer updates"
           >
-            {updatingApp ? 'Checking…' : 'Check Updates'}
+            Check Updates
           </button>
         </div>
         <span className="truncate">{statusMessage}</span>

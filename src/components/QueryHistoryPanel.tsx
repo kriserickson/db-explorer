@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2, ExternalLink, Play, RefreshCw, Search } from 'lucide-react';
 import type { QueryRunItem } from '../api/types';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { type QueryHistoryScope, useWorkspaceStore } from '../store/useWorkspaceStore';
 
-export function QueryHistoryPanel() {
-  const { projects, activeProjectId, queryRuns, loadQueryRuns, openScratchTab, runActiveQuery, setStatusMessage } =
+export function QueryHistoryPanel({ queryRuns, scope }: { queryRuns: QueryRunItem[]; scope: QueryHistoryScope }) {
+  const { projects, activeProjectId, setActiveHistoryScope, loadQueryRuns, openScratchTab, runActiveQuery, setStatusMessage } =
     useWorkspaceStore();
   const [filter, setFilter] = useState('');
 
@@ -62,8 +62,21 @@ export function QueryHistoryPanel() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col text-xs">
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/40 px-3 py-1.5">
-        <div className="flex w-72 items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2 py-1">
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900/40 px-3 py-1.5">
+        <div role="group" aria-label="Query history scope" className="flex overflow-hidden rounded border border-zinc-700 text-[11px]">
+          {(['tab', 'all'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={scope === value}
+              onClick={() => setActiveHistoryScope(value)}
+              className={`px-2 py-1 ${scope === value ? 'bg-sky-500/15 text-sky-300' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'}`}
+            >
+              {value === 'tab' ? 'This tab' : 'All tabs'}
+            </button>
+          ))}
+        </div>
+        <div className="flex min-w-36 max-w-72 flex-1 items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2 py-1">
           <Search className="h-3 w-3 text-zinc-500" />
           <input
             className="w-full bg-transparent text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600"
@@ -74,7 +87,7 @@ export function QueryHistoryPanel() {
         </div>
         <button
           onClick={() => void loadQueryRuns()}
-          className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
+          className="ml-auto flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-700"
         >
           <RefreshCw className="h-3 w-3" />
           Refresh
@@ -83,7 +96,9 @@ export function QueryHistoryPanel() {
 
       <div className="min-h-0 flex-1 overflow-auto">
         {filtered.length === 0 ? (
-          <div className="p-6 text-center text-zinc-500">No executed queries recorded yet.</div>
+          <div className="p-6 text-center text-zinc-500">
+            {filter.trim() ? 'No queries match this filter.' : scope === 'tab' ? 'No recent queries for this tab.' : 'No executed queries recorded yet.'}
+          </div>
         ) : (
           <table className="w-full border-collapse text-left text-xs">
             <thead className="sticky top-0 bg-zinc-900 text-[11px] text-zinc-400">

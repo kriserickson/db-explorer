@@ -117,6 +117,7 @@ export function TopBar({ onResetSizes, onMenuAction, devtoolsAvailable = false }
   const allPanelsOpen = showLeftSidebar && showBottomPanel;
   const isDesktop = isTauriRuntime();
   const isMac = isMacPlatform();
+  const windowsDesktop = isDesktop && /Windows/i.test(navigator.userAgent);
   // On macOS desktop, the OS top menu bar holds File/Edit/View/Query/Help;
   // on Windows/Linux (and browser dev mode), show them in-app instead of a double menu bar.
   const showInAppMenus = !(isDesktop && isMac);
@@ -179,10 +180,12 @@ export function TopBar({ onResetSizes, onMenuAction, devtoolsAvailable = false }
     <header className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-2.5 text-xs select-none">
       {/* Left: Brand + Unified Menu Bar */}
       <div className="flex items-center gap-1">
-        <div className="flex items-center gap-1.5 pr-1.5 text-zinc-200">
-          <Database className="h-3.5 w-3.5 text-sky-400" />
-          <span className="font-semibold tracking-tight">DB Explorer</span>
-        </div>
+        {!windowsDesktop && (
+          <div className="flex items-center gap-1.5 pr-1.5 text-zinc-200">
+            <Database className="h-3.5 w-3.5 text-sky-400" />
+            <span className="font-semibold tracking-tight">DB Explorer</span>
+          </div>
+        )}
 
         {showInAppMenus && (
         <nav ref={menuBarRef} className="flex items-center gap-0.5" aria-label="Main menu">
