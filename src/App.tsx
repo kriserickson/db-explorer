@@ -6,6 +6,7 @@ import { AppDialogHost } from './components/AppDialogHost';
 import { CommandPalette } from './components/CommandPalette';
 import { ConnectionModal } from './components/ConnectionModal';
 import { FileHistoryModal } from './components/FileHistoryModal';
+import { HelpModal } from './components/HelpModal';
 import { ProjectModal } from './components/ProjectModal';
 import { ResultsGrid } from './components/ResultsGrid';
 import { SettingsModal } from './components/SettingsModal';
@@ -18,7 +19,7 @@ import { useWorkspaceStore } from './store/useWorkspaceStore';
 import { useAzureFirewallProgress } from './utils/azureFirewall';
 import { useColorMode } from './utils/appearance';
 import { isTauriRuntime } from './utils/nativeDialogs';
-import { checkForAppUpdate, isAppUpdaterAvailable } from './utils/updater';
+import { checkForAppUpdate } from './utils/updater';
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
@@ -47,7 +48,6 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [aiWidth, setAiWidth] = useState(330);
   const [editorHeight, setEditorHeight] = useState(340);
-  const [updaterAvailable, setUpdaterAvailable] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
   const [appVersion, setAppVersion] = useState(sourceVersion);
 
@@ -129,6 +129,12 @@ export function App() {
         case 'query-format':
           st.formatActiveSql();
           break;
+        case 'help-open':
+          st.openHelpModal(false);
+          break;
+        case 'help-check-updates':
+          st.openHelpModal(true);
+          break;
       }
     },
     [resetPaneSizes]
@@ -137,16 +143,6 @@ export function App() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
-
-  useEffect(() => {
-    let active = true;
-    void isAppUpdaterAvailable().then((available) => {
-      if (active) setUpdaterAvailable(available);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // Keep native Tauri menu items (New Connection, New/Open SQL File) enabled only when a project is active
   useEffect(() => {
@@ -185,7 +181,7 @@ export function App() {
     if (updatingApp) return;
     setUpdatingApp(true);
     try {
-      await checkForAppUpdate(setStatusMessage);
+      await checkForAppUpdate(setStatusMessage, appVersion);
     } finally {
       setUpdatingApp(false);
     }
@@ -194,6 +190,12 @@ export function App() {
   // Global IDE keyboard shortcuts (works in both browser dev mode and Tauri desktop)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F1' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        dispatchMenuAction('help-open');
+        return;
+      }
+
       if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         dispatchMenuAction('query-format');
@@ -284,17 +286,15 @@ export function App() {
 
       <footer className="flex h-6 shrink-0 items-center justify-between border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-400">
         <div className="flex items-center gap-3">
-          <span>DB Explorer v{appVersion} · Ctrl+K Quick Open · Ctrl+, Settings</span>
-          {updaterAvailable && (
-            <button
-              onClick={() => void handleCheckUpdates()}
-              disabled={updatingApp}
-              className="text-zinc-500 hover:text-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
-              title="Check for signed desktop app updates"
-            >
-              {updatingApp ? 'Updating…' : 'Check Updates'}
-            </button>
-          )}
+          <span>DB Explorer v{appVersion} · Ctrl+K Quick Open · Ctrl+, Settings · F1 Help</span>
+          <button
+            onClick={() => void handleCheckUpdates()}
+            disabled={updatingApp}
+            className="text-zinc-500 hover:text-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+            title="Check for DB Explorer updates"
+          >
+            {updatingApp ? 'Checking…' : 'Check Updates'}
+          </button>
         </div>
         <span className="truncate">{statusMessage}</span>
       </footer>
@@ -305,6 +305,7 @@ export function App() {
       <SshProfileModal />
       <CommandPalette />
       <SettingsModal appVersion={appVersion} />
+      <HelpModal appVersion={appVersion} />
       <AiDiffModal />
       <AppDialogHost />
       {addingAzureRule && (

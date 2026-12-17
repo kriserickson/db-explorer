@@ -180,6 +180,8 @@ interface WorkspaceState {
   showSettingsModal: boolean;
   settingsTab: SettingsTab;
   showAiSettingsModal: boolean;
+  showHelpModal: boolean;
+  helpAutoCheckUpdates: boolean;
   sqlFilesViewMode: SqlFilesViewMode;
   appearanceMode: AppearanceMode;
   colorTheme: ColorTheme;
@@ -293,6 +295,8 @@ interface WorkspaceState {
   openSettingsModal: (tab?: SettingsTab) => void;
   closeSettingsModal: () => void;
   setShowAiSettingsModal: (open: boolean) => void;
+  openHelpModal: (autoCheckUpdates?: boolean) => void;
+  closeHelpModal: () => void;
   setSqlFilesViewMode: (mode: SqlFilesViewMode) => void;
   setEditorSettings: (
     patch: Partial<{
@@ -536,6 +540,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     showSettingsModal: false,
     settingsTab: 'general',
     showAiSettingsModal: false,
+    showHelpModal: false,
+    helpAutoCheckUpdates: false,
     sqlFilesViewMode: readStoredPref<SqlFilesViewMode>('dbexplorer.sqlFilesViewMode', 'list'),
     appearanceMode: readStoredPref<AppearanceMode>('dbexplorer.appearanceMode', 'system'),
     colorTheme: readStoredPref<ColorTheme>('dbexplorer.colorTheme', 'blue'),
@@ -1837,6 +1843,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     closeSettingsModal: () => set({ showSettingsModal: false, showAiSettingsModal: false }),
     setShowAiSettingsModal: (open) =>
       set({ showSettingsModal: open, settingsTab: 'ai', showAiSettingsModal: open }),
+    openHelpModal: (autoCheckUpdates = false) =>
+      set({ showHelpModal: true, helpAutoCheckUpdates: autoCheckUpdates }),
+    closeHelpModal: () => set({ showHelpModal: false, helpAutoCheckUpdates: false }),
     setSqlFilesViewMode: (mode) => {
       writeStoredPref('dbexplorer.sqlFilesViewMode', mode);
       set({ sqlFilesViewMode: mode });

@@ -114,8 +114,9 @@ public sealed class GridEditEngineTests : IDisposable
         var provider = new SqliteProvider();
         var config = new ConnectionConfig { Id = "c1", Name = "SQLite", Kind = DatabaseKind.Sqlite, FilePath = dbPath };
 
+        var ct = TestContext.Current.CancellationToken;
         await using var conn = provider.CreateConnection(config, null, null, null);
-        await conn.OpenAsync();
+        await conn.OpenAsync(ct);
 
         await using (var setup = conn.CreateCommand())
         {
@@ -125,7 +126,7 @@ public sealed class GridEditEngineTests : IDisposable
                 CREATE TABLE dupes (tag TEXT, label TEXT);
                 INSERT INTO dupes VALUES ('same', 'one'), ('same', 'two');
                 """;
-            await setup.ExecuteNonQueryAsync();
+            await setup.ExecuteNonQueryAsync(ct);
         }
 
         // Atomic UPDATE + INSERT (with NULL) + DELETE
@@ -136,7 +137,7 @@ public sealed class GridEditEngineTests : IDisposable
             Deletes: [new() { ["id"] = 2 }]
         );
 
-        var applyRes = await _engine.ApplyChangesetAsync(conn, provider, cs, dryRun: false, CancellationToken.None);
+        var applyRes = await _engine.ApplyChangesetAsync(conn, provider, cs, dryRun: false, ct);
         Assert.True(applyRes.Applied);
         Assert.Equal(3, applyRes.AffectedRows);
         Assert.Null(applyRes.Error);
@@ -148,14 +149,14 @@ public sealed class GridEditEngineTests : IDisposable
             Inserts: [],
             Deletes: [new() { ["tag"] = "same" }]
         );
-        var unsafeRes = await _engine.ApplyChangesetAsync(conn, provider, unsafeCs, dryRun: false, CancellationToken.None);
+        var unsafeRes = await _engine.ApplyChangesetAsync(conn, provider, unsafeCs, dryRun: false, ct);
         Assert.False(unsafeRes.Applied);
         Assert.Contains("Safety abort", unsafeRes.Error, StringComparison.OrdinalIgnoreCase);
 
         // Confirm rollback preserved both rows in `dupes`
         await using var check = conn.CreateCommand();
         check.CommandText = "SELECT COUNT(*) FROM dupes;";
-        var count = Convert.ToInt64(await check.ExecuteScalarAsync());
+        var count = Convert.ToInt64(await check.ExecuteScalarAsync(ct));
         Assert.Equal(2, count);
     }
 

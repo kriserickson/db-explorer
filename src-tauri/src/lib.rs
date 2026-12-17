@@ -57,6 +57,17 @@ fn is_updater_enabled(state: State<UpdaterState>) -> bool {
 }
 
 #[tauri::command]
+fn open_external_url(url: String, app: tauri::AppHandle) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Only https:// URLs can be opened externally.".to_string());
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn set_project_menu_items_enabled(
     enabled: bool,
     state: State<ProjectMenuItems<tauri::Wry>>,
@@ -287,8 +298,18 @@ fn build_app_menu<R: tauri::Runtime>(
         menu_builder = menu_builder.item(&window_menu);
     }
 
+    let open_help = MenuItemBuilder::with_id("help-open", "DB Explorer Help…")
+        .accelerator("F1")
+        .build(app)?;
+    let check_updates =
+        MenuItemBuilder::with_id("help-check-updates", "Check for Updates…").build(app)?;
     let open_logs = MenuItemBuilder::with_id("open-log-folder", "Open Log Folder").build(app)?;
-    let help_menu = SubmenuBuilder::new(app, "Help").item(&open_logs).build()?;
+    let help_menu = SubmenuBuilder::new(app, "Help")
+        .item(&open_help)
+        .item(&check_updates)
+        .separator()
+        .item(&open_logs)
+        .build()?;
     menu_builder = menu_builder.item(&help_menu);
 
     let menu = menu_builder.build()?;
@@ -444,6 +465,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_engine_connection,
             is_updater_enabled,
+            open_external_url,
             set_project_menu_items_enabled
         ])
         .build(context)

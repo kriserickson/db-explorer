@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Database,
+  ExternalLink,
   FileCode2,
   FolderOpen,
   FolderPlus,
+  HelpCircle,
   Plus,
+  RefreshCw,
   Save,
   Search,
   Settings,
   Terminal,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { GITHUB_RELEASES_URL, openExternalUrl } from '../utils/updater';
 
 function LayoutSplitIcon({ active }: { active: boolean }) {
   return (
@@ -78,6 +82,7 @@ export function TopBar({ onResetSizes }: TopBarProps) {
     setShowAiPanel,
     resetLayout,
     openSettingsModal,
+    openHelpModal,
     setShowCommandPalette,
     promptNewSqlFile,
     openScratchTab,
@@ -85,23 +90,32 @@ export function TopBar({ onResetSizes }: TopBarProps) {
     saveActiveTab,
     setShowProjectModal,
     openConnectionModal,
+    setStatusMessage,
   } = useWorkspaceStore();
 
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [helpMenuOpen, setHelpMenuOpen] = useState(false);
   const fileMenuRef = useRef<HTMLDivElement>(null);
+  const helpMenuRef = useRef<HTMLDivElement>(null);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
   const allPanelsOpen = showLeftSidebar && showBottomPanel && showAiPanel;
 
   useEffect(() => {
-    if (!fileMenuOpen) return;
+    if (!fileMenuOpen && !helpMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (!fileMenuRef.current?.contains(e.target as Node)) {
+      if (fileMenuOpen && !fileMenuRef.current?.contains(e.target as Node)) {
         setFileMenuOpen(false);
+      }
+      if (helpMenuOpen && !helpMenuRef.current?.contains(e.target as Node)) {
+        setHelpMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setFileMenuOpen(false);
+      if (e.key === 'Escape') {
+        setFileMenuOpen(false);
+        setHelpMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onMouseDown);
     window.addEventListener('keydown', onKeyDown);
@@ -109,7 +123,7 @@ export function TopBar({ onResetSizes }: TopBarProps) {
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [fileMenuOpen]);
+  }, [fileMenuOpen, helpMenuOpen]);
 
   const handleToggleLayoutPreset = () => {
     if (allPanelsOpen) {
@@ -261,6 +275,76 @@ export function TopBar({ onResetSizes }: TopBarProps) {
         >
           Settings
         </button>
+
+        <div ref={helpMenuRef} className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setFileMenuOpen(false);
+              setHelpMenuOpen((v) => !v);
+            }}
+            className={`rounded px-2 py-1 text-[11px] transition-colors ${
+              helpMenuOpen
+                ? 'bg-zinc-800 text-zinc-100'
+                : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-100'
+            }`}
+            aria-haspopup="menu"
+            aria-expanded={helpMenuOpen}
+          >
+            Help
+          </button>
+
+          {helpMenuOpen && (
+            <div
+              role="menu"
+              className="absolute left-0 top-full z-[150] mt-1 w-60 rounded-md border border-zinc-700/90 bg-zinc-900 py-1 shadow-2xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpMenuOpen(false);
+                  openHelpModal(false);
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+              >
+                <span className="flex items-center gap-2">
+                  <HelpCircle className="h-3.5 w-3.5 text-sky-400" />
+                  DB Explorer Help…
+                </span>
+                <kbd className="text-[10px] text-zinc-500">F1</kbd>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpMenuOpen(false);
+                  openHelpModal(true);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-emerald-400" />
+                Check for Updates…
+              </button>
+              <div className="my-1 border-t border-zinc-800" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpMenuOpen(false);
+                  void openExternalUrl(GITHUB_RELEASES_URL).catch((err) => {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    setStatusMessage(`Could not open releases page: ${msg}`);
+                  });
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-zinc-800"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+                View Releases on GitHub
+              </button>
+            </div>
+          )}
+        </div>
 
         {activeProject && (
           <button
