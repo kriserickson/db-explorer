@@ -284,10 +284,46 @@ export function normalizeKeybinding(raw: string): string {
   return ordered.join('+');
 }
 
+const ASCII_SHORTCUT_PUNCTUATION = new Set([',', '.', '/', '\\', ';', "'", '[', ']', '-', '=', '`']);
+
 function extractEventKey(e: KeyboardEvent): string | null {
   if (MODIFIER_KEYS.has(e.key)) return null;
 
-  // Prefer physical key code for letters/digits/punctuation so Shift+Alt+F or Ctrl+, never breaks across layouts
+  // Prefer logical event.key for ASCII letters, digits, punctuation, function keys, and named keys
+  // so non-US layouts (e.g. AZERTY Ctrl+Z with code "KeyW") resolve to the logical key.
+  if (e.key && e.key !== 'Unidentified' && e.key !== 'Dead') {
+    if (/^[a-zA-Z0-9]$/.test(e.key)) {
+      return e.key.toUpperCase();
+    }
+    if (ASCII_SHORTCUT_PUNCTUATION.has(e.key)) {
+      return e.key;
+    }
+    if (/^F([1-9]|1[0-2])$/i.test(e.key)) {
+      return e.key.toUpperCase();
+    }
+    const named = canonicalizeKeyToken(e.key);
+    if (
+      named === 'Space' ||
+      named === 'Enter' ||
+      named === 'Escape' ||
+      named === 'Tab' ||
+      named === 'Backspace' ||
+      named === 'Delete' ||
+      named === 'Insert' ||
+      named === 'Home' ||
+      named === 'End' ||
+      named === 'PageUp' ||
+      named === 'PageDown' ||
+      named === 'ArrowUp' ||
+      named === 'ArrowDown' ||
+      named === 'ArrowLeft' ||
+      named === 'ArrowRight'
+    ) {
+      return named;
+    }
+  }
+
+  // Fallback to physical code for Option/Alt-composed non-ASCII characters (e.g. macOS Option+Shift+F -> "Ï")
   if (e.code) {
     if (/^Key[A-Z]$/.test(e.code)) {
       return e.code.slice(3);
@@ -303,8 +339,7 @@ function extractEventKey(e: KeyboardEvent): string | null {
     }
   }
 
-  const key = canonicalizeKeyToken(e.key);
-  return key || null;
+  return null;
 }
 
 /**
@@ -372,6 +407,31 @@ export function formatKeybinding(binding: string, isMac: boolean = isMacPlatform
   return isMac ? parts.join('') : parts.join('+');
 }
 
+export function assignKeybinding(
+  bindings: KeybindingsMap,
+  actionId: KeybindingActionId,
+  candidateBinding: string
+): { next: KeybindingsMap; clearedActionId: KeybindingActionId | null } {
+  const normalized = candidateBinding.trim() === '' ? '' : normalizeKeybinding(candidateBinding);
+  const next: KeybindingsMap = { ...bindings };
+  let clearedActionId: KeybindingActionId | null = null;
+
+  if (normalized) {
+    for (const def of KEYBINDING_DEFINITIONS) {
+      if (def.id === actionId) continue;
+      if (normalizeKeybinding(next[def.id]) === normalized) {
+        next[def.id] = '';
+        if (clearedActionId === null) {
+          clearedActionId = def.id;
+        }
+      }
+    }
+  }
+
+  next[actionId] = normalized;
+  return { next, clearedActionId };
+}
+
 export function loadStoredKeybindings(): KeybindingsMap {
   const result: KeybindingsMap = { ...DEFAULT_KEYBINDINGS };
   try {
@@ -387,6 +447,18 @@ export function loadStoredKeybindings(): KeybindingsMap {
         if (typeof val === 'string') {
           result[def.id] = val.trim() === '' ? '' : normalizeKeybinding(val);
         }
+      }
+    }
+
+    // Deduplicate any stale duplicate bindings so only one action owns each shortcut
+    const seen = new Set<string>();
+    for (const def of KEYBINDING_DEFINITIONS) {
+      const binding = result[def.id];
+      if (!binding) continue;
+      if (seen.has(binding)) {
+        result[def.id] = '';
+      } else {
+        seen.add(binding);
       }
     }
   } catch {
@@ -421,11 +493,76 @@ export function findConflictingAction(
 }
 
 /**
+ * Returns true when an active modal dialog (such as JsonCellModal or AppDialogHost)
+ * should receive keyboard shortcuts instead of the underlying workspace.
+ */
+export function hasActiveModalDialog(target: EventTarget | null): boolean {
+  if (typeof Element !== 'undefined' && target instanceof Element) {
+    if (target.closest('[role="dialog"], [aria-modal="true"]')) {
+      return true;
+    }
+  }
+  if (typeof document !== 'undefined') {
+    if (document.querySelector('[role="dialog"][aria-modal="true"]')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves which global keybinding action (if any) should handle a KeyboardEvent.
+ * Yields to keybinding recording, active modal dialogs, and plain text inputs.
+ */
+export function resolveGlobalShortcutAction(
+  e: KeyboardEvent,
+  bindings: KeybindingsMap,
+  options?: {
+    hasActiveDialog?: boolean;
+    hasActiveTab?: boolean;
+    isMac?: boolean;
+  }
+): KeybindingActionId | null {
+  if (isRecordingKeybinding()) return null;
+  if (options?.hasActiveDialog || hasActiveModalDialog(e.target)) return null;
+
+  const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
+  const isFunctionKey = /^F([1-9]|1[0-2])$/.test(e.key);
+  const isMac = options?.isMac ?? isMacPlatform();
+
+  for (const def of KEYBINDING_DEFINITIONS) {
+    const binding = bindings[def.id];
+    if (!binding) continue;
+    if (!matchesKeybinding(e, binding, isMac)) continue;
+
+    // Don't hijack plain unmodified non-function keys while typing in an input or Monaco
+    if (
+      !hasModifier &&
+      !isFunctionKey &&
+      (isPlainTextInputTarget(e.target) ||
+        (typeof Element !== 'undefined' &&
+          e.target instanceof Element &&
+          Boolean(e.target.closest('.monaco-editor'))))
+    ) {
+      continue;
+    }
+
+    if (def.id === 'file-close-tab' && options?.hasActiveTab === false) {
+      continue;
+    }
+
+    return def.id;
+  }
+
+  return null;
+}
+
+/**
  * Returns true if the event target is an editable input/textarea/select outside Monaco
  * where plain unmodified keys (or single letters) should not be hijacked.
  */
 export function isPlainTextInputTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
   if (target.closest('.monaco-editor')) return false;
   const tag = target.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;

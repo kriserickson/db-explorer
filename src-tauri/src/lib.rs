@@ -294,11 +294,16 @@ fn build_macos_app_menu<R: tauri::Runtime>(
         .item(&format_sql)
         .build()?;
 
+    // Avoid predefined `.close_window()` because muda binds it to Cmd+W on macOS,
+    // which would intercept Cmd+W before the webview can close the active SQL tab.
+    let close_window = MenuItemBuilder::with_id("window-close", "Close Window")
+        .accelerator("CmdOrCtrl+Shift+W")
+        .build(app)?;
     let window_menu = SubmenuBuilder::new(app, "Window")
         .minimize()
         .maximize()
         .separator()
-        .close_window()
+        .item(&close_window)
         .build()?;
 
     let open_help = MenuItemBuilder::with_id("help-open", "DB Explorer Help…").build(app)?;
@@ -468,6 +473,12 @@ pub fn run() {
             {
                 if event.id().as_ref() == "open-log-folder" {
                     open_log_folder(app);
+                    return;
+                }
+                if event.id().as_ref() == "window-close" {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.close();
+                    }
                     return;
                 }
                 #[cfg(debug_assertions)]

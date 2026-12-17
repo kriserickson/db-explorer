@@ -1,11 +1,14 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_KEYBINDINGS,
+  KEYBINDINGS_STORAGE_KEY,
   findConflictingAction,
   formatKeybinding,
   keybindingFromKeyboardEvent,
+  loadStoredKeybindings,
   matchesKeybinding,
   normalizeKeybinding,
+  resolveGlobalShortcutAction,
 } from '../utils/keybindings';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
@@ -85,5 +88,109 @@ describe('keybindings', () => {
     store.setKeybinding('file-save', 'Mod+Shift+S');
     store.resetAllKeybindings();
     expect(useWorkspaceStore.getState().keybindings).toEqual(DEFAULT_KEYBINDINGS);
+  });
+
+  it('prefers logical event.key on AZERTY so Ctrl+Z never triggers Close Tab (Mod+W)', () => {
+    const azertyUndo = makeKeyEvent({ key: 'z', code: 'KeyW', ctrlKey: true });
+    expect(keybindingFromKeyboardEvent(azertyUndo, false)).toBe('Mod+Z');
+    expect(matchesKeybinding(azertyUndo, DEFAULT_KEYBINDINGS['file-close-tab'], false)).toBe(false);
+    expect(
+      resolveGlobalShortcutAction(azertyUndo, DEFAULT_KEYBINDINGS, { hasActiveTab: true, isMac: false })
+    ).toBeNull();
+
+    const azertyCloseTab = makeKeyEvent({ key: 'w', code: 'KeyZ', ctrlKey: true });
+    expect(keybindingFromKeyboardEvent(azertyCloseTab, false)).toBe('Mod+W');
+    expect(
+      resolveGlobalShortcutAction(azertyCloseTab, DEFAULT_KEYBINDINGS, { hasActiveTab: true, isMac: false })
+    ).toBe('file-close-tab');
+
+    // macOS Option+Shift+F emits a non-ASCII composed character ("Ï"); fall back to physical code
+    const macOptionFormat = makeKeyEvent({ key: 'Ï', code: 'KeyF', altKey: true, shiftKey: true });
+    expect(keybindingFromKeyboardEvent(macOptionFormat, true)).toBe('Alt+Shift+F');
+    expect(matchesKeybinding(macOptionFormat, 'Alt+Shift+F', true)).toBe(true);
+  });
+
+  it('yields global shortcuts like Ctrl+Enter and Alt+Shift+F when a modal dialog (e.g. JsonCellModal) is open', () => {
+    const runQuery = vi.fn();
+    const formatSql = vi.fn();
+    const origDocument = globalThis.document;
+    try {
+      // Simulate an open modal dialog in DOM (e.g. JsonCellModal with role="dialog" aria-modal="true")
+      Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: {
+          querySelector: (selector: string) =>
+            selector === '[role="dialog"][aria-modal="true"]' ? ({} as Element) : null,
+        },
+      });
+
+      const saveJsonEvent = makeKeyEvent({ key: 'Enter', code: 'Enter', ctrlKey: true });
+      const formatJsonEvent = makeKeyEvent({ key: 'F', code: 'KeyF', altKey: true, shiftKey: true });
+
+      const runAction = resolveGlobalShortcutAction(saveJsonEvent, DEFAULT_KEYBINDINGS, {
+        hasActiveTab: true,
+        isMac: false,
+      });
+      const formatAction = resolveGlobalShortcutAction(formatJsonEvent, DEFAULT_KEYBINDINGS, {
+        hasActiveTab: true,
+        isMac: false,
+      });
+
+      if (runAction === 'query-run') runQuery();
+      if (formatAction === 'query-format') formatSql();
+
+      expect(runAction).toBeNull();
+      expect(formatAction).toBeNull();
+      expect(runQuery).not.toHaveBeenCalled();
+      expect(formatSql).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: origDocument,
+      });
+    }
+  });
+
+  it('resolves shortcut conflicts atomically on assignment, reset, and reload', () => {
+    const storage = new Map<string, string>();
+    const origWindow = globalThis.window;
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: {
+          localStorage: {
+            getItem: (k: string) => storage.get(k) ?? null,
+            setItem: (k: string, v: string) => {
+              storage.set(k, v);
+            },
+          },
+        },
+      });
+
+      const store = useWorkspaceStore.getState();
+      // Assign Ctrl+S to Run Query -> Save loses Mod+S
+      store.setKeybinding('query-run', 'Mod+S');
+      expect(useWorkspaceStore.getState().keybindings['query-run']).toBe('Mod+S');
+      expect(useWorkspaceStore.getState().keybindings['file-save']).toBe('');
+
+      // Reset Save to default (Mod+S) -> Run Query loses Mod+S in the same update
+      store.resetKeybinding('file-save');
+      const afterReset = useWorkspaceStore.getState().keybindings;
+      expect(afterReset['file-save']).toBe('Mod+S');
+      expect(afterReset['query-run']).toBe('');
+
+      // Reload from persisted localStorage -> still only one action owns Mod+S
+      expect(storage.has(KEYBINDINGS_STORAGE_KEY)).toBe(true);
+      const reloaded = loadStoredKeybindings();
+      const ownersOfModS = Object.entries(reloaded)
+        .filter(([, binding]) => binding === 'Mod+S')
+        .map(([id]) => id);
+      expect(ownersOfModS).toEqual(['file-save']);
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: origWindow,
+      });
+    }
   });
 });

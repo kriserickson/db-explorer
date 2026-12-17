@@ -70,15 +70,13 @@ export function KeybindingsSettingsPanel() {
       }
 
       const conflictId = findConflictingAction(keybindings, recordingId, captured);
+      setKeybinding(recordingId, captured);
       if (conflictId) {
         const conflictDef = KEYBINDING_DEFINITIONS.find((d) => d.id === conflictId);
-        setKeybinding(conflictId, '');
-        setKeybinding(recordingId, captured);
         setNotice(
           `Assigned ${formatKeybinding(captured)} (removed from "${conflictDef?.label ?? conflictId}").`
         );
       } else {
-        setKeybinding(recordingId, captured);
         setNotice(null);
       }
       setRecordingId(null);
@@ -225,8 +223,17 @@ export function KeybindingsSettingsPanel() {
                           <button
                             type="button"
                             onClick={() => {
+                              const defaultBinding = DEFAULT_KEYBINDINGS[def.id];
+                              const conflictId = findConflictingAction(keybindings, def.id, defaultBinding);
                               resetKeybinding(def.id);
-                              setNotice(null);
+                              if (conflictId && defaultBinding) {
+                                const conflictDef = KEYBINDING_DEFINITIONS.find((d) => d.id === conflictId);
+                                setNotice(
+                                  `Restored ${formatKeybinding(defaultBinding)} (removed from "${conflictDef?.label ?? conflictId}").`
+                                );
+                              } else {
+                                setNotice(null);
+                              }
                             }}
                             className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-sky-300"
                             title={`Reset to default (${formatKeybinding(DEFAULT_KEYBINDINGS[def.id]) || 'Unassigned'})`}

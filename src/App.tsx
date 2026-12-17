@@ -20,11 +20,9 @@ import { useWorkspaceStore } from './store/useWorkspaceStore';
 import { useAzureFirewallProgress } from './utils/azureFirewall';
 import { useColorMode } from './utils/appearance';
 import {
-  KEYBINDING_DEFINITIONS,
   formatKeybinding,
-  isPlainTextInputTarget,
   isRecordingKeybinding,
-  matchesKeybinding,
+  resolveGlobalShortcutAction,
 } from './utils/keybindings';
 import { isTauriRuntime } from './utils/nativeDialogs';
 import { GITHUB_RELEASES_URL, checkForAppUpdate, openExternalUrl } from './utils/updater';
@@ -300,38 +298,33 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isRecordingKeybinding()) return;
-      if (useDialogStore.getState().active) return;
+      const hasDialog = Boolean(useDialogStore.getState().active);
 
-      if (devtoolsAvailable && e.key === 'F12' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      if (
+        !hasDialog &&
+        devtoolsAvailable &&
+        e.key === 'F12' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
         e.preventDefault();
         e.stopPropagation();
         dispatchMenuAction('view-devtools');
         return;
       }
 
-      const bindings = useWorkspaceStore.getState().keybindings;
-      const hasModifier = e.ctrlKey || e.metaKey || e.altKey;
-      const isFunctionKey = /^F([1-9]|1[0-2])$/.test(e.key);
+      const st = useWorkspaceStore.getState();
+      const actionId = resolveGlobalShortcutAction(e, st.keybindings, {
+        hasActiveDialog: hasDialog,
+        hasActiveTab: Boolean(st.activeTabId),
+      });
+      if (!actionId) return;
 
-      for (const def of KEYBINDING_DEFINITIONS) {
-        const binding = bindings[def.id];
-        if (!binding) continue;
-        if (!matchesKeybinding(e, binding)) continue;
-
-        // Don't hijack plain unmodified non-function keys while typing in an input or Monaco
-        if (!hasModifier && !isFunctionKey && (isPlainTextInputTarget(e.target) || (e.target instanceof HTMLElement && e.target.closest('.monaco-editor')))) {
-          continue;
-        }
-
-        if (def.id === 'file-close-tab' && !useWorkspaceStore.getState().activeTabId) {
-          continue;
-        }
-
-        e.preventDefault();
-        e.stopPropagation();
-        dispatchMenuAction(def.id);
-        return;
-      }
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchMenuAction(actionId);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);

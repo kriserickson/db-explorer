@@ -20,8 +20,8 @@ import { offerAzureFirewallRule, retryWithAzureFirewall } from '../utils/azureFi
 import type { AppearanceMode, ColorTheme } from '../utils/appearance';
 import {
   DEFAULT_KEYBINDINGS,
+  assignKeybinding,
   loadStoredKeybindings,
-  normalizeKeybinding,
   saveStoredKeybindings,
   type KeybindingActionId,
   type KeybindingsMap,
@@ -1873,13 +1873,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       set(patch);
     },
     setKeybinding: (actionId, binding) => {
-      const normalized = binding.trim() === '' ? '' : normalizeKeybinding(binding);
-      const next: KeybindingsMap = { ...get().keybindings, [actionId]: normalized };
+      const { next } = assignKeybinding(get().keybindings, actionId, binding);
       saveStoredKeybindings(next);
       set({ keybindings: next });
     },
     resetKeybinding: (actionId) => {
-      const next: KeybindingsMap = { ...get().keybindings, [actionId]: DEFAULT_KEYBINDINGS[actionId] };
+      const { next } = assignKeybinding(get().keybindings, actionId, DEFAULT_KEYBINDINGS[actionId]);
       saveStoredKeybindings(next);
       set({ keybindings: next });
     },
