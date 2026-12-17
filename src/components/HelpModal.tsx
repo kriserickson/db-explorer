@@ -120,7 +120,6 @@ function UpdatesFrame({ appVersion }: HelpModalProps) {
 
   // Bridge messages from /updates.html iframe
   useEffect(() => {
-
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (event.source !== iframeRef.current?.contentWindow) return;

@@ -3,6 +3,7 @@ name = "db-explorer"
 version = "0.1.0"
 description = "Cross-platform database explorer with C# .NET sidecar engine"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "db_explorer_lib"

@@ -3,9 +3,10 @@ export const topics = [
     title: 'Run your first query',
     summary: 'Check the target, run a small read, then save the SQL you want to keep.',
     sections: [
-      ['Choose a workspace', 'Use the project picker above SQL Files. To start fresh, choose File → Manage Projects and create a project in a folder you can write to. Each project has its own connections and tracked SQL files.'],
+      ['Try the sample database', 'Choose Sample Store (SQLite) in the project picker. Under SQL Files, open Active Customers (Editable) and choose Run. Double-click a name, change it, then choose Preview SQL. Close the preview and choose Discard to leave the sample unchanged.'],
+      ['Create a workspace', 'For your own database, choose File → Manage Projects and create a project in a folder you can write to. Each project has its own connections and tracked SQL files.'],
       ['Connect', 'Click + beside Connections. Choose the database provider, enter the connection details and test them before saving. Expand the saved connection to browse its databases and tables.'],
-      ['Try a small read', 'Open a new scratch console. Check the connection and database in the editor toolbar, replace the editor text with the example below and choose Run. Expect one row with the value 1.', 'SELECT 1 AS probe;\n\n-- On Firebird use this instead\nSELECT 1 AS probe FROM RDB$DATABASE;'],
+      ['Try a small read', 'Open a new scratch console. Check the connection and database in the editor toolbar, replace the editor text with just the line for your provider and choose Run. Expect one row with the value 1.', '-- SQLite, PostgreSQL, MySQL or SQL Server\nSELECT 1 AS probe;\n\n-- Firebird\nSELECT 1 AS probe FROM RDB$DATABASE;'],
       ['Explore real data', 'Double-click a table to open its rows. Compare the column names with the SQL in the editor. To keep an experiment, save it as a project SQL file with a name that describes the question it answers.'],
     ],
   },
@@ -25,7 +26,7 @@ export const topics = [
     sections: [
       ['Find a file', 'Use the SQL Files filter for names or tags. Quick Open also finds files, connections and commands. Use a scratch console for a one-off check and a tracked file for scripts you expect to revisit.'],
       ['Recover a saved version', 'Right-click a tracked file and choose History & Diffs. Select a revision and compare it with the current text side by side. Save a copy of any edits you want to keep before choosing Revert. Reverting changes the script. It cannot undo a query that already ran.'],
-      ['Find an execution', 'Open Query History below the editor. This tab narrows recent project runs to the current file or console. Choose All tabs to find work from another console or an older session. Filter by SQL, connection, database or error text.'],
+      ['Find an execution', 'Open Query History below the editor. This tab narrows the last 100 project runs to the current file or console. Choose All tabs to find work from another console or an older session. Filter by SQL, connection, database or error text.'],
       ['Review before replaying', 'Use the open icon to inspect the SQL in a new tab. The play icon can execute it immediately against the recorded target. For a write, open it first and recheck its WHERE clause and destination.'],
     ],
   },
@@ -74,7 +75,7 @@ export const topics = [
     summary: 'Understand a table before changing it or comparing two environments.',
     sections: [
       ['Inspect relationships', 'Right-click a table and choose Show DDL to see its definition. Open ER Diagram to trace foreign keys. For a join, match the referencing column to the related key and check whether several rows can match one parent.'],
-      ['Compare structure', 'Right-click a database and choose Compare Schemas. Verify both connections and databases before comparing. Look for missing objects and changed column types first. A type difference can explain unexpected data comparisons.'],
+      ['Compare structure', 'Right-click a database and choose Compare Schemas. Choose databases from the same provider. Review the source and target before opening any migration SQL in the target console. Look for missing objects and changed column types first. A type difference can explain unexpected data comparisons.'],
       ['Compare values', 'Choose Compare Data on a table. Match corresponding tables and use a stable key that identifies the same record on both sides. Inspect a few differences by key before deciding which side is correct.'],
       ['Prepare a schema change', 'Use Design or Script Table As to prepare SQL for review. Read the generated script in the console before running it. DROP and CREATE can destroy existing rows. Back up data and check dependent objects first.'],
     ],
@@ -83,7 +84,7 @@ export const topics = [
     title: 'Import CSV',
     summary: 'Load a file into an existing table without confusing empty strings and missing values.',
     sections: [
-      ['Preview the file', 'Right-click the destination table and choose Import CSV. Confirm the destination above the file picker. Choose a small representative file and set First row contains headers to match it. Choose Preview CSV.'],
+      ['Preview the file', 'Right-click the destination table and choose Import CSV. Confirm the destination above the file picker. Choose a UTF-8 comma-delimited file with at most 10,000 data rows and a maximum size of 5 MB and set First row contains headers to match it. Choose Preview CSV.'],
       ['Check the mapping', 'Match the incoming fields to destination columns. Check dates, leading zeros and required fields. Decide whether empty fields should become NULL. An empty string may be meaningful in a text column.'],
       ['Validate and import', 'After changing a mapping, choose Validate Mapping. Resolve validation errors and check the row count on the Import button. Import once, then query the destination by a known key to verify a few records.'],
     ],

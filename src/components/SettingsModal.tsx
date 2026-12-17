@@ -168,7 +168,6 @@ export function SettingsModal({ appVersion }: { appVersion: string }) {
     baseUrl: AI_PROVIDER_PRESETS.openai.baseUrl,
   });
 
-
   const fetchModels = useCallback(async (targetProvider: string, targetBaseUrl: string, targetApiKey?: string) => {
     const normalizedUrl = targetBaseUrl.trim();
     const requestId = ++modelsRequestSeqRef.current;
