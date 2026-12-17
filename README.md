@@ -6,23 +6,17 @@ DB Explorer is a desktop SQL client for Windows and macOS. Organize scripts and 
 
 <p align="center"><img src="docs/images/db-explorer-hero.jpg" alt="DB Explorer hero illustration showing connected databases, SQL and query results" width="85%"></p>
 
-## Screenshots
-
-The workspace uses the built-in Sample Store database, so you can explore the editor and result grid without configuring a connection.
-
-![DB Explorer showing the Sample Store SQL editor, query results and project sidebar](docs/screenshots/db-explorer-workspace.png)
-
-The searchable guide covers the app's workflows, from connecting a database to reviewing changes.
-
-![DB Explorer's searchable in-app help guide](docs/screenshots/db-explorer-help.png)
-
 ## Help
 
 Open **Help → DB Explorer Help** or press **F1** to search the built-in guide. **Help → Check for Updates** opens a separate dialog with the installed version, release information and available installation options.
 
+![DB Explorer's searchable in-app help guide](docs/screenshots/db-explorer-help.png)
+
 ### Try it with Sample Store
 
 On first launch, DB Explorer creates **Sample Store (SQLite)**. You can try these steps without a database server or credentials.
+
+![Sample Store workspace showing the SQL editor, query results and project sidebar](docs/screenshots/db-explorer-workspace.png)
 
 1. Choose **Sample Store (SQLite)** in the project picker. Under **SQL Files**, open **Active Customers (Editable)** and choose **Run**.
 2. Double-click a customer name, change it and press Enter. Choose **Preview SQL** to see which row would change. Close the preview and choose **Discard** to leave the database untouched.
@@ -43,6 +37,8 @@ ORDER BY active_customers DESC;
 
 Choose **File → Manage Projects** and create a project in a writable folder. Click **+** beside **Connections**, choose a provider and enter its connection details. Test and save the connection, then expand it in the sidebar.
 
+![Connections sidebar with the Sample Store local SQLite connection and its tables](docs/screenshots/db-explorer-connections.png)
+
 | Provider | What to check |
 | --- | --- |
 | SQL Server, LocalDB or Azure SQL | Server or instance, authentication method and database |
@@ -52,6 +48,8 @@ Choose **File → Manage Projects** and create a project in a writable folder. C
 | SQLite | Full path to the local database file |
 
 For an **SSH tunnel**, select a profile for the jump host and enter the database address as seen from that host. To reuse settings, right-click a connection and choose **Duplicate Connection**, then edit the copy and verify its destination.
+
+![SSH tunnel profile form with safe example values](docs/screenshots/db-explorer-ssh-tunnel.png)
 
 Choosing **Production** enables read-only mode by default. It accepts a single SELECT and blocks app write actions. Use a database account with only the permissions you need. Check the environment badge and database selector before running a script.
 
@@ -112,6 +110,8 @@ On macOS, DB Explorer also checks standard Homebrew and Firebird installation pa
 ### Control AI context
 
 Open the AI assistant from **View** and configure it in **Settings → AI Assistant**. Hosted providers require your own API key (BYOK); DB Explorer supports the OpenAI API, OpenRouter, Anthropic, and Google Gemini. Consumer subscriptions such as ChatGPT Plus are not supported. Local or self-hosted OpenAI-compatible endpoints such as Ollama and LM Studio can be used without a hosted API key. Choose the least data needed for your question. The active SQL editor contents are sent in every exposure tier, including Schema Only. Remove secrets and sensitive SQL literals before asking a question.
+
+![Example AI assistant session using only the Sample Store schema and local fallback](docs/screenshots/db-explorer-ai-example.png)
 
 | Exposure tier | What it permits |
 | --- | --- |
