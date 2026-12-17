@@ -111,7 +111,7 @@ On macOS, DB Explorer also checks standard Homebrew and Firebird installation pa
 
 ### Control AI context
 
-Open the AI assistant from **View** and check the configured endpoint in **Settings**. Choose the least data needed for your question. The active SQL editor contents are sent in every exposure tier, including Schema Only. Remove secrets and sensitive SQL literals before asking a question.
+Open the AI assistant from **View** and configure it in **Settings → AI Assistant**. Hosted providers require your own API key (BYOK); DB Explorer supports the OpenAI API, OpenRouter, Anthropic, and Google Gemini. Consumer subscriptions such as ChatGPT Plus are not supported. Local or self-hosted OpenAI-compatible endpoints such as Ollama and LM Studio can be used without a hosted API key. Choose the least data needed for your question. The active SQL editor contents are sent in every exposure tier, including Schema Only. Remove secrets and sensitive SQL literals before asking a question.
 
 | Exposure tier | What it permits |
 | --- | --- |
