@@ -70,7 +70,7 @@ export function QueryHistoryPanel({ queryRuns, scope }: { queryRuns: QueryRunIte
               type="button"
               aria-pressed={scope === value}
               onClick={() => setActiveHistoryScope(value)}
-              className={`px-2 py-1 ${scope === value ? 'bg-sky-950 text-sky-300' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'}`}
+              className={`px-2 py-1 ${scope === value ? 'bg-sky-500/15 text-sky-300' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'}`}
             >
               {value === 'tab' ? 'This tab' : 'All tabs'}
             </button>
