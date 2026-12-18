@@ -3,6 +3,9 @@ import { createPortal } from 'react-dom';
 
 export interface MenuItem {
   label: string;
+  separator?: boolean;
+  shortcut?: string;
+  checked?: boolean;
   action?: () => void;
   children?: MenuItem[];
   disabledReason?: string;
@@ -15,7 +18,7 @@ export interface MenuAnchor {
   element: HTMLElement;
 }
 
-const menuClass = 'fixed z-[80] max-h-[calc(100vh-8px)] w-56 max-w-[calc(100vw-8px)] overflow-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl';
+const menuClass = 'fixed z-[80] max-h-[calc(100vh-8px)] w-64 max-w-[calc(100vw-8px)] overflow-auto rounded-md border border-zinc-700 bg-zinc-900 py-1 shadow-xl';
 
 function enabledButtons(menu: HTMLElement) {
   return Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
@@ -125,10 +128,12 @@ export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; item
   };
 
   const renderItem = (item: MenuItem, inSubmenu = false) => {
+    if (item.separator) return <div key={item.label} role="separator" className="my-1 border-t border-zinc-800" />;
     const hasSubmenu = !inSubmenu && Boolean(item.children);
     const expanded = hasSubmenu && submenu?.label === item.label;
     return (
-      <button key={item.label} role="menuitem" type="button"
+      <button key={item.label} role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'} type="button"
+        aria-checked={item.checked}
         aria-haspopup={hasSubmenu ? 'menu' : undefined}
         aria-expanded={hasSubmenu ? expanded : undefined}
         aria-controls={expanded ? flyoutId : undefined}
@@ -154,7 +159,11 @@ export function ContextMenu({ anchor, items, close }: { anchor: MenuAnchor; item
           item.destructive ? 'text-red-400 enabled:hover:bg-red-600 enabled:hover:text-white focus-visible:bg-red-600 focus-visible:text-white'
             : 'text-zinc-200 enabled:hover:bg-sky-600 enabled:hover:text-white focus-visible:bg-sky-600 focus-visible:text-white aria-expanded:bg-sky-600 aria-expanded:text-white'
         }`}>
-        <span>{item.label}</span>
+        <span className="truncate">
+          {item.checked !== undefined && <span aria-hidden="true" className="inline-block w-4">{item.checked ? '✓' : ''}</span>}
+          {item.label}
+        </span>
+        {item.shortcut && <span className="ml-2 shrink-0 whitespace-nowrap text-[10px] text-zinc-500">{item.shortcut}</span>}
         {hasSubmenu && <span aria-hidden="true">›</span>}
       </button>
     );

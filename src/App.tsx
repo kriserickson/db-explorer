@@ -16,7 +16,7 @@ import { SqlEditorPane, type EditorEditAction, type SqlEditorPaneHandle } from '
 import { SshProfileModal } from './components/SshProfileModal';
 import { TopBar } from './components/TopBar';
 import { useDialogStore } from './store/useDialogStore';
-import { useWorkspaceStore } from './store/useWorkspaceStore';
+import { flushAllBackups, useWorkspaceStore } from './store/useWorkspaceStore';
 import { useAzureFirewallProgress } from './utils/azureFirewall';
 import { useColorMode } from './utils/appearance';
 import {
@@ -38,11 +38,27 @@ const EDIT_ACTION_MAP: Record<string, EditorEditAction> = {
   'edit-select-all': 'selectAll',
 };
 
+async function closeApp(command: 'exit_app' | 'confirm_app_close') {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([flushAllBackups(), new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 2500);
+    })]);
+  } finally {
+    clearTimeout(timer);
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke(command);
+  }
+}
+
 export function App() {
   const {
     projects,
     activeProjectId,
     bootstrap,
+    sidebarWidth, setSidebarWidth,
+    aiWidth, setAiWidth,
+    editorHeight, setEditorHeight,
     showLeftSidebar,
     showBottomPanel,
     showAiPanel,
@@ -61,9 +77,6 @@ export function App() {
     document.documentElement.dataset.theme = theme;
   }, [colorMode, theme]);
 
-  const [sidebarWidth, setSidebarWidth] = useState(290);
-  const [aiWidth, setAiWidth] = useState(330);
-  const [editorHeight, setEditorHeight] = useState(340);
   const [appVersion, setAppVersion] = useState(sourceVersion);
   const [devtoolsAvailable, setDevtoolsAvailable] = useState(false);
 
@@ -83,12 +96,6 @@ export function App() {
 
   const lastActionRef = useRef<{ id: string; at: number } | null>(null);
   const sqlEditorRef = useRef<SqlEditorPaneHandle>(null);
-
-  const resetPaneSizes = useCallback(() => {
-    setSidebarWidth(290);
-    setAiWidth(330);
-    setEditorHeight(340);
-  }, []);
 
   const triggerEditCommand = useCallback((action: EditorEditAction) => {
     if (sqlEditorRef.current?.triggerEditAction(action)) {
@@ -178,9 +185,11 @@ export function App() {
         case 'view-toggle-ai':
           st.setShowAiPanel(!st.showAiPanel);
           break;
+        case 'view-toggle-toolbar':
+          st.setShowEditorToolbar(!st.showEditorToolbar);
+          break;
         case 'view-reset-layout':
           st.resetLayout();
-          resetPaneSizes();
           break;
         case 'view-fullscreen':
           if (isTauriRuntime()) {
@@ -236,19 +245,36 @@ export function App() {
           break;
         case 'app-exit':
           if (isTauriRuntime()) {
-            void import('@tauri-apps/api/core')
-              .then(({ invoke }) => invoke('exit_app'))
-              .catch(() => {});
+            void closeApp('exit_app').catch((error) => st.setStatusMessage(String(error)));
           }
           break;
       }
     },
-    [resetPaneSizes, triggerEditCommand]
+    [triggerEditCommand]
   );
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  useEffect(() => {
+    const flush = () => void flushAllBackups();
+    const onVisibility = () => { if (document.hidden) flush(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flush);
+    let disposed = false;
+    const listener = isTauriRuntime() && import('@tauri-apps/api/event').then(({ listen }) =>
+      listen('app-close-requested', () => {
+        if (!disposed) void closeApp('confirm_app_close').catch((error) =>
+          useWorkspaceStore.getState().setStatusMessage(String(error)));
+      }));
+    return () => {
+      disposed = true;
+      if (listener) void listener.then((unlisten) => unlisten());
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flush);
+    };
+  }, []);
 
   // Keep native macOS menu items (New Connection, New/Open SQL File) enabled only when a project is active
   useEffect(() => {
@@ -337,7 +363,6 @@ export function App() {
   return (
     <div className="flex h-screen w-screen flex-col bg-zinc-950 text-zinc-100">
       <TopBar
-        onResetSizes={resetPaneSizes}
         onMenuAction={dispatchMenuAction}
         devtoolsAvailable={devtoolsAvailable}
       />
@@ -348,7 +373,7 @@ export function App() {
             <Sidebar width={sidebarWidth} />
             <SplitHandle
               direction="horizontal"
-              onDrag={(d) => setSidebarWidth((w) => clamp(w + d, 210, 520))}
+              onDrag={(d) => setSidebarWidth(clamp(useWorkspaceStore.getState().sidebarWidth + d, 210, 520))}
               onReset={() => setSidebarWidth(290)}
             />
           </>
@@ -360,7 +385,7 @@ export function App() {
             <>
               <SplitHandle
                 direction="vertical"
-                onDrag={(d) => setEditorHeight((h) => clamp(h + d, 160, Math.max(220, window.innerHeight - 220)))}
+                onDrag={(d) => setEditorHeight(clamp(useWorkspaceStore.getState().editorHeight + d, 160, Math.max(220, window.innerHeight - 220)))}
                 onReset={() => setEditorHeight(340)}
               />
               <ResultsGrid />
@@ -372,7 +397,7 @@ export function App() {
           <>
             <SplitHandle
               direction="horizontal"
-              onDrag={(d) => setAiWidth((w) => clamp(w - d, 240, 540))}
+              onDrag={(d) => setAiWidth(clamp(useWorkspaceStore.getState().aiWidth - d, 240, 540))}
               onReset={() => setAiWidth(330)}
             />
             <AiChatPanel width={aiWidth} />

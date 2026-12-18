@@ -99,6 +99,7 @@ export function TopBar({ onResetSizes, onMenuAction, devtoolsAvailable = false }
     showLeftSidebar,
     showBottomPanel,
     showAiPanel,
+    showEditorToolbar,
     keybindings,
     setShowLeftSidebar,
     setShowBottomPanel,
@@ -174,6 +175,7 @@ export function TopBar({ onResetSizes, onMenuAction, devtoolsAvailable = false }
   const settingsKbd = kbd('open-settings');
   const sidebarKbd = kbd('view-toggle-sidebar');
   const resultsKbd = kbd('view-toggle-results');
+  const toolbarKbd = kbd('view-toggle-toolbar');
   const aiKbd = kbd('view-toggle-ai');
 
   return (
@@ -524,6 +526,22 @@ export function TopBar({ onResetSizes, onMenuAction, devtoolsAvailable = false }
                     Toggle AI Assistant
                   </span>
                   {aiKbd && <kbd className="text-[10px] text-zinc-500">{aiKbd}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={showEditorToolbar}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => runAction('view-toggle-toolbar')}
+                  className={itemClass}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="flex h-3.5 w-3.5 items-center justify-center">
+                      {showEditorToolbar && <Check className="h-3.5 w-3.5 text-sky-400" />}
+                    </span>
+                    Toggle Tab Button Bar
+                  </span>
+                  {toolbarKbd && <kbd className="text-[10px] text-zinc-500">{toolbarKbd}</kbd>}
                 </button>
                 <div className="my-1 border-t border-zinc-800" />
                 <button

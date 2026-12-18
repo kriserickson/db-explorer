@@ -100,6 +100,18 @@ export function CommandPalette() {
     };
 
     list.push({
+      id: 'act:toggle-toolbar',
+      group: 'Actions',
+      label: 'Toggle Tab Button Bar',
+      subtitle: `Show or hide the editor toolbar${fmt('view-toggle-toolbar')}`,
+      icon: 'action',
+      run: () => {
+        const state = useWorkspaceStore.getState();
+        state.setShowEditorToolbar(!state.showEditorToolbar);
+      },
+    });
+
+    list.push({
       id: 'act:format-sql',
       group: 'Actions',
       label: 'Format SQL',

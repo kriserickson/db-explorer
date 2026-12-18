@@ -3,16 +3,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use keyring::Entry;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
-#[cfg(target_os = "macos")]
-use tauri::Emitter;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
@@ -35,6 +33,45 @@ struct EngineState {
     connection: EngineConnection,
     child: Mutex<Option<CommandChild>>,
     shutting_down: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct CloseGuardState {
+    allow_close: AtomicBool,
+    close_in_progress: AtomicBool,
+}
+
+fn request_graceful_close(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<CloseGuardState>();
+    if state.allow_close.load(Ordering::SeqCst) {
+        return true;
+    }
+
+    let Some(window) = app.get_webview_window("main") else {
+        state.allow_close.store(true, Ordering::SeqCst);
+        return true;
+    };
+
+    if state
+        .close_in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        if window.emit("app-close-requested", ()).is_err() {
+            state.allow_close.store(true, Ordering::SeqCst);
+            return true;
+        }
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3500));
+            let guard = app_handle.state::<CloseGuardState>();
+            if !guard.allow_close.swap(true, Ordering::SeqCst) {
+                app_handle.exit(0);
+            }
+        });
+    }
+
+    false
 }
 
 struct UpdaterState {
@@ -91,7 +128,31 @@ fn toggle_fullscreen(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
+    app.state::<CloseGuardState>().allow_close.store(true, Ordering::SeqCst);
     app.exit(0);
+}
+
+#[tauri::command]
+fn confirm_app_close(app: tauri::AppHandle) {
+    exit_app(app);
+}
+
+#[tauri::command]
+fn reveal_in_file_explorer(path: String, app: tauri::AppHandle) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("A file or directory path is required.".into());
+    }
+    let target = Path::new(trimmed);
+    if !target.exists() {
+        return Err(format!("Path does not exist: {trimmed}"));
+    }
+    if target.is_dir() {
+        app.opener().open_path(trimmed, None::<&str>)
+    } else {
+        app.opener().reveal_item_in_dir(trimmed)
+    }
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -263,6 +324,7 @@ fn build_macos_app_menu<R: tauri::Runtime>(
     let toggle_sidebar = MenuItemBuilder::with_id("view-toggle-sidebar", "Toggle Left Sidebar").build(app)?;
     let toggle_results = MenuItemBuilder::with_id("view-toggle-results", "Toggle Results Panel").build(app)?;
     let toggle_ai = MenuItemBuilder::with_id("view-toggle-ai", "Toggle AI Assistant").build(app)?;
+    let toggle_toolbar = MenuItemBuilder::with_id("view-toggle-toolbar", "Toggle Tab Button Bar").build(app)?;
     let reset_layout = MenuItemBuilder::with_id("view-reset-layout", "Reset Layout").build(app)?;
 
     let view_menu = SubmenuBuilder::new(app, "View")
@@ -271,6 +333,7 @@ fn build_macos_app_menu<R: tauri::Runtime>(
         .item(&toggle_sidebar)
         .item(&toggle_results)
         .item(&toggle_ai)
+        .item(&toggle_toolbar)
         .separator()
         .item(&reset_layout)
         .separator()
@@ -350,6 +413,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
+        .manage(CloseGuardState::default())
         .manage(UpdaterState {
             enabled: updater_enabled,
         });
@@ -468,6 +532,13 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && !request_graceful_close(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .on_menu_event(|app, event| {
             #[cfg(target_os = "macos")]
             {
@@ -500,14 +571,21 @@ pub fn run() {
             open_log_folder_command,
             toggle_fullscreen,
             exit_app,
+            confirm_app_close,
+            reveal_in_file_explorer,
             is_devtools_available,
             open_devtools,
             set_project_menu_items_enabled
         ])
         .build(context)
         .expect("error while building Tauri application")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                if !request_graceful_close(app_handle) {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<EngineState>() {
                     state.shutting_down.store(true, Ordering::Relaxed);
                     if let Ok(mut guard) = state.child.lock() {
@@ -517,6 +595,7 @@ pub fn run() {
                     }
                 }
             }
+            _ => {}
         });
 }
 

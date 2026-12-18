@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -128,6 +128,7 @@ export function Sidebar({ width }: SidebarProps) {
     databasesByConn,
     schemas,
     sqlFilesViewMode,
+    revealedFileRequest,
     tablesCollapsedByDefault,
     selectProject,
     renameProject,
@@ -206,12 +207,48 @@ export function Sidebar({ width }: SidebarProps) {
 
   const fileTree = useMemo(() => buildSqlFileTree(filteredFiles), [filteredFiles]);
 
+  useEffect(() => {
+    if (!revealedFileRequest) return;
+    const { fileId } = revealedFileRequest;
+    if (!activeProject?.files.some((file) => file.id === fileId)) return;
+    if (!filteredFiles.some((file) => file.id === fileId)) {
+      setFileFilter('');
+      return;
+    }
+    if (sqlFilesViewMode === 'tree') {
+      const ancestors: Record<string, boolean> = {};
+      function expand(nodes: SqlTreeNode[]): boolean {
+        return nodes.some((node) => {
+          if (node.kind === 'file') return node.file.id === fileId;
+          if (!expand(node.children)) return false;
+          ancestors[node.path] = true;
+          return true;
+        });
+      }
+      expand(fileTree);
+      if (Object.keys(ancestors).some((path) => expandedFolders[path] !== true)) {
+        setExpandedFolders((prev) => ({ ...prev, ...ancestors }));
+        return;
+      }
+    }
+    const frame = requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(`[data-sql-file-id="${CSS.escape(fileId)}"]`);
+      row?.scrollIntoView({ block: 'nearest' });
+      row?.animate([{ backgroundColor: 'rgb(14 165 233 / 50%)' }, { backgroundColor: 'transparent' }], 1500);
+      useWorkspaceStore.setState({ revealedFileRequest: null });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [revealedFileRequest, activeProject, filteredFiles, fileTree, sqlFilesViewMode, expandedFolders]);
+
   const handleRenameActiveProject = async () => {
     if (!activeProject) return;
     const res = await promptDialog({
-      title: 'Rename Project',
-      fields: [{ key: 'name', label: 'Project Name', defaultValue: activeProject.name, required: true }],
-      confirmLabel: 'Rename',
+      title: 'Edit Project',
+      fields: [
+        { key: 'name', label: 'Project Name', defaultValue: activeProject.name, required: true },
+        { key: 'directory', label: 'Project Directory', defaultValue: activeProject.rootPath, readOnly: true, monospace: true },
+      ],
+      confirmLabel: 'Save',
     });
     if (!res?.name.trim()) return;
     await renameProject(activeProject.id, res.name.trim());
@@ -333,6 +370,7 @@ export function Sidebar({ width }: SidebarProps) {
       return (
         <div
           key={`file:${file.id}`}
+          data-sql-file-id={file.id}
           style={{ paddingLeft: 20 + depth * 14 }}
           onClick={() => activeProject && void openFile(activeProject.id, file.id)}
           title={`${file.displayName} (${file.relativePath})`}
@@ -371,7 +409,7 @@ export function Sidebar({ width }: SidebarProps) {
                 type="button"
                 onClick={() => void handleRenameActiveProject()}
                 className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                title={`Rename "${activeProject.name}"`}
+                title={`Edit "${activeProject.name}"`}
               >
                 <Pencil className="h-3 w-3" />
               </button>
@@ -472,6 +510,7 @@ export function Sidebar({ width }: SidebarProps) {
                   return (
                     <div
                       key={file.id}
+                      data-sql-file-id={file.id}
                       onClick={() => activeProject && void openFile(activeProject.id, file.id)}
                       className={`group flex cursor-pointer items-center justify-between py-1.5 pr-2 ${
                         folder ? 'pl-5' : 'pl-2.5'

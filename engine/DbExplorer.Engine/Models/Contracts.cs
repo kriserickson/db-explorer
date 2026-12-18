@@ -99,6 +99,46 @@ public sealed record ProjectManifest
     public List<SshProfile> SshProfiles { get; init; } = [];
 }
 
+public sealed record PersistedLayoutState(
+    bool ShowLeftSidebar, bool ShowBottomPanel, bool ShowAiPanel, bool ShowEditorToolbar,
+    int SidebarWidth, int AiWidth, int EditorHeight
+);
+
+public sealed record PersistedPreferencesState(
+    string? SqlFilesViewMode = null,
+    string? AppearanceMode = null,
+    string? ColorTheme = null,
+    int? EditorFontSize = null,
+    bool? EditorWordWrap = null,
+    bool? EditorMinimap = null,
+    bool? TablesCollapsedByDefault = null,
+    int? GridPageSize = null,
+    string? AiExposureMode = null,
+    Dictionary<string, string>? Keybindings = null
+);
+
+public sealed record PersistedEditorTab(
+    string TabId, string? FileId, string? ExternalPath, string? ExternalHistoryKey, string Title,
+    string? RelativePath, string? Content, string? SavedContent, bool IsDirty, bool IsPinned,
+    string? ConnectionId, string? Database, List<int>? SelectedStatementIndices = null,
+    List<string>? HistoryQueryIds = null, string? HistoryScope = null, string? BottomTab = null
+);
+
+public sealed record WorkspaceStateSnapshot(
+    int Version,
+    string? ActiveProjectId,
+    PersistedLayoutState? Layout,
+    PersistedPreferencesState? Preferences,
+    Dictionary<string, List<PersistedEditorTab>> TabsByProject,
+    Dictionary<string, string?> ActiveTabIdByProject
+);
+
+public sealed record WorkspaceStateEnvelope(long Revision, DateTimeOffset? UpdatedAt, WorkspaceStateSnapshot? State);
+public sealed record SaveWorkspaceStateRequest(WorkspaceStateSnapshot State, long? ExpectedRevision = null, long? ClientSequence = null);
+public sealed record AutosaveSnapshotRequest(string Content, int MinIntervalSeconds = 30);
+public sealed record AutosaveSnapshotResponse(bool Recorded, FileHistoryItem? Item = null);
+public sealed record DraftRevertResponse(string Content, long HistoryId);
+
 public sealed record CreateProjectRequest(string Name, string RootPath, bool SeedSample = false);
 public sealed record UpdateProjectRequest(string Name);
 public sealed record CreateSqlFileRequest(
@@ -108,7 +148,8 @@ public sealed record CreateSqlFileRequest(
     string? DefaultConnectionId = null,
     string? DefaultDatabase = null,
     string? Folder = null,
-    List<string>? Tags = null
+    List<string>? Tags = null,
+    string? SourceHistoryFileId = null
 );
 public sealed record UpdateSqlFileRequest(
     string Content,
@@ -131,7 +172,7 @@ public sealed record UpsertSshProfileRequest(SshProfile Profile, string? Secret 
 public sealed record DatabaseListResponse(string ConnectionId, DatabaseKind Kind, List<string> Databases);
 public sealed record SshTestResponse(bool Success, string Message, long LatencyMs);
 
-public sealed record SqlFileContentResponse(SqlFileEntry File, string Content);
+public sealed record SqlFileContentResponse(SqlFileEntry File, string Content, bool RecoveredFromBackup = false);
 
 public sealed record FileHistoryItem(
     long Id,
@@ -248,7 +289,8 @@ public sealed record ExecuteQueryRequest(
     string? SortColumn = null,
     string? SortDirection = null,
     string? SessionId = null,
-    List<ResultFilter>? Filters = null
+    List<ResultFilter>? Filters = null,
+    string? HistoryFileId = null
 );
 
 public sealed record QueryResultSet(
@@ -416,10 +458,11 @@ public sealed record ExternalSqlFileInspectResponse(
     string Content,
     bool IsInProject,
     string? ExistingFileId = null,
-    string? RelativePath = null
+    string? RelativePath = null,
+    string? HistoryKey = null
 );
 public sealed record RegisterProjectFileRequest(string FilePath, string? DisplayName = null);
-public sealed record SaveExternalSqlFileRequest(string FilePath, string Content);
+public sealed record SaveExternalSqlFileRequest(string FilePath, string Content, string? ProjectId = null);
 
 public sealed record AiModelsRequest(string Provider, string? BaseUrl = null, string? ApiKey = null);
 public sealed record AiModelInfo(string Id, string? Name, string Source);

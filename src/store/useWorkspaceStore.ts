@@ -1,4 +1,14 @@
 import { create } from 'zustand';
+import {
+  PROJECTLESS_WORKSPACE_KEY,
+  clearRetainedSession,
+  getTabHistoryFileId,
+  installWorkspacePersistence,
+  isTabBusy,
+  restoreScratchTabs,
+  restoreTabs,
+} from './workspacePersistence';
+export { PROJECTLESS_WORKSPACE_KEY, getTabHistoryFileId } from './workspacePersistence';
 import { api } from '../api/client';
 import type {
   AiExposureMode,
@@ -6,6 +16,9 @@ import type {
   DatabaseSchemaResponse,
   ExecuteQueryResponse,
   ProjectManifest,
+  PersistedEditorTab,
+  PersistedLayoutState,
+  PersistedPreferencesState,
   QueryPlanResponse,
   QueryRunItem,
   ResultFilter,
@@ -117,6 +130,8 @@ export interface TabExplainPlan {
 }
 
 export interface EditorTab {
+  isPinned?: boolean;
+  externalHistoryKey?: string | null;
   tabId: string;
   sessionId?: string;
   sessionStatus?: SessionStatus | null;
@@ -132,6 +147,8 @@ export interface EditorTab {
   connectionId: string | null;
   database: string | null;
   isExecuting: boolean;
+  pendingSessionOps?: number;
+  isResettingSession?: boolean;
   activeQueryId: string | null;
   historyQueryIds?: string[];
   historyScope?: QueryHistoryScope;
@@ -149,7 +166,8 @@ export function getQueryHistoryRuns(runs: QueryRunItem[], tab: EditorTab | null)
   if (tab.historyScope === 'all') return runs;
   // A saved console also owns its earlier scratch runs, which have no file ID.
   const ids = new Set(tab.historyQueryIds);
-  return runs.filter((run) => (tab.fileId != null && run.fileId === tab.fileId) || ids.has(run.id));
+  const historyId = getTabHistoryFileId(tab);
+  return runs.filter((run) => (historyId != null && run.fileId === historyId) || ids.has(run.id));
 }
 
 function queryAttempt(tab: EditorTab, queryId: string) {
@@ -185,7 +203,61 @@ let scratchCounter = 1;
 let explainNonce = 1;
 const explainAbortByTab = new Map<string, AbortController>();
 
-interface WorkspaceState {
+let bootstrapPromise: Promise<void> | null = null;
+
+const defaultLayout: PersistedLayoutState = {
+  showLeftSidebar: true, showBottomPanel: true, showAiPanel: false, showEditorToolbar: true,
+  sidebarWidth: 290, aiWidth: 330, editorHeight: 340,
+};
+
+function restorePreferences(prefs: PersistedPreferencesState) {
+  const { keybindings, colorTheme, ...other } = prefs;
+  const bindings = keybindings ? { ...DEFAULT_KEYBINDINGS, ...keybindings } : undefined;
+  if (bindings) saveStoredKeybindings(bindings);
+  const restored = {
+    ...other,
+    ...(colorTheme === 'blue' || colorTheme === 'teal' || colorTheme === 'violet'
+      ? { colorTheme: colorTheme as ColorTheme } : {}),
+  };
+  for (const [key, value] of Object.entries(restored)) writeStoredPref(`dbexplorer.${key}`, value);
+  return { ...restored, ...(bindings && { keybindings: bindings }) };
+}
+
+export interface HistoryTarget {
+  projectId: string;
+  fileId: string;
+  tabId?: string | null;
+  title: string;
+  isTrackedFile: boolean;
+}
+
+export function tabHistoryTarget(projectId: string, tab: EditorTab): HistoryTarget | null {
+  const fileId = getTabHistoryFileId(tab);
+  if (!fileId) return null;
+  return { projectId, fileId, tabId: tab.tabId, title: tab.title, isTrackedFile: !!tab.fileId };
+}
+
+export interface WorkspaceState extends PersistedLayoutState {
+  workspaceHydrated: boolean;
+  workspaceRevision: number;
+  preservedTabsByProject: Record<string, PersistedEditorTab[]>;
+  historyTarget: HistoryTarget | null;
+  revealedFileRequest: { fileId: string; nonce: number } | null;
+  revealFileInExplorer: (fileId: string) => void;
+  setShowEditorToolbar: (open: boolean) => void;
+  setSidebarWidth: (width: number) => void;
+  setAiWidth: (width: number) => void;
+  setEditorHeight: (height: number) => void;
+  togglePinTab: (tabId: string) => void;
+  closeOtherTabs: (tabId: string) => Promise<void>;
+  closeTabsToRight: (tabId: string) => Promise<void>;
+  closeSavedTabs: () => Promise<void>;
+  closeAllTabs: () => Promise<void>;
+  saveTab: (tabId: string, trigger?: string, label?: string) => Promise<void>;
+  formatTabSql: (tabId: string) => void;
+  setTabConnection: (tabId: string, connectionId: string | null, database?: string | null) => void;
+  setTabDatabase: (tabId: string, database: string | null) => void;
+  resetTabSession: (tabIdOverride?: string) => Promise<void>;
   projects: ProjectManifest[];
   activeProjectId: string | null;
   tabs: EditorTab[];
@@ -202,9 +274,6 @@ interface WorkspaceState {
   showSshModal: boolean;
   editingSshProfileId: string | null;
   showCommandPalette: boolean;
-  showLeftSidebar: boolean;
-  showBottomPanel: boolean;
-  showAiPanel: boolean;
   showSettingsModal: boolean;
   settingsTab: SettingsTab;
   showAiSettingsModal: boolean;
@@ -248,6 +317,7 @@ interface WorkspaceState {
     connectionId?: string | null;
     database?: string | null;
     externalPath?: string | null;
+    externalHistoryKey?: string | null;
     projectId?: string | null;
     refreshSchemaAfterRun?: boolean;
   }) => void;
@@ -283,12 +353,15 @@ interface WorkspaceState {
   setGridPageSize: (pageSize: number) => Promise<void>;
   filterActiveResult: (filters: ResultFilter[]) => Promise<void>;
   sortActiveResult: (columnName: string | null, direction: 'asc' | 'desc' | null) => Promise<void>;
-  cancelActiveQuery: () => Promise<void>;
+  cancelActiveQuery: (tabIdOverride?: string) => Promise<void>;
   executeTabTransactionAction: (
     action: 'begin' | 'commit' | 'rollback' | 'set_autocommit',
-    autoCommit?: boolean
+    autoCommit?: boolean,
+    tabIdOverride?: string
   ) => Promise<void>;
   updateTabSessionStatus: (projectId: string, tabId: string, session: SessionStatus) => void;
+  beginTabSessionOp: (projectId: string, tabId: string) => void;
+  endTabSessionOp: (projectId: string, tabId: string) => void;
   resetActiveTabSession: () => Promise<void>;
   toggleTabStatementSelection: (tabId: string, statementIndex: number, rangeAnchorIndex?: number | null) => void;
   setTabSelectedStatements: (tabId: string, indices: number[]) => void;
@@ -311,7 +384,7 @@ interface WorkspaceState {
   markResultStale: (projectId: string, tabId: string, queryId: string) => void;
 
   // Modals & UI
-  openHistoryModal: (fileId: string | null) => void;
+  openHistoryModal: (fileId: string | HistoryTarget | null) => void;
   openConnectionModal: (editing?: ConnectionConfig | null) => void;
   closeConnectionModal: () => void;
   setShowProjectModal: (open: boolean) => void;
@@ -344,12 +417,13 @@ interface WorkspaceState {
   requestAiFixForError: (snapshot: Omit<AiFixRequestSnapshot, 'prompt' | 'nonce'>) => void;
   consumePendingAiFixPrompt: () => void;
   setAiEndpointScopeKey: (scopeKey: string) => void;
-  createManualCheckpoint: (fileId?: string | null) => Promise<void>;
+  createManualCheckpoint: (target?: string | { tabId?: string; fileId?: string } | null) => Promise<void>;
   setAiExposureMode: (mode: AiExposureMode) => void;
   setStatusMessage: (msg: string) => void;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
+  let selectionGeneration = 0;
   const updateTab = (tabId: string, updater: (t: EditorTab) => EditorTab) => {
     set((s) => {
       const nextTabs = s.tabs.map((t) => (t.tabId === tabId ? updater(t) : t));
@@ -379,6 +453,84 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           [projectId]: stored.map((t) => (t.tabId === tabId ? updater(t) : t)),
         },
       };
+    });
+  };
+
+  const closeMatching = async (matches: (tab: EditorTab, index: number) => boolean, bulk = true) => {
+    const { activeProjectId, tabs } = get();
+    const candidates = tabs.filter((tab, index) => (!bulk || !tab.isPinned) && matches(tab, index));
+    if (!candidates.length) return;
+    const transactions = candidates.filter((tab) => tab.sessionStatus?.inTransaction);
+    const executing = candidates.filter((tab) => isTabBusy(tab));
+    const unsaved = candidates.filter((tab) => tab.isDirty || (bulk && !tab.fileId && !tab.externalPath));
+    const summarize = (group: EditorTab[]) => group.map((tab) => tab.title).join(', ');
+    if (transactions.length || executing.length || unsaved.length) {
+      const single = candidates.length === 1;
+      const confirmed = await confirmDialog({
+        title: transactions.length
+          ? (single ? 'Close Tab with Uncommitted Transaction?' : 'Close Tabs with Uncommitted Transactions?')
+          : executing.length
+            ? (single ? 'Close Tab with Running Operation?' : 'Close Tabs with Running Operations?')
+            : (single ? 'Close Unsaved Tab?' : 'Close Unsaved Tabs?'),
+        message: [
+          transactions.length && `Roll back ${transactions.length} transaction(s) in ${summarize(transactions)}.`,
+          executing.length && `Cancel ${executing.length} in-flight operation(s) in ${summarize(executing)}.`,
+          unsaved.length && `Discard ${unsaved.length} unsaved buffer(s) in ${summarize(unsaved)}.`,
+        ].filter(Boolean).join('\n'),
+        confirmLabel: transactions.length ? 'Rollback & Close' : executing.length ? 'Cancel & Close' : 'Discard & Close',
+        destructive: true,
+      });
+      if (!confirmed || get().activeProjectId !== activeProjectId) return;
+    }
+    const confirmedById = new Map(
+      candidates.map((tab) => [
+        tab.tabId,
+        {
+          content: tab.content,
+          isDirty: tab.isDirty,
+          inTx: Boolean(tab.sessionStatus?.inTransaction),
+          wasBusy: isTabBusy(tab),
+        },
+      ])
+    );
+    await flushDrafts();
+    const current = get();
+    if (current.activeProjectId !== activeProjectId) return;
+    const closing = current.tabs.filter((tab, index) => {
+      const snap = confirmedById.get(tab.tabId);
+      if (!snap || (bulk && tab.isPinned) || !matches(tab, index)) return false;
+      if (tab.content !== snap.content) return false;
+      if (tab.isDirty && !snap.isDirty) return false;
+      if (tab.sessionStatus?.inTransaction && !snap.inTx) return false;
+      if (isTabBusy(tab) && !snap.wasBusy) return false;
+      return true;
+    });
+    if (!closing.length) return;
+    for (const tab of closing) {
+      if (activeProjectId) clearRetainedSession(activeProjectId, tab.tabId);
+      if (tab.sessionId) void api.closeSession?.(tab.sessionId).catch(() => {});
+    }
+    const remaining = current.tabs.filter((tab) => !closing.includes(tab));
+    const index = current.tabs.findIndex((tab) => tab.tabId === current.activeTabId);
+    const next = current.tabs.slice(index).find((tab) => !closing.includes(tab)) ?? remaining.at(-1);
+    const activeTabId = next?.tabId ?? null;
+    const nextTabsByProject = { ...current.tabsByProject };
+    const nextActiveByProject = { ...current.activeTabIdByProject };
+    const nextPreserved = { ...current.preservedTabsByProject };
+    if (activeProjectId) {
+      nextTabsByProject[activeProjectId] = remaining;
+      nextActiveByProject[activeProjectId] = activeTabId;
+    } else {
+      nextTabsByProject[PROJECTLESS_WORKSPACE_KEY] = remaining;
+      delete nextPreserved[PROJECTLESS_WORKSPACE_KEY];
+      nextActiveByProject[PROJECTLESS_WORKSPACE_KEY] = activeTabId;
+    }
+    set({
+      tabs: remaining,
+      activeTabId,
+      tabsByProject: nextTabsByProject,
+      activeTabIdByProject: nextActiveByProject,
+      preservedTabsByProject: nextPreserved,
     });
   };
 
@@ -413,6 +565,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       sessionId?: string | null;
       filters?: ResultFilter[];
       preserveResultOnError?: boolean;
+      recordHistory?: boolean;
     }
   ) => {
     let queryId = generateQueryId();
@@ -423,6 +576,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     const currentTabs = get().activeProjectId === projectId ? get().tabs : (get().tabsByProject[projectId] ?? []);
     const targetTab = currentTabs.find((t) => t.tabId === tabId);
+    if (targetTab?.isResettingSession) return;
     const kind = get().projects.find((project) => project.id === projectId)
       ?.connections.find((connection) => connection.id === connectionId)?.kind;
     const isTabTarget = Boolean(
@@ -454,13 +608,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     set({ statusMessage: 'Executing query...' });
 
     try {
+      const resolvedHistoryId = queryOpts?.recordHistory === false
+        ? null
+        : (targetTab ? getTabHistoryFileId(targetTab) : fileId);
       const execute = () => api.executeQuery(projectId, connectionId, sql, fileId, database, queryId, {
         page,
         pageSize,
         sortColumn,
         sortDirection,
         sessionId,
-        filters: queryOpts?.filters,
+        ...(resolvedHistoryId && resolvedHistoryId !== fileId ? { historyFileId: resolvedHistoryId } : {}),
+        ...(queryOpts?.filters !== undefined ? { filters: queryOpts.filters } : {}),
       });
       let result = await execute();
       if (result.azureFirewall && await offerAzureFirewallRule(result.azureFirewall)) {
@@ -499,21 +657,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         canPageAndSort: Boolean(result.canPageAndSort),
         filters: queryOpts?.filters,
       };
-      updateProjectTab(projectId, tabId, (t) =>
-        t.activeQueryId === queryId
-          ? {
-              ...t,
-              isExecuting: false,
-              database: ownsTabSession ? liveDatabase : t.database,
-              sessionStatus: ownsTabSession ? (result.session ?? t.sessionStatus ?? null) : t.sessionStatus,
-              queryResult: result,
-              resultTarget: target,
-              resultStale: false,
-              activeResultSetIndex: 0,
-              stagedByResult: {},
-            }
-          : t
-      );
+      updateProjectTab(projectId, tabId, (t) => {
+        if (t.activeQueryId !== queryId) return t;
+        const sessionStillMatches = Boolean(ownsTabSession && (t.sessionId ?? t.tabId) === sessionId);
+        return {
+          ...t,
+          isExecuting: false,
+          database: sessionStillMatches ? liveDatabase : t.database,
+          sessionStatus: sessionStillMatches ? (result.session ?? t.sessionStatus ?? null) : t.sessionStatus,
+          queryResult: result,
+          resultTarget: target,
+          resultStale: false,
+          activeResultSetIndex: 0,
+          stagedByResult: {},
+        };
+      });
       if (liveDatabase && liveDatabase !== database && !get().schemas[schemaCacheKey(connectionId, liveDatabase)]) {
         void get().refreshSchema(connectionId, false, liveDatabase);
       }
@@ -566,9 +724,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     showSshModal: false,
     editingSshProfileId: null,
     showCommandPalette: false,
-    showLeftSidebar: true,
-    showBottomPanel: true,
-    showAiPanel: false,
+    ...defaultLayout,
+    showEditorToolbar: readStoredPref('dbexplorer.showEditorToolbar', true),
+    workspaceHydrated: false,
+    workspaceRevision: 0,
+    preservedTabsByProject: {},
+    historyTarget: null,
+    revealedFileRequest: null,
     showSettingsModal: false,
     settingsTab: 'general',
     showAiSettingsModal: false,
@@ -595,66 +757,108 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     engineError: null,
     statusMessage: 'Connecting to C# engine...',
 
-    bootstrap: async () => {
-      try {
-        const [projects, aiSettings] = await Promise.all([
-          api.listProjects(),
-          api.getAiSettings().catch(() => null),
-        ]);
-        const aiScope = aiSettings
-          ? `${aiSettings.provider}::${aiSettings.boundOrigin ?? aiSettings.baseUrl ?? ''}`
-          : 'default';
-        if (projects.length > 0) {
+    bootstrap: () => {
+      if (bootstrapPromise) return bootstrapPromise;
+      bootstrapPromise = (async () => {
+        set({ workspaceHydrated: false });
+        try {
+          const [projects, aiSettings, envelope] = await Promise.all([
+            api.listProjects(), api.getAiSettings().catch(() => null), api.getWorkspaceState?.(),
+          ]);
+          const current = get();
+          const saved = envelope?.state;
+          const live = current.tabs.length > 0 || Object.values(current.tabsByProject).some((tabs) => tabs.length);
+          const restore = saved && !live;
+          const preservedTabsByProject = { ...saved?.tabsByProject, ...current.preservedTabsByProject };
+          if (live) {
+            for (const id of Object.keys(current.tabsByProject)) delete preservedTabsByProject[id];
+            if (current.activeProjectId) delete preservedTabsByProject[current.activeProjectId];
+          }
+          for (const tab of Object.values(preservedTabsByProject).flat()) {
+            const number = /^Console (\d+)$/.exec(tab.title);
+            if (number) scratchCounter = Math.max(scratchCounter, Number(number[1]) + 1);
+          }
+          if (restore && saved.layout) writeStoredPref('dbexplorer.showEditorToolbar', saved.layout.showEditorToolbar);
           set({
-            projects,
-            aiEndpointScopeKey: aiScope,
-            bootstrapCompleted: true,
-            engineError: null,
-            statusMessage: 'Engine ready',
+            projects, preservedTabsByProject, workspaceRevision: envelope?.revision ?? 0,
+            ...(restore ? {
+              ...saved.layout, ...restorePreferences(saved.preferences ?? {}),
+              tabsByProject: {}, activeProjectId: null, activeTabId: null,
+              activeTabIdByProject: saved.activeTabIdByProject,
+            } : { activeTabIdByProject: { ...saved?.activeTabIdByProject, ...current.activeTabIdByProject } }),
+            aiEndpointScopeKey: aiSettings
+              ? `${aiSettings.provider}::${aiSettings.boundOrigin ?? aiSettings.baseUrl ?? ''}` : 'default',
+            engineError: null, statusMessage: 'Engine ready',
           });
-          const currentId = get().activeProjectId;
-          const targetId = currentId && projects.some((p) => p.id === currentId) ? currentId : projects[0].id;
-          await get().selectProject(targetId);
-        } else {
-          set({
-            projects: [],
-            activeProjectId: null,
-            tabs: [],
-            activeTabId: null,
-            queryRuns: [],
-            aiEndpointScopeKey: aiScope,
-            bootstrapCompleted: true,
-            engineError: null,
-            showProjectModal: true,
-            showConnectionModal: false,
-            showSshModal: false,
-            statusMessage: 'No project open — create or open a project to get started.',
-          });
+          if (projects.length) {
+            const id = restore ? saved.activeProjectId : current.activeProjectId;
+            await get().selectProject(projects.find((p) => p.id === id)?.id ?? projects[0].id);
+          } else {
+            const restoredScratch =
+              restore && preservedTabsByProject[PROJECTLESS_WORKSPACE_KEY]?.length
+                ? restoreScratchTabs(preservedTabsByProject[PROJECTLESS_WORKSPACE_KEY], generateSessionId)
+                : null;
+            const nextPreserved = { ...preservedTabsByProject };
+            if (restoredScratch) delete nextPreserved[PROJECTLESS_WORKSPACE_KEY];
+            const nextTabs = restoredScratch ?? (live && !current.activeProjectId ? current.tabs : []);
+            const savedActiveScratch = saved?.activeTabIdByProject?.[PROJECTLESS_WORKSPACE_KEY] ?? null;
+            const nextActive = restoredScratch
+              ? (restoredScratch.find((t) => t.tabId === savedActiveScratch)?.tabId ?? restoredScratch[0]?.tabId ?? null)
+              : (live && !current.activeProjectId ? current.activeTabId : null);
+            set({
+              activeProjectId: null,
+              preservedTabsByProject: nextPreserved,
+              tabs: nextTabs,
+              activeTabId: nextActive,
+              queryRuns: [],
+              showProjectModal: true, showConnectionModal: false, showSshModal: false,
+              statusMessage: 'No project open — create or open a project to get started.',
+            });
+          }
+          set({ workspaceHydrated: true, bootstrapCompleted: true });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          set((s) => ({
+            bootstrapCompleted: true, workspaceHydrated: false, engineError: message,
+            showProjectModal: s.projects.length === 0 || s.showProjectModal,
+            statusMessage: `Workspace initialization failed: ${message}`,
+          }));
         }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        set((s) => ({
-          bootstrapCompleted: true,
-          engineError: message,
-          showProjectModal: s.projects.length === 0 ? true : s.showProjectModal,
-          statusMessage: `Engine unreachable: ${message}`,
-        }));
-      }
+      })().finally(() => { bootstrapPromise = null; });
+      return bootstrapPromise;
     },
 
     reloadProjects: async () => {
       const projects = await api.listProjects();
       if (projects.length === 0) {
-        set({
-          projects: [],
-          activeProjectId: null,
-          tabs: [],
-          activeTabId: null,
-          queryRuns: [],
-          engineError: null,
-          showProjectModal: true,
-          showConnectionModal: false,
-          showSshModal: false,
+        set((s) => {
+          const keepLiveScratch = s.activeProjectId === null && s.tabs.length > 0;
+          const savedScratch = s.tabsByProject[PROJECTLESS_WORKSPACE_KEY]
+            ?? (s.preservedTabsByProject[PROJECTLESS_WORKSPACE_KEY]?.length
+              ? restoreScratchTabs(s.preservedTabsByProject[PROJECTLESS_WORKSPACE_KEY], generateSessionId)
+              : null);
+          const nextTabsByProject = { ...s.tabsByProject };
+          delete nextTabsByProject[PROJECTLESS_WORKSPACE_KEY];
+          const nextPreserved = { ...s.preservedTabsByProject };
+          delete nextPreserved[PROJECTLESS_WORKSPACE_KEY];
+          const nextTabs = keepLiveScratch ? s.tabs : (savedScratch ?? []);
+          const savedActive = s.activeTabIdByProject[PROJECTLESS_WORKSPACE_KEY] ?? null;
+          const nextActive = keepLiveScratch
+            ? s.activeTabId
+            : (nextTabs.find((t) => t.tabId === savedActive)?.tabId ?? nextTabs[0]?.tabId ?? null);
+          return {
+            projects: [],
+            activeProjectId: null,
+            tabsByProject: nextTabsByProject,
+            preservedTabsByProject: nextPreserved,
+            tabs: nextTabs,
+            activeTabId: nextActive,
+            queryRuns: [],
+            engineError: null,
+            showProjectModal: true,
+            showConnectionModal: false,
+            showSshModal: false,
+          };
         });
       } else {
         set({ projects, engineError: null });
@@ -663,23 +867,137 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     selectProject: async (projectId) => {
-      const state = get();
+      let state = get();
       const project = state.projects.find((p) => p.id === projectId);
       if (!project) return;
-      if (state.activeProjectId === projectId && state.tabs.length > 0) return;
+      if (state.activeProjectId === projectId && state.tabs.length > 0) {
+        selectionGeneration++;
+        return;
+      }
 
+      const selection = ++selectionGeneration;
+      let restored: Awaited<ReturnType<typeof restoreTabs>> | undefined;
+      let mergedDeferredTabs: EditorTab[] | undefined;
+      let mergedDeferredNotices: string[] = [];
+      let mergedDeferredActive: string | null | undefined;
+      while (true) {
+        const saved = state.preservedTabsByProject[projectId];
+        if (saved) {
+          try {
+            restored = await restoreTabs(project, saved, generateSessionId);
+          } catch (error) {
+            if (!get().workspaceHydrated) throw error;
+            set({ statusMessage: `Could not restore ${project.name}: ${error}` });
+            return;
+          }
+          if (selection !== selectionGeneration) return;
+          state = get();
+          if (state.preservedTabsByProject[projectId] === saved) break;
+          restored = undefined;
+          continue;
+        }
+        const deferred = state.tabsByProject[projectId] ? peekDeferredRemote(projectId) : undefined;
+        if (deferred) {
+          let remoteRestored: Awaited<ReturnType<typeof restoreTabs>>;
+          try {
+            remoteRestored = await restoreTabs(project, deferred.reconciledRemote, generateSessionId);
+          } catch (error) {
+            if (!get().workspaceHydrated) throw error;
+            set({ statusMessage: `Could not restore ${project.name}: ${error}` });
+            return;
+          }
+          if (selection !== selectionGeneration) return;
+          state = get();
+          if (peekDeferredRemote(projectId) !== deferred || state.preservedTabsByProject[projectId]) {
+            continue;
+          }
+          const latestLive = state.tabsByProject[projectId] ?? [];
+          const latestLiveById = new Map(latestLive.map((t) => [t.tabId, t]));
+          const restoredById = new Map(remoteRestored.tabs.map((t) => [t.tabId, t]));
+          const merged: EditorTab[] = [];
+          const seen = new Set<string>();
+          for (const item of deferred.reconciledRemote) {
+            const live = latestLiveById.get(item.tabId);
+            const r = restoredById.get(item.tabId);
+            if (live && (isTabBusy(live) || live.sessionStatus?.inTransaction)) {
+              if (r) {
+                const mergedHistoryIds = Array.from(
+                  new Set([...(r.historyQueryIds ?? []), ...(live.historyQueryIds ?? [])])
+                );
+                merged.push({
+                  ...r,
+                  connectionId: live.connectionId,
+                  database: live.database,
+                  sessionId: live.sessionId,
+                  sessionStatus: live.sessionStatus,
+                  isExecuting: live.isExecuting,
+                  pendingSessionOps: live.pendingSessionOps,
+                  isResettingSession: live.isResettingSession,
+                  activeQueryId: live.activeQueryId,
+                  queryResult: live.queryResult,
+                  resultTarget: live.resultTarget,
+                  resultStale: live.resultStale,
+                  activeResultSetIndex: live.activeResultSetIndex,
+                  stagedByResult: live.stagedByResult,
+                  explainPlan: live.explainPlan,
+                  historyQueryIds: mergedHistoryIds,
+                });
+              } else {
+                merged.push(live);
+              }
+              seen.add(item.tabId);
+              continue;
+            }
+            if (r) {
+              merged.push(r);
+              seen.add(item.tabId);
+            }
+          }
+          for (const live of latestLive) {
+            if (!seen.has(live.tabId) && (isTabBusy(live) || live.sessionStatus?.inTransaction)) {
+              merged.push(live);
+            }
+          }
+          remoteRestored.consumeRetainedSessions();
+          clearDeferredRemote(projectId);
+          acknowledgeRestoredProject(projectId, merged);
+          mergedDeferredTabs = merged;
+          mergedDeferredNotices = remoteRestored.notices;
+          mergedDeferredActive = deferred.remoteActive;
+          break;
+        }
+        break;
+      }
+      if (restored) {
+        restored.consumeRetainedSessions();
+        acknowledgeRestoredProject(projectId, restored.tabs);
+      }
+
+      const preservedTabsByProject = { ...state.preservedTabsByProject };
+      delete preservedTabsByProject[projectId];
       const nextTabsByProject = { ...state.tabsByProject };
+      if (restored) nextTabsByProject[projectId] = restored.tabs;
+      else if (mergedDeferredTabs) nextTabsByProject[projectId] = mergedDeferredTabs;
       const nextActiveByProject = { ...state.activeTabIdByProject };
+      if (mergedDeferredActive !== undefined) nextActiveByProject[projectId] = mergedDeferredActive;
       if (state.activeProjectId) {
         nextTabsByProject[state.activeProjectId] = state.tabs;
         nextActiveByProject[state.activeProjectId] = state.activeTabId;
+      } else if (state.tabs.length > 0) {
+        nextTabsByProject[PROJECTLESS_WORKSPACE_KEY] = state.tabs;
+        delete preservedTabsByProject[PROJECTLESS_WORKSPACE_KEY];
+        nextActiveByProject[PROJECTLESS_WORKSPACE_KEY] = state.activeTabId;
       }
 
       const restoredTabs = nextTabsByProject[projectId];
-      const restoredActive = nextActiveByProject[projectId] ?? restoredTabs?.[0]?.tabId ?? null;
+      const restoredActive = restoredTabs?.find((tab) => tab.tabId === nextActiveByProject[projectId])?.tabId
+        ?? restoredTabs?.[0]?.tabId ?? null;
+      const allNotices = [...(restored?.notices ?? []), ...mergedDeferredNotices];
 
       set({
         activeProjectId: projectId,
+        preservedTabsByProject,
+        ...(allNotices.length && { statusMessage: allNotices.join(' ') }),
         tabs: restoredTabs ?? [],
         activeTabId: restoredActive,
         tabsByProject: nextTabsByProject,
@@ -699,12 +1017,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }
       }
 
+      const active = restoredTabs?.find((tab) => tab.tabId === restoredActive);
+      if (active?.connectionId && active.connectionId !== defaultConn?.id) {
+        void get().loadDatabases(active.connectionId);
+        void get().refreshSchema(active.connectionId, false, active.database);
+      }
       if (restoredTabs === undefined) {
         if (project.files.length > 0) {
           await get().openFile(projectId, project.files[0].id);
         } else {
           get().openScratchTab({
-            title: 'Console 1',
             connectionId: defaultConn?.id ?? null,
             database: defaultConn?.database ?? null,
           });
@@ -724,11 +1046,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       set((s) => {
         const nextTabsByProject = { ...s.tabsByProject };
         const nextActiveByProject = { ...s.activeTabIdByProject };
+        const nextPreserved = { ...s.preservedTabsByProject };
         delete nextTabsByProject[projectId];
         delete nextActiveByProject[projectId];
+        delete nextPreserved[projectId];
+        if (s.activeProjectId !== projectId) {
+          return {
+            tabsByProject: nextTabsByProject,
+            activeTabIdByProject: nextActiveByProject,
+            preservedTabsByProject: nextPreserved,
+          };
+        }
+        // Atomically promote any cached/preserved projectless scratch tabs into active tabs so a flush
+        // between removeProjectState() and selectProject() never overwrites scratch drafts with [].
+        const restoredScratch =
+          nextTabsByProject[PROJECTLESS_WORKSPACE_KEY] ??
+          (nextPreserved[PROJECTLESS_WORKSPACE_KEY]?.length
+            ? restoreScratchTabs(nextPreserved[PROJECTLESS_WORKSPACE_KEY], generateSessionId)
+            : []);
+        delete nextTabsByProject[PROJECTLESS_WORKSPACE_KEY];
+        delete nextPreserved[PROJECTLESS_WORKSPACE_KEY];
+        const savedActiveScratch = nextActiveByProject[PROJECTLESS_WORKSPACE_KEY] ?? null;
+        const nextActiveScratch =
+          restoredScratch.find((t) => t.tabId === savedActiveScratch)?.tabId ??
+          restoredScratch[0]?.tabId ??
+          null;
         return {
+          activeProjectId: null,
+          tabs: restoredScratch,
+          activeTabId: nextActiveScratch,
           tabsByProject: nextTabsByProject,
           activeTabIdByProject: nextActiveByProject,
+          preservedTabsByProject: nextPreserved,
         };
       });
     },
@@ -794,7 +1143,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           activeTabId: tab.tabId,
           tabsByProject: { ...s.tabsByProject, [projectId]: nextTabs },
           activeTabIdByProject: { ...s.activeTabIdByProject, [projectId]: tab.tabId },
-          statusMessage: `Opened ${res.file.displayName}`,
+          statusMessage: res.recoveredFromBackup ? `Recovered ${res.file.displayName} from backup.` : `Opened ${res.file.displayName}`,
         };
       });
 
@@ -823,7 +1172,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     openScratchTab: (opts) => {
       const state = get();
-      const targetProjectId = opts?.projectId ?? state.activeProjectId;
+      const requestedProjectId =
+        opts?.projectId === PROJECTLESS_WORKSPACE_KEY ? null : opts?.projectId;
+      const targetProjectId =
+        requestedProjectId !== undefined ? requestedProjectId : state.activeProjectId;
       const targetTabs =
         targetProjectId && targetProjectId !== state.activeProjectId
           ? (state.tabsByProject[targetProjectId] ?? [])
@@ -854,6 +1206,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         selectedStatementIndices: [],
         fileId: null,
         externalPath: opts?.externalPath ?? null,
+        externalHistoryKey: opts?.externalHistoryKey ?? null,
         refreshSchemaAfterRun: opts?.refreshSchemaAfterRun,
         title,
         content,
@@ -871,24 +1224,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       };
 
       set((s) => {
-        const destProjectId = targetProjectId ?? s.activeProjectId;
-        const isCurrentProject = !destProjectId || s.activeProjectId === destProjectId;
+        const destProjectId = requestedProjectId !== undefined ? requestedProjectId : s.activeProjectId;
+        const isCurrentProject = destProjectId === s.activeProjectId;
 
-        if (!isCurrentProject && destProjectId) {
-          const projTabs = s.tabsByProject[destProjectId] ?? [];
+        if (!isCurrentProject) {
+          const destKey = destProjectId ?? PROJECTLESS_WORKSPACE_KEY;
+          const projTabs = s.tabsByProject[destKey] ?? [];
           if (opts?.externalPath) {
             const existing = projTabs.find((t) => t.externalPath === opts.externalPath);
             if (existing) {
               return {
-                activeTabIdByProject: { ...s.activeTabIdByProject, [destProjectId]: existing.tabId },
+                activeTabIdByProject: { ...s.activeTabIdByProject, [destKey]: existing.tabId },
                 statusMessage: `Opened ${existing.title} in ${project?.name ?? 'original project'}`,
               };
             }
           }
           const updatedProjTabs = [...projTabs, tab];
           return {
-            tabsByProject: { ...s.tabsByProject, [destProjectId]: updatedProjTabs },
-            activeTabIdByProject: { ...s.activeTabIdByProject, [destProjectId]: tab.tabId },
+            tabsByProject: { ...s.tabsByProject, [destKey]: updatedProjTabs },
+            activeTabIdByProject: { ...s.activeTabIdByProject, [destKey]: tab.tabId },
             statusMessage: `Opened ${title} in ${project?.name ?? 'original project'}`,
           };
         }
@@ -906,15 +1260,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           }
         }
         const nextTabs = [...s.tabs, tab];
+        const nextTabsByProject = { ...s.tabsByProject };
+        if (s.activeProjectId) nextTabsByProject[s.activeProjectId] = nextTabs;
+        else delete nextTabsByProject[PROJECTLESS_WORKSPACE_KEY];
         return {
           tabs: nextTabs,
           activeTabId: tab.tabId,
-          tabsByProject: s.activeProjectId
-            ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
-            : s.tabsByProject,
-          activeTabIdByProject: s.activeProjectId
-            ? { ...s.activeTabIdByProject, [s.activeProjectId]: tab.tabId }
-            : s.activeTabIdByProject,
+          tabsByProject: nextTabsByProject,
+          activeTabIdByProject: {
+            ...s.activeTabIdByProject,
+            [s.activeProjectId ?? PROJECTLESS_WORKSPACE_KEY]: tab.tabId,
+          },
           statusMessage: `Opened ${title}`,
         };
       });
@@ -1027,6 +1383,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             title: inspected.fileName,
             content: inspected.content,
             externalPath: inspected.absolutePath,
+            externalHistoryKey: inspected.historyKey,
             projectId: originProjectId,
             connectionId: originConnectionId,
             database: originDatabase,
@@ -1038,51 +1395,27 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       }
     },
 
-    closeTab: async (tabId) => {
-      const target = get().tabs.find((t) => t.tabId === tabId);
+    togglePinTab: (tabId) => {
+      const { tabs, activeProjectId, tabsByProject } = get();
+      const target = tabs.find((tab) => tab.tabId === tabId);
       if (!target) return;
-      if (target.sessionStatus?.inTransaction) {
-        const ok = await confirmDialog({
-          title: 'Close Tab with Uncommitted Transaction?',
-          message: `"${target.title}" has an open database transaction. Closing it will roll back the transaction and close its session${target.isDirty ? ' (and discard unsaved editor changes)' : ''}.`,
-          confirmLabel: 'Rollback & Close',
-          destructive: true,
-        });
-        if (!ok) return;
-      } else if (target.isDirty) {
-        const ok = await confirmDialog({
-          title: 'Close Unsaved Tab?',
-          message: `"${target.title}" has unsaved changes. Closing it will discard those changes.`,
-          confirmLabel: 'Discard & Close',
-          destructive: true,
-        });
-        if (!ok) return;
-      }
-
-      if (target.sessionId && typeof api.closeSession === 'function') {
-        void api.closeSession(target.sessionId).catch(() => {});
-      }
-
-      set((s) => {
-        const idx = s.tabs.findIndex((t) => t.tabId === tabId);
-        if (idx < 0) return s;
-        const nextTabs = s.tabs.filter((t) => t.tabId !== tabId);
-        const nextActive =
-          s.activeTabId === tabId
-            ? (nextTabs[Math.min(idx, nextTabs.length - 1)]?.tabId ?? null)
-            : s.activeTabId;
-        return {
-          tabs: nextTabs,
-          activeTabId: nextActive,
-          tabsByProject: s.activeProjectId
-            ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
-            : s.tabsByProject,
-          activeTabIdByProject: s.activeProjectId
-            ? { ...s.activeTabIdByProject, [s.activeProjectId]: nextActive }
-            : s.activeTabIdByProject,
-        };
+      const rest = tabs.filter((tab) => tab !== target);
+      const next = [...rest.filter((tab) => tab.isPinned), { ...target, isPinned: !target.isPinned },
+        ...rest.filter((tab) => !tab.isPinned)];
+      set({
+        tabs: next,
+        ...(activeProjectId ? { tabsByProject: { ...tabsByProject, [activeProjectId]: next } } : {}),
       });
     },
+    closeTab: (id) => closeMatching((tab) => tab.tabId === id, false),
+    closeOtherTabs: (id) => closeMatching((tab) => tab.tabId !== id && get().tabs.some((t) => t.tabId === id)),
+    closeTabsToRight: (id) => closeMatching((_, index) => {
+      const target = get().tabs.findIndex((t) => t.tabId === id);
+      return target >= 0 && index > target;
+    }),
+    closeSavedTabs: () => closeMatching((tab) =>
+      !!(tab.fileId || tab.externalPath) && !tab.isDirty && !isTabBusy(tab) && !tab.sessionStatus?.inTransaction),
+    closeAllTabs: () => closeMatching(() => true),
 
     setActiveTab: (tabId) =>
       set((s) => ({
@@ -1159,8 +1492,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     setActiveTabConnection: (connectionId, database) => {
-      const { activeTabId, tabs, projects, activeProjectId } = get();
-      if (!activeTabId) return;
+      const id = get().activeTabId;
+      if (id) get().setTabConnection(id, connectionId, database);
+    },
+    setTabConnection: (activeTabId, connectionId, database) => {
+      const { tabs, projects, activeProjectId } = get();
       const currentTab = tabs.find((t) => t.tabId === activeTabId);
       const project = projects.find((p) => p.id === activeProjectId);
       const conn = project?.connections.find((c) => c.id === connectionId);
@@ -1189,7 +1525,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     setActiveTabDatabase: (database) => {
-      const { activeTabId, tabs } = get();
+      const id = get().activeTabId;
+      if (id) get().setTabDatabase(id, database);
+    },
+    setTabDatabase: (activeTabId, database) => {
+      const { tabs } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!tab) return;
       const changed = tab.database !== database;
@@ -1208,7 +1548,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     },
 
     formatActiveSql: () => {
-      const { activeTabId, tabs, projects, activeProjectId } = get();
+      const id = get().activeTabId;
+      if (id) get().formatTabSql(id);
+    },
+    formatTabSql: (activeTabId) => {
+      const { tabs, projects, activeProjectId } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!tab || !tab.content.trim()) return;
       const project = projects.find((p) => p.id === activeProjectId);
@@ -1230,16 +1574,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       set({ statusMessage: `Formatted SQL${conn ? ` (${conn.kind})` : ''}` });
     },
 
-    saveActiveTab: async (trigger = 'save', label) => {
-      const { activeProjectId, tabs, activeTabId } = get();
+    saveActiveTab: async (trigger, label) => {
+      const id = get().activeTabId;
+      if (id) await get().saveTab(id, trigger, label);
+    },
+    saveTab: async (activeTabId, trigger = 'save', label) => {
+      const { activeProjectId, tabs } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       if (!activeProjectId || !tab) return;
 
       if (!tab.fileId && tab.externalPath) {
         const contentToSave = tab.content;
-        await api.saveExternalSqlFile(tab.externalPath, contentToSave);
+        const saved = await api.saveExternalSqlFile(tab.externalPath, contentToSave, activeProjectId);
         updateProjectTab(activeProjectId, tab.tabId, (t) => ({
           ...t,
+          externalHistoryKey: saved?.historyKey ?? t.externalHistoryKey,
           savedContent: contentToSave,
           isDirty: t.content !== contentToSave,
         }));
@@ -1266,7 +1615,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           .map((t) => t.trim())
           .filter(Boolean);
 
+        await flushDrafts();
         const created = await api.createSqlFile(activeProjectId, {
+          sourceHistoryFileId: tab.tabId,
           displayName: name,
           defaultConnectionId: tab.connectionId,
           defaultDatabase: tab.database,
@@ -1416,6 +1767,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         if (!tab) return;
       }
 
+      if (isTabBusy(tab)) return;
+
       const connectionId = targetOverride?.connectionId ?? tab.connectionId;
       const database = targetOverride !== undefined ? (targetOverride.database ?? null) : tab.database;
       if (!connectionId) {
@@ -1439,7 +1792,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const state = get();
       const tabList = state.activeProjectId === projectId ? state.tabs : (state.tabsByProject[projectId] ?? []);
       const tab = tabList.find((t) => t.tabId === tabId);
-      if (!tab) return;
+      if (!tab || tab.isExecuting || tab.isResettingSession) return;
       await executeForTab(projectId, tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: target.page ?? 1,
         pageSize: target.pageSize ?? state.gridPageSize,
@@ -1454,7 +1807,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { tabs, activeTabId, gridPageSize } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       const target = tab?.resultTarget;
-      if (!tab || !target || !target.canPageAndSort || tab.isExecuting) return;
+      if (!tab || !target || !target.canPageAndSort || isTabBusy(tab)) return;
       const nextPage = Math.max(1, Math.floor(page));
       await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: nextPage,
@@ -1463,6 +1816,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortDirection: target.sortDirection ?? null,
         sessionId: target.sessionId,
         filters: target.filters,
+        recordHistory: false,
       });
     },
 
@@ -1473,7 +1827,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { tabs, activeTabId } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       const target = tab?.resultTarget;
-      if (!tab || !target || !target.canPageAndSort || tab.isExecuting) return;
+      if (!tab || !target || !target.canPageAndSort || isTabBusy(tab)) return;
       await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: 1,
         pageSize: clamped,
@@ -1481,6 +1835,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortDirection: target.sortDirection ?? null,
         sessionId: target.sessionId,
         filters: target.filters,
+        recordHistory: false,
       });
     },
 
@@ -1488,7 +1843,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { tabs, activeTabId, gridPageSize } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       const target = tab?.resultTarget;
-      if (!tab || !target || !tab.queryResult?.canFilter || tab.isExecuting) return;
+      if (!tab || !target || !tab.queryResult?.canFilter || isTabBusy(tab)) return;
       await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: 1,
         pageSize: target.pageSize ?? gridPageSize,
@@ -1497,6 +1852,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sessionId: target.sessionId,
         filters,
         preserveResultOnError: true,
+        recordHistory: false,
       });
     },
 
@@ -1504,7 +1860,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const { tabs, activeTabId, gridPageSize } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
       const target = tab?.resultTarget;
-      if (!tab || !target || !target.canPageAndSort || tab.isExecuting) return;
+      if (!tab || !target || !target.canPageAndSort || isTabBusy(tab)) return;
       await executeForTab(target.projectId, tab.tabId, tab.fileId, target.connectionId, target.database, target.sql, {
         page: 1,
         pageSize: target.pageSize ?? gridPageSize,
@@ -1512,20 +1868,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         sortDirection: columnName ? (direction ?? 'asc') : null,
         sessionId: target.sessionId,
         filters: target.filters,
+        recordHistory: false,
       });
     },
 
-    cancelActiveQuery: async () => {
-      const tab = get().tabs.find((t) => t.tabId === get().activeTabId);
+    cancelActiveQuery: async (tabId = get().activeTabId ?? undefined) => {
+      const tab = get().tabs.find((t) => t.tabId === tabId);
       if (!tab?.activeQueryId || !tab.isExecuting) return;
       set({ statusMessage: 'Cancelling query…' });
       await api.cancelQuery(tab.activeQueryId);
     },
 
-    executeTabTransactionAction: async (action, autoCommit) => {
-      const { activeProjectId, tabs, activeTabId } = get();
+    executeTabTransactionAction: async (action, autoCommit, activeTabId = get().activeTabId ?? undefined) => {
+      const { activeProjectId, tabs } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
-      if (!activeProjectId || !tab || !tab.connectionId || tab.isExecuting) return;
+      if (!activeProjectId || !tab || !tab.connectionId || isTabBusy(tab)) return;
 
       const sessionId = tab.sessionId ?? tab.tabId;
       const connectionId = tab.connectionId;
@@ -1543,12 +1900,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           action,
           autoCommit,
         }));
-        updateProjectTab(activeProjectId, tab.tabId, (t) => ({
-          ...t,
-          isExecuting: false,
-          database: isMultiDatabaseKind(res.session.kind) ? (res.session.database ?? t.database) : t.database,
-          sessionStatus: res.session,
-        }));
+        updateProjectTab(activeProjectId, tab.tabId, (t) => {
+          const sessionStillMatches = (t.sessionId ?? t.tabId) === sessionId;
+          return {
+            ...t,
+            isExecuting: false,
+            database: sessionStillMatches && isMultiDatabaseKind(res.session.kind)
+              ? (res.session.database ?? t.database)
+              : t.database,
+            sessionStatus: sessionStillMatches ? res.session : t.sessionStatus,
+          };
+        });
         if (res.error) {
           set({ statusMessage: `Transaction ${action} failed: ${res.error}` });
         } else {
@@ -1582,10 +1944,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       );
     },
 
-    resetActiveTabSession: async () => {
-      const { activeProjectId, tabs, activeTabId } = get();
+    beginTabSessionOp: (projectId, tabId) => {
+      updateProjectTab(projectId, tabId, (t) => ({
+        ...t,
+        pendingSessionOps: (t.pendingSessionOps ?? 0) + 1,
+      }));
+    },
+
+    endTabSessionOp: (projectId, tabId) => {
+      updateProjectTab(projectId, tabId, (t) => ({
+        ...t,
+        pendingSessionOps: Math.max(0, (t.pendingSessionOps ?? 1) - 1),
+      }));
+    },
+
+    resetActiveTabSession: () => get().resetTabSession(),
+    resetTabSession: async (activeTabId = get().activeTabId ?? undefined) => {
+      const { activeProjectId, tabs } = get();
       const tab = tabs.find((t) => t.tabId === activeTabId);
-      if (!activeProjectId || !tab || tab.isExecuting) return;
+      if (!activeProjectId || !tab || isTabBusy(tab)) return;
 
       if (tab.sessionStatus?.inTransaction) {
         const ok = await confirmDialog({
@@ -1597,20 +1974,31 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         if (!ok) return;
       }
 
-      const oldSessionId = tab.sessionId ?? tab.tabId;
-      if (typeof api.closeSession === 'function') {
-        try {
-          await api.closeSession(oldSessionId);
-        } catch {
-          // Best-effort close
-        }
-      }
-
+      clearRetainedSession(activeProjectId, tab.tabId);
       updateProjectTab(activeProjectId, tab.tabId, (t) => ({
         ...t,
-        sessionId: generateSessionId(),
-        sessionStatus: null,
+        isResettingSession: true,
+        pendingSessionOps: (t.pendingSessionOps ?? 0) + 1,
       }));
+      const oldSessionId = tab.sessionId ?? tab.tabId;
+      try {
+        if (typeof api.closeSession === 'function') {
+          try {
+            await api.closeSession(oldSessionId);
+          } catch {
+            // Best-effort close
+          }
+        }
+      } finally {
+        clearRetainedSession(activeProjectId, tab.tabId);
+        updateProjectTab(activeProjectId, tab.tabId, (t) => ({
+          ...t,
+          sessionId: generateSessionId(),
+          sessionStatus: null,
+          isResettingSession: false,
+          pendingSessionOps: Math.max(0, (t.pendingSessionOps ?? 1) - 1),
+        }));
+      }
       set({ statusMessage: 'Database session reset (temporary tables & session state cleared)' });
     },
 
@@ -1840,7 +2228,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       );
     },
 
-    openHistoryModal: (fileId) => set({ historyFileId: fileId }),
+    openHistoryModal: (target) => {
+      const { activeProjectId, projects } = get();
+      const file = projects.find((p) => p.id === activeProjectId)?.files.find((f) => f.id === target);
+      const historyTarget = typeof target === 'string'
+        ? activeProjectId && { projectId: activeProjectId, fileId: target, title: file?.displayName ?? target, isTrackedFile: true }
+        : target;
+      set({ historyTarget: historyTarget || null, historyFileId: historyTarget ? historyTarget.fileId : null });
+    },
+    revealFileInExplorer: (fileId) => set({ showLeftSidebar: true, revealedFileRequest: { fileId, nonce: Date.now() } }),
     openConnectionModal: (editing = null) => {
       const { projects, activeProjectId } = get();
       if (!activeProjectId || !projects.some((p) => p.id === activeProjectId)) {
@@ -1875,7 +2271,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     setShowLeftSidebar: (open) => set({ showLeftSidebar: open }),
     setShowBottomPanel: (open) => set({ showBottomPanel: open }),
     setShowAiPanel: (open) => set({ showAiPanel: open }),
-    resetLayout: () => set({ showLeftSidebar: true, showBottomPanel: true, showAiPanel: false }),
+    setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
+    setAiWidth: (aiWidth) => set({ aiWidth }),
+    setEditorHeight: (editorHeight) => set({ editorHeight }),
+    setShowEditorToolbar: (showEditorToolbar) => {
+      writeStoredPref('dbexplorer.showEditorToolbar', showEditorToolbar);
+      set({ showEditorToolbar });
+    },
+    resetLayout: () => {
+      writeStoredPref('dbexplorer.showEditorToolbar', true);
+      set(defaultLayout);
+    },
     openSettingsModal: (tab = 'general') =>
       set({ showSettingsModal: true, settingsTab: tab, showAiSettingsModal: tab === 'ai' }),
     closeSettingsModal: () => set({ showSettingsModal: false, showAiSettingsModal: false }),
@@ -2025,13 +2431,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     consumePendingAiFixPrompt: () => set({ pendingAiFixPrompt: null }),
     setAiEndpointScopeKey: (scopeKey) => set({ aiEndpointScopeKey: scopeKey }),
 
-    createManualCheckpoint: async (fileIdOverride) => {
+    createManualCheckpoint: async (target) => {
       const { activeProjectId, tabs, activeTabId } = get();
-      if (!activeProjectId) return;
-      const tab = fileIdOverride
-        ? tabs.find((t) => t.fileId === fileIdOverride)
-        : tabs.find((t) => t.tabId === activeTabId);
-      const targetFileId = fileIdOverride ?? tab?.fileId;
+      const projectKey = activeProjectId ?? PROJECTLESS_WORKSPACE_KEY;
+      const fileId = typeof target === 'string' ? target : target?.fileId;
+      const tabId = typeof target === 'object' ? target?.tabId : undefined;
+      const tab = fileId ? tabs.find((t) => getTabHistoryFileId(t) === fileId)
+        : tabs.find((t) => t.tabId === (tabId ?? activeTabId));
+      const targetFileId = fileId ?? (tab && getTabHistoryFileId(tab));
       if (!targetFileId) return;
 
       const res = await promptDialog({
@@ -2051,11 +2458,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
       let content = tab?.content;
       if (content === undefined) {
+        if (!activeProjectId) return;
         const fileRes = await api.getSqlFile(activeProjectId, targetFileId);
         content = fileRes.content;
       }
 
-      await api.createCheckpoint(activeProjectId, targetFileId, content, res.label.trim());
+      await api.createCheckpoint(projectKey, targetFileId, content, res.label.trim());
       set({ statusMessage: `Saved checkpoint "${res.label.trim()}"` });
     },
 
@@ -2063,3 +2471,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     setStatusMessage: (msg) => set({ statusMessage: msg }),
   };
 });
+
+export const {
+  acknowledgeRestoredProject,
+  peekDeferredRemote,
+  clearDeferredRemote,
+  flushWorkspaceState,
+  flushAllBackups,
+  flushDrafts,
+} = installWorkspacePersistence(useWorkspaceStore);

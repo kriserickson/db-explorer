@@ -9,6 +9,8 @@ export interface ConfirmDialogOptions {
 }
 
 export interface PromptField {
+  readOnly?: boolean;
+  monospace?: boolean;
   key: string;
   label: string;
   defaultValue?: string;

@@ -630,7 +630,7 @@ describe('useWorkspaceStore', () => {
     useWorkspaceStore.getState().setActiveTabContent('SELECT 8;');
     vi.mocked(api.saveExternalSqlFile).mockResolvedValueOnce(undefined);
     await useWorkspaceStore.getState().saveActiveTab('save');
-    expect(api.saveExternalSqlFile).toHaveBeenCalledWith('/outside/report.sql', 'SELECT 8;');
+    expect(api.saveExternalSqlFile).toHaveBeenCalledWith('/outside/report.sql', 'SELECT 8;', 'proj_a');
     expect(useWorkspaceStore.getState().tabs[0].isDirty).toBe(false);
 
     // Import into project -> calls createSqlFile

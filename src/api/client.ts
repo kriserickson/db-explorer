@@ -38,6 +38,8 @@ import type {
   SessionTransactionResponse,
   SqlFileContentResponse,
   SqlFileEntry,
+  WorkspaceStateEnvelope,
+  WorkspaceStateSnapshot,
   SshProfile,
   SshTestResponse,
   UpdateAiSettingsRequest,
@@ -64,7 +66,13 @@ async function resolveEngine(): Promise<EngineConn> {
 }
 
 export class EngineError extends Error {
-  constructor(message: string, public readonly azureFirewall?: AzureFirewallOffer) {
+  constructor(
+    message: string,
+    public readonly azureFirewall?: AzureFirewallOffer,
+    public readonly status?: number,
+    public readonly revision?: number,
+    public readonly conflictState?: WorkspaceStateSnapshot | null,
+  ) {
     super(message);
   }
 }
@@ -122,16 +130,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const text = await res.text();
     let azureFirewall: AzureFirewallOffer | undefined;
+    let revision: number | undefined;
+    let conflictState: WorkspaceStateSnapshot | null | undefined;
     let message = text || `HTTP ${res.status}`;
     try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string; azureFirewall?: AzureFirewallOffer };
+      const parsed = JSON.parse(text) as {
+        revision?: number;
+        state?: WorkspaceStateSnapshot | null;
+        error?: string;
+        message?: string;
+        azureFirewall?: AzureFirewallOffer;
+      };
+      revision = parsed.revision;
+      conflictState = parsed.state;
       azureFirewall = parsed.azureFirewall;
       if (parsed.error) message = parsed.error;
       else if (parsed.message) message = parsed.message;
     } catch {
       // keep raw text
     }
-    throw new EngineError(message, azureFirewall);
+    throw new EngineError(message, azureFirewall, res.status, revision, conflictState);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -207,6 +225,13 @@ export const api = {
   health: () => request<{ status: string; engine: string; runtime: string }>('/api/health'),
 
   // Projects
+  getWorkspaceState: () => request<WorkspaceStateEnvelope>('/api/workspace/state'),
+  saveWorkspaceState: (state: WorkspaceStateSnapshot, expectedRevision?: number | null, clientSequence?: number | null) =>
+    request<WorkspaceStateEnvelope>('/api/workspace/state', {
+      method: 'PUT',
+      body: JSON.stringify({ state, expectedRevision, clientSequence }),
+    }),
+
   listProjects: () => request<ProjectManifest[]>('/api/projects'),
   createProject: (name: string, rootPath: string, seedSample = false) =>
     request<ProjectManifest>('/api/projects', {
@@ -229,6 +254,7 @@ export const api = {
       defaultConnectionId?: string | null;
       defaultDatabase?: string | null;
       initialContent?: string;
+      sourceHistoryFileId?: string | null;
       folder?: string | null;
       tags?: string[];
     }
@@ -292,32 +318,44 @@ export const api = {
       body: JSON.stringify({ filePath, displayName }),
     }),
 
-  saveExternalSqlFile: (filePath: string, content: string) =>
-    request<void>('/api/files/external', {
+  saveExternalSqlFile: (filePath: string, content: string, projectId?: string) =>
+    request<{ historyKey?: string } | void>('/api/files/external', {
       method: 'PUT',
-      body: JSON.stringify({ filePath, content }),
+      body: JSON.stringify({ filePath, content, projectId }),
     }),
 
   // File History
+  recordAutosaveSnapshot: (projectId: string, fileId: string, content: string, minIntervalSeconds?: number) =>
+    request<{ recorded: boolean; item?: FileHistoryItem | null }>(
+      `/api/projects/${projectId}/files/${encodeURIComponent(fileId)}/autosave`, {
+        method: 'POST', body: JSON.stringify({ content, minIntervalSeconds }),
+      }),
+
+  revertDraftSnapshot: (projectId: string, fileId: string, historyId: number, currentBufferContent?: string | null) =>
+    request<{ content: string; historyId: number }>(
+      `/api/projects/${projectId}/drafts/${encodeURIComponent(fileId)}/revert/${historyId}`, {
+        method: 'POST', body: JSON.stringify({ currentBufferContent }),
+      }),
+
   listFileHistory: (projectId: string, fileId: string) =>
-    request<FileHistoryItem[]>(`/api/projects/${projectId}/files/${fileId}/history`),
+    request<FileHistoryItem[]>(`/api/projects/${projectId}/files/${encodeURIComponent(fileId)}/history`),
 
   getHistoryDetail: (historyId: number) => request<FileHistoryDetail>(`/api/history/${historyId}`),
 
   revertSqlFile: (projectId: string, fileId: string, historyId: number, currentBufferContent?: string) =>
-    request<SqlFileContentResponse>(`/api/projects/${projectId}/files/${fileId}/revert/${historyId}`, {
+    request<SqlFileContentResponse>(`/api/projects/${projectId}/files/${encodeURIComponent(fileId)}/revert/${historyId}`, {
       method: 'POST',
       body: JSON.stringify({ currentBufferContent: currentBufferContent ?? null }),
     }),
 
   createCheckpoint: (projectId: string, fileId: string, content: string, label: string) =>
-    request<FileHistoryItem>(`/api/projects/${projectId}/files/${fileId}/checkpoints`, {
+    request<FileHistoryItem>(`/api/projects/${projectId}/files/${encodeURIComponent(fileId)}/checkpoints`, {
       method: 'POST',
       body: JSON.stringify({ content, label }),
     }),
 
   pruneFileHistory: (projectId: string, fileId: string, keep = 50) =>
-    request<PruneHistoryResponse>(`/api/projects/${projectId}/files/${fileId}/history/prune?keep=${keep}`, {
+    request<PruneHistoryResponse>(`/api/projects/${projectId}/files/${encodeURIComponent(fileId)}/history/prune?keep=${keep}`, {
       method: 'DELETE',
     }),
 
@@ -390,6 +428,7 @@ export const api = {
       sortColumn?: string | null;
       sortDirection?: 'asc' | 'desc' | null;
       sessionId?: string | null;
+      historyFileId?: string | null;
       filters?: ResultFilter[];
     }
   ) =>
@@ -407,6 +446,7 @@ export const api = {
         sortColumn: opts?.sortColumn ?? null,
         sortDirection: opts?.sortDirection ?? null,
         sessionId: opts?.sessionId ?? null,
+        historyFileId: opts?.historyFileId,
         filters: opts?.filters,
       }),
     }),
