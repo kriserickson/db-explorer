@@ -17,9 +17,13 @@ public sealed partial class ProjectService
     private readonly AppDatabase _appDb;
     private readonly ConcurrentDictionary<string, Lock> _projectLocks = new(StringComparer.Ordinal);
 
-    public ProjectService(AppDatabase appDb)
+    private readonly BackupService _backups;
+    private readonly ConcurrentDictionary<string, bool> _backfilled = new(StringComparer.Ordinal);
+
+    public ProjectService(AppDatabase appDb, BackupService? backups = null)
     {
         _appDb = appDb;
+        _backups = backups ?? new BackupService(appDb.DataDirectory);
     }
 
     private Lock GetProjectLock(string projectId) => _projectLocks.GetOrAdd(projectId, static _ => new Lock());
@@ -33,7 +37,12 @@ public sealed partial class ProjectService
             ProjectManifest? manifest;
             lock (GetProjectLock(id))
             {
-                manifest = TryLoadManifest(rootPath);
+                manifest = TryLoadManifest(rootPath, id);
+                if (manifest is not null && !_backfilled.ContainsKey(id))
+                {
+                    _backups.BackfillProject(manifest, JsonOptions);
+                    _backfilled[id] = true;
+                }
             }
             if (manifest is not null)
             {
@@ -56,13 +65,16 @@ public sealed partial class ProjectService
     {
         var rootPath = Path.GetFullPath(req.RootPath);
         Directory.CreateDirectory(rootPath);
-        Directory.CreateDirectory(Path.Combine(rootPath, "queries"));
-        Directory.CreateDirectory(Path.Combine(rootPath, ".dbproj"));
+        Directory.CreateDirectory(ResolveSafePath(rootPath, "queries"));
+        Directory.CreateDirectory(ResolveSafePath(rootPath, ".dbproj"));
 
-        var existing = TryLoadManifest(rootPath);
+        var known = _appDb.ListProjectRoots().FirstOrDefault(p => p.RootPath == rootPath);
+        var existing = TryLoadManifest(rootPath, known.Id);
         if (existing is not null)
         {
             _appDb.UpsertProjectRoot(existing.Id, existing.Name, rootPath);
+            _backups.BackfillProject(existing, JsonOptions);
+            _backfilled[existing.Id] = true;
             return existing;
         }
 
@@ -93,7 +105,7 @@ public sealed partial class ProjectService
 
         lock (GetProjectLock(projectId))
         {
-            var manifest = TryLoadManifest(root.RootPath);
+            var manifest = TryLoadManifest(root.RootPath, projectId);
             return manifest ?? throw new KeyNotFoundException($"Project '{projectId}' not found.");
         }
     }
@@ -163,6 +175,12 @@ public sealed partial class ProjectService
 
             project.Files.Add(entry);
             SaveManifest(project);
+            _backups.MirrorProjectSqlFile(project.Id, entry.RelativePath, content);
+            if (!string.IsNullOrWhiteSpace(req.SourceHistoryFileId))
+            {
+                _appDb.MigrateFileHistoryAndRuns(project.Id, req.SourceHistoryFileId, entry.Id);
+                _backups.DeleteDraft(project.Id, req.SourceHistoryFileId);
+            }
             _appDb.RecordFileSnapshot(project.Id, entry.Id, content, "create", "Initial version");
             return new SqlFileContentResponse(entry, content);
         }
@@ -175,8 +193,12 @@ public sealed partial class ProjectService
             ?? throw new KeyNotFoundException($"SQL file '{fileId}' not found.");
 
         var fullPath = ResolveSafePath(project.RootPath, entry.RelativePath);
-        var content = File.Exists(fullPath) ? File.ReadAllText(fullPath) : string.Empty;
-        return new SqlFileContentResponse(entry, content);
+        if (File.Exists(fullPath)) return new SqlFileContentResponse(entry, File.ReadAllText(fullPath));
+
+        var recovered = _backups.TryReadProjectSqlFileBackup(project.Id, entry.RelativePath);
+        if (recovered is null && _appDb.ListFileHistory(project.Id, entry.Id, 1).FirstOrDefault() is { } latest)
+            recovered = _appDb.GetFileHistoryDetail(latest.Id)?.Content;
+        return new SqlFileContentResponse(entry, recovered ?? string.Empty, RecoveredFromBackup: recovered is not null);
     }
 
     public SqlFileContentResponse UpdateSqlFile(string projectId, string fileId, UpdateSqlFileRequest req)
@@ -202,6 +224,7 @@ public sealed partial class ProjectService
 
             project.Files[idx] = updated;
             SaveManifest(project);
+            _backups.MirrorProjectSqlFile(project.Id, updated.RelativePath, req.Content);
             _appDb.RecordFileSnapshot(project.Id, updated.Id, req.Content, req.Trigger, req.Label);
 
             return new SqlFileContentResponse(updated, req.Content);
@@ -245,14 +268,18 @@ public sealed partial class ProjectService
             if (idx < 0) return;
 
             var entry = project.Files[idx];
-            project.Files.RemoveAt(idx);
-            SaveManifest(project);
-
             if (deleteFromDisk)
             {
                 var fullPath = ResolveSafePath(project.RootPath, entry.RelativePath);
-                if (File.Exists(fullPath)) File.Delete(fullPath);
+                if (File.Exists(fullPath))
+                {
+                    _appDb.RecordFileSnapshot(project.Id, entry.Id, File.ReadAllText(fullPath),
+                        "pre_delete", $"Before removing {entry.DisplayName}");
+                    File.Delete(fullPath);
+                }
             }
+            project.Files.RemoveAt(idx);
+            SaveManifest(project);
         }
     }
 
@@ -288,9 +315,6 @@ public sealed partial class ProjectService
             throw new InvalidOperationException("Internal project metadata files inside '.dbproj' cannot be opened as SQL files.");
         }
 
-        var content = File.ReadAllText(fullPath);
-        var fileName = Path.GetFileName(fullPath);
-
         var isInProject = IsPathInsideDirectory(fullPath, project.RootPath);
         string? existingFileId = null;
         string? relativePath = null;
@@ -298,6 +322,7 @@ public sealed partial class ProjectService
         if (isInProject)
         {
             relativePath = Path.GetRelativePath(project.RootPath, fullPath).Replace('\\', '/');
+            ResolveSafePath(project.RootPath, relativePath);
             var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
@@ -315,7 +340,10 @@ public sealed partial class ProjectService
             existingFileId = match?.Id;
         }
 
-        return new ExternalSqlFileInspectResponse(fullPath, fileName, content, isInProject, existingFileId, relativePath);
+        var content = File.ReadAllText(fullPath);
+        var historyKey = _backups.MirrorExternalSqlFile(fullPath, content);
+        return new ExternalSqlFileInspectResponse(fullPath, Path.GetFileName(fullPath), content,
+            isInProject, existingFileId, relativePath, historyKey);
     }
 
     public SqlFileContentResponse RegisterExistingProjectFile(string projectId, string filePath, string? displayName = null)
@@ -368,12 +396,13 @@ public sealed partial class ProjectService
 
             project.Files.Add(entry);
             SaveManifest(project);
+            _backups.MirrorProjectSqlFile(project.Id, entry.RelativePath, inspected.Content);
             _appDb.RecordFileSnapshot(project.Id, entry.Id, inspected.Content, "import", "Opened from project folder");
             return new SqlFileContentResponse(entry, inspected.Content);
         }
     }
 
-    public void SaveExternalSqlFile(string filePath, string content)
+    public string SaveExternalSqlFile(string filePath, string content, string? projectId = null)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
@@ -396,7 +425,11 @@ public sealed partial class ProjectService
         {
             Directory.CreateDirectory(dir);
         }
-        File.WriteAllText(fullPath, content ?? string.Empty);
+        content ??= string.Empty;
+        File.WriteAllText(fullPath, content);
+        var historyKey = _backups.MirrorExternalSqlFile(fullPath, content);
+        _appDb.RecordFileSnapshot(projectId ?? "__external__", historyKey, content, "save");
+        return historyKey;
     }
 
     private static void EnsureSupportedSqlExtension(string fullPath)
@@ -652,7 +685,7 @@ public sealed partial class ProjectService
 
     private void SeedSampleData(ProjectManifest manifest)
     {
-        var sampleDbPath = Path.Combine(manifest.RootPath, "sample-store.sqlite");
+        var sampleDbPath = ResolveSafePath(manifest.RootPath, "sample-store.sqlite");
         using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = sampleDbPath }.ToString()))
         {
             conn.Open();
@@ -706,6 +739,7 @@ public sealed partial class ProjectService
         var file1V1 = "-- Active Customers (Editable Grid Demo)\nSELECT id, full_name, email, tier, active\nFROM customers\nORDER BY id;\n";
         var file1V2 = "-- Active Customers (Editable Grid Demo)\n-- Tip: Double-click any cell in the results grid below to stage inline edits!\nSELECT id, full_name, email, tier, active\nFROM customers\nWHERE active = 1\nORDER BY id;\n";
         File.WriteAllText(ResolveSafePath(manifest.RootPath, file1Path), file1V2);
+        _backups.MirrorProjectSqlFile(manifest.Id, file1Path, file1V2);
 
         var file1 = new SqlFileEntry
         {
@@ -723,6 +757,7 @@ public sealed partial class ProjectService
         var file2Path = "queries/revenue-by-customer.sql";
         var file2Sql = "-- Customer Order Summary (Read-Only Aggregate)\nSELECT c.full_name, c.tier, COUNT(o.id) AS order_count, ROUND(SUM(o.total_cents) / 100.0, 2) AS total_usd\nFROM customers c\nLEFT JOIN orders o ON o.customer_id = c.id\nGROUP BY c.id, c.full_name, c.tier\nORDER BY total_usd DESC;\n";
         File.WriteAllText(ResolveSafePath(manifest.RootPath, file2Path), file2Sql);
+        _backups.MirrorProjectSqlFile(manifest.Id, file2Path, file2Sql);
 
         var file2 = new SqlFileEntry
         {
@@ -737,45 +772,35 @@ public sealed partial class ProjectService
         _appDb.RecordFileSnapshot(manifest.Id, file2.Id, file2Sql, "create", "Initial report");
     }
 
-    private static string ManifestPath(string rootPath) => Path.Combine(rootPath, ".dbproj", "project.json");
+    private static string ManifestPath(string rootPath) => ResolveSafePath(rootPath, ".dbproj/project.json");
 
-    private static ProjectManifest? TryLoadManifest(string rootPath)
+    private ProjectManifest? TryLoadManifest(string rootPath, string? projectId = null)
     {
-        var path = ManifestPath(rootPath);
-        if (!File.Exists(path)) return null;
-        var json = File.ReadAllText(path);
-        var parsed = JsonSerializer.Deserialize<ProjectManifest>(json, JsonOptions);
-        return parsed is null ? null : parsed with { RootPath = rootPath };
-    }
-
-    private static void SaveManifest(ProjectManifest manifest)
-    {
-        var path = ManifestPath(manifest.RootPath);
-        var dir = Path.GetDirectoryName(path)!;
-        Directory.CreateDirectory(dir);
-        var tmpPath = Path.Combine(dir, $"project.json.{Guid.NewGuid():N}.tmp");
         try
         {
-            File.WriteAllText(tmpPath, JsonSerializer.Serialize(manifest, JsonOptions));
-            File.Move(tmpPath, path, overwrite: true);
+            var path = ManifestPath(rootPath);
+            if (File.Exists(path))
+            {
+                var parsed = JsonSerializer.Deserialize<ProjectManifest>(File.ReadAllText(path), JsonOptions);
+                if (parsed is not null) return parsed with { RootPath = rootPath };
+            }
         }
-        catch
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            throw;
+            if (projectId is null) throw;
         }
+
+        return projectId is null ? null : _backups.TryReadProjectManifestBackup(projectId, rootPath, JsonOptions);
     }
 
-    private static string ResolveSafePath(string rootPath, string relativePath)
+    private void SaveManifest(ProjectManifest manifest)
     {
-        var fullRoot = Path.GetFullPath(rootPath);
-        var combined = Path.GetFullPath(Path.Combine(fullRoot, relativePath));
-        if (!combined.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("File path escapes project root.");
-        }
-        return combined;
+        SafeFile.WriteAtomic(ManifestPath(manifest.RootPath), JsonSerializer.Serialize(manifest, JsonOptions));
+        _backups.MirrorProjectManifest(manifest, JsonOptions);
     }
+
+    internal static string ResolveSafePath(string rootPath, string relativePath) =>
+        SafeFile.ResolveSafePath(rootPath, relativePath);
 
     private static string Slugify(string name)
     {

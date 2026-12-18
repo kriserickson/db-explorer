@@ -13,6 +13,7 @@ export type KeybindingActionId =
   | 'view-toggle-sidebar'
   | 'view-toggle-results'
   | 'view-toggle-ai'
+  | 'view-toggle-toolbar'
   | 'view-reset-layout'
   | 'view-fullscreen'
   | 'query-run'
@@ -113,6 +114,13 @@ export const KEYBINDING_DEFINITIONS: KeybindingDefinition[] = [
     label: 'Toggle AI Assistant',
     description: 'Show or hide the right AI assistant sidebar',
     defaultBinding: 'Mod+Shift+I',
+  },
+  {
+    id: 'view-toggle-toolbar',
+    category: 'View',
+    label: 'Toggle Tab Button Bar',
+    description: 'Show or hide the toolbar below the editor tabs',
+    defaultBinding: '',
   },
   {
     id: 'view-reset-layout',

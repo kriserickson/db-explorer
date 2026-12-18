@@ -6,14 +6,39 @@ import { api } from '../api/client';
 import type { FileHistoryItem } from '../api/types';
 import { confirmDialog, promptDialog } from '../store/useDialogStore';
 import { FlatSelect } from './FlatSelect';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { PROJECTLESS_WORKSPACE_KEY, useWorkspaceStore, type EditorTab } from '../store/useWorkspaceStore';
+
+function isCurrentProjectKey(activeProjectId: string | null, projectId: string): boolean {
+  return activeProjectId === projectId || (activeProjectId === null && projectId === PROJECTLESS_WORKSPACE_KEY);
+}
+
+function findMatchingTab(
+  tabs: EditorTab[],
+  tabsByProject: Record<string, EditorTab[]>,
+  activeProjectId: string | null,
+  projectId: string,
+  fileId: string,
+  tabId?: string | null,
+  isTrackedFile = true
+): EditorTab | null {
+  const list = isCurrentProjectKey(activeProjectId, projectId) ? tabs : (tabsByProject[projectId] ?? []);
+  if (tabId) {
+    const byTabId = list.find((t) => t.tabId === tabId);
+    if (byTabId) return byTabId;
+  }
+  if (isTrackedFile) {
+    return list.find((t) => t.fileId === fileId) ?? null;
+  }
+  return list.find((t) => t.tabId === fileId || t.externalHistoryKey === fileId) ?? null;
+}
 
 export function FileHistoryModal() {
   const editorTheme = useColorMode() === 'dark' ? 'vs-dark' : 'light';
   const {
     activeProjectId,
-    historyFileId,
+    historyTarget,
     tabs,
+    tabsByProject,
     openHistoryModal,
     openScratchTab,
     setStatusMessage,
@@ -32,21 +57,45 @@ export function FileHistoryModal() {
   const leftReqSeq = useRef(0);
   const rightReqSeq = useRef(0);
 
-  const openTabForFile = tabs.find((t) => t.fileId === historyFileId) ?? null;
+  const openTabForTarget = historyTarget
+    ? findMatchingTab(
+        tabs,
+        tabsByProject,
+        activeProjectId,
+        historyTarget.projectId,
+        historyTarget.fileId,
+        historyTarget.tabId,
+        historyTarget.isTrackedFile
+      )
+    : null;
 
   const loadHistory = async () => {
-    if (!activeProjectId || !historyFileId) return;
+    if (!historyTarget) return;
+    const { projectId, fileId, tabId, isTrackedFile } = historyTarget;
     const seq = ++loadListSeq.current;
     setLoadingList(true);
     setLoadedLeft(null);
     setLoadedRight(null);
 
     try {
+      const state = useWorkspaceStore.getState();
+      const liveTab = findMatchingTab(
+        state.tabs,
+        state.tabsByProject,
+        state.activeProjectId,
+        projectId,
+        fileId,
+        tabId,
+        isTrackedFile
+      );
+
       const [history, fileRes] = await Promise.all([
-        api.listFileHistory(activeProjectId, historyFileId),
-        openTabForFile
-          ? Promise.resolve({ content: openTabForFile.content })
-          : api.getSqlFile(activeProjectId, historyFileId),
+        api.listFileHistory(projectId, fileId),
+        liveTab
+          ? Promise.resolve({ content: liveTab.content })
+          : isTrackedFile
+            ? api.getSqlFile(projectId, fileId)
+            : Promise.resolve({ content: '' }),
       ]);
       if (seq !== loadListSeq.current) return;
 
@@ -67,6 +116,10 @@ export function FileHistoryModal() {
         setLeftId(null);
         setLoadedLeft(null);
       }
+    } catch (err) {
+      if (seq === loadListSeq.current) {
+        setStatusMessage(`Could not load history: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
       if (seq === loadListSeq.current) {
         setLoadingList(false);
@@ -75,12 +128,13 @@ export function FileHistoryModal() {
   };
 
   useEffect(() => {
-    if (!activeProjectId || !historyFileId) return;
+    if (!historyTarget) return;
     void loadHistory();
-  }, [activeProjectId, historyFileId]);
+  }, [historyTarget?.projectId, historyTarget?.fileId, historyTarget?.tabId]);
 
-  if (!historyFileId || !activeProjectId) return null;
+  if (!historyTarget) return null;
 
+  const { projectId, fileId, tabId, title, isTrackedFile } = historyTarget;
   const leftReady = leftId !== null && loadedLeft !== null && loadedLeft.id === leftId;
   const rightReady = loadedRight !== null && loadedRight.target === rightTarget;
 
@@ -112,40 +166,80 @@ export function FileHistoryModal() {
   const handleRevert = async () => {
     if (!leftReady || !leftId) return;
     const ok = await confirmDialog({
-      title: 'Revert File to Snapshot?',
-      message: `Replace the current file with snapshot #${leftId}? Your current editor buffer will be saved as a pre-revert snapshot first so you can undo.`,
-      confirmLabel: 'Revert File',
+      title: isTrackedFile ? 'Revert File to Snapshot?' : 'Revert Editor Buffer to Snapshot?',
+      message: isTrackedFile
+        ? `Replace "${title}" with snapshot #${leftId}? Your current editor buffer will be saved as a pre-revert snapshot first so you can undo.`
+        : `Replace the editor buffer for "${title}" with snapshot #${leftId}? Your current buffer will be saved as a pre-revert snapshot first.`,
+      confirmLabel: isTrackedFile ? 'Revert File' : 'Revert Buffer',
     });
     if (!ok) return;
 
-    // Pass the live editor buffer so dirty unsaved edits are captured in the pre_revert undo snapshot
-    const liveBuffer =
-      useWorkspaceStore.getState().tabs.find((t) => t.fileId === historyFileId)?.content ?? currentContent;
-    const reverted = await api.revertSqlFile(activeProjectId, historyFileId, leftId, liveBuffer);
-    useWorkspaceStore.setState((s) => {
-      const nextTabs = s.tabs.map((t) =>
-        t.fileId === historyFileId
-          ? { ...t, content: reverted.content, savedContent: reverted.content, isDirty: false }
-          : t
-      );
-      return {
-        tabs: nextTabs,
-        tabsByProject: s.activeProjectId
-          ? { ...s.tabsByProject, [s.activeProjectId]: nextTabs }
-          : s.tabsByProject,
-      };
-    });
-    setStatusMessage(`Reverted SQL file to snapshot #${leftId} (pre-revert backup saved)`);
+    const state = useWorkspaceStore.getState();
+    const liveTab = findMatchingTab(
+      state.tabs,
+      state.tabsByProject,
+      state.activeProjectId,
+      projectId,
+      fileId,
+      tabId,
+      isTrackedFile
+    );
+    const liveBuffer = liveTab?.content ?? currentContent;
+
+    if (isTrackedFile) {
+      const reverted = await api.revertSqlFile(projectId, fileId, leftId, liveBuffer);
+      useWorkspaceStore.setState((s) => {
+        const updateList = (list: EditorTab[]) =>
+          list.map((t) =>
+            t.fileId === fileId
+              ? { ...t, content: reverted.content, savedContent: reverted.content, isDirty: false }
+              : t
+          );
+        const isCurrent = isCurrentProjectKey(s.activeProjectId, projectId);
+        const nextTabs = isCurrent ? updateList(s.tabs) : s.tabs;
+        const nextProjTabs = updateList(s.tabsByProject[projectId] ?? (isCurrent ? s.tabs : []));
+        return {
+          tabs: nextTabs,
+          ...(s.activeProjectId !== null || projectId !== PROJECTLESS_WORKSPACE_KEY
+            ? { tabsByProject: { ...s.tabsByProject, [projectId]: nextProjTabs } }
+            : {}),
+        };
+      });
+      setStatusMessage(`Reverted "${title}" to snapshot #${leftId} (pre-revert backup saved)`);
+    } else {
+      const reverted = await api.revertDraftSnapshot(projectId, fileId, leftId, liveBuffer);
+      useWorkspaceStore.setState((s) => {
+        const matches = (t: EditorTab) =>
+          (tabId && t.tabId === tabId) || t.tabId === fileId || t.externalHistoryKey === fileId;
+        const updateList = (list: EditorTab[]) =>
+          list.map((t) =>
+            matches(t)
+              ? { ...t, content: reverted.content, isDirty: reverted.content !== t.savedContent }
+              : t
+          );
+        const isCurrent = isCurrentProjectKey(s.activeProjectId, projectId);
+        const nextTabs = isCurrent ? updateList(s.tabs) : s.tabs;
+        const nextProjTabs = updateList(s.tabsByProject[projectId] ?? (isCurrent ? s.tabs : []));
+        return {
+          tabs: nextTabs,
+          ...(s.activeProjectId !== null || projectId !== PROJECTLESS_WORKSPACE_KEY
+            ? { tabsByProject: { ...s.tabsByProject, [projectId]: nextProjTabs } }
+            : {}),
+        };
+      });
+      setStatusMessage(`Reverted "${title}" to snapshot #${leftId} (pre-revert backup saved)`);
+    }
     openHistoryModal(null);
   };
 
   const handleRestoreAsNewTab = () => {
     if (!leftReady || !loadedLeft) return;
     openScratchTab({
-      title: `${openTabForFile?.title ?? 'History'} (#${loadedLeft.id})`,
+      projectId: projectId === PROJECTLESS_WORKSPACE_KEY ? null : projectId,
+      title: `${openTabForTarget?.title ?? title} (#${loadedLeft.id})`,
       content: loadedLeft.content,
-      connectionId: openTabForFile?.connectionId ?? null,
-      database: openTabForFile?.database ?? null,
+      connectionId: openTabForTarget?.connectionId ?? null,
+      database: openTabForTarget?.database ?? null,
     });
     setStatusMessage(`Opened snapshot #${loadedLeft.id} in a new scratch tab`);
     openHistoryModal(null);
@@ -161,7 +255,7 @@ export function FileHistoryModal() {
       confirmLabel: 'Save Checkpoint',
     });
     if (!res?.label.trim()) return;
-    await api.createCheckpoint(activeProjectId, historyFileId, currentContent, res.label.trim());
+    await api.createCheckpoint(projectId, fileId, currentContent, res.label.trim());
     setStatusMessage(`Saved checkpoint "${res.label.trim()}"`);
     await loadHistory();
   };
@@ -174,7 +268,7 @@ export function FileHistoryModal() {
       destructive: true,
     });
     if (!ok) return;
-    const res = await api.pruneFileHistory(activeProjectId, historyFileId, 50);
+    const res = await api.pruneFileHistory(projectId, fileId, 50);
     setStatusMessage(`Pruned ${res.deletedCount} old snapshot(s); ${res.remainingCount} remaining`);
     await loadHistory();
   };
@@ -183,9 +277,9 @@ export function FileHistoryModal() {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-xs">
       <div className="flex h-[84vh] w-[90vw] max-w-6xl flex-col overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 shadow-2xl">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-4 py-2.5">
-          <div className="flex items-center gap-2 text-sm font-medium text-zinc-100">
-            <History className="h-4 w-4 text-sky-400" />
-            Local SQL File History &amp; Diff
+          <div className="flex min-w-0 items-center gap-2 text-sm font-medium text-zinc-100">
+            <History className="h-4 w-4 shrink-0 text-sky-400" />
+            <span className="truncate">Local SQL History &amp; Diff — {title}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <button
@@ -309,6 +403,10 @@ export function FileHistoryModal() {
                     fontSize: 13,
                   }}
                 />
+              ) : !loadingList && items.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+                  No snapshots recorded yet. Save, run a query, or create a checkpoint to start tracking history.
+                </div>
               ) : (
                 <div className="flex h-full items-center justify-center text-xs text-zinc-500">
                   Loading revision diff…

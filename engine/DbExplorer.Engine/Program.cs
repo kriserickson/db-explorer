@@ -76,6 +76,7 @@ builder.Services.AddSingleton(new VaultService(vaultMasterKey));
 builder.Services.AddSingleton(services => new AppDatabase(
     services.GetRequiredService<VaultService>(),
     isDevMode ? Environment.GetEnvironmentVariable("DBEXPLORER_DEV_DATA_DIR") : null));
+builder.Services.AddSingleton(services => new BackupService(services.GetRequiredService<AppDatabase>().DataDirectory));
 builder.Services.AddSingleton<ProjectService>();
 builder.Services.AddSingleton<SshTunnelManager>();
 builder.Services.AddSingleton<GridEditEngine>();
@@ -159,6 +160,19 @@ api.AddEndpointFilter(async (context, next) =>
 api.MapGet("/health", () => Results.Ok(new { status = "ok", engine = "DbExplorer.Engine", runtime = Environment.Version.ToString() }));
 api.MapPost(EngineDiagnostics.FrontendRoute, EngineDiagnostics.RecordFrontendEvent);
 
+api.MapGet("/workspace/state", (AppDatabase db, BackupService backups) => Results.Ok(db.GetWorkspaceState(backups)));
+api.MapPut("/workspace/state", (SaveWorkspaceStateRequest req, AppDatabase db, BackupService backups) =>
+{
+    if (req.State?.TabsByProject is null || req.State.ActiveTabIdByProject is null
+        || req.State.TabsByProject.Values.Any(tabs => tabs is null || tabs.Any(t => string.IsNullOrWhiteSpace(t?.TabId))))
+        return Results.BadRequest(new { error = "Invalid workspace state." });
+
+    var (conflict, env) = db.SaveWorkspaceState(req, backups);
+    if (conflict)
+        return Results.Conflict(new { error = "Stale workspace state revision.", env.Revision, env.UpdatedAt, env.State });
+    return Results.Ok(env);
+});
+
 // Projects & Named SQL Files
 api.MapGet("/projects", (ProjectService svc) => Results.Ok(svc.ListProjects()));
 api.MapPost("/projects", (CreateProjectRequest req, ProjectService svc) => Results.Ok(svc.CreateProject(req)));
@@ -214,8 +228,8 @@ api.MapPut("/files/external", (SaveExternalSqlFileRequest req, ProjectService sv
 {
     try
     {
-        svc.SaveExternalSqlFile(req.FilePath, req.Content);
-        return Results.NoContent();
+        var key = svc.SaveExternalSqlFile(req.FilePath, req.Content, req.ProjectId);
+        return Results.Ok(new { historyKey = key });
     }
     catch (Exception ex)
     {
@@ -224,6 +238,25 @@ api.MapPut("/files/external", (SaveExternalSqlFileRequest req, ProjectService sv
 });
 
 // File History (Right-click -> History -> Diff -> Revert -> Checkpoints -> Prune)
+api.MapPost("/projects/{projectId}/files/{fileId}/autosave", (
+    string projectId, string fileId, AutosaveSnapshotRequest req, AppDatabase db, BackupService backups) =>
+{
+    var result = db.RecordAutosaveSnapshot(projectId, fileId, req.Content, req.MinIntervalSeconds);
+    backups.MirrorDraft(projectId, fileId, req.Content);
+    return Results.Ok(result);
+});
+api.MapPost("/projects/{projectId}/drafts/{fileId}/revert/{historyId:long}", (
+    string projectId, string fileId, long historyId, RevertSqlFileRequest? req, AppDatabase db, BackupService backups) =>
+{
+    try
+    {
+        var result = db.RevertDraftSnapshot(projectId, fileId, historyId, req?.CurrentBufferContent);
+        backups.MirrorDraft(projectId, fileId, result.Content);
+        return Results.Ok(result);
+    }
+    catch (KeyNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
+    catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+});
 api.MapGet("/projects/{projectId}/files/{fileId}/history", (string projectId, string fileId, AppDatabase db)
     => Results.Ok(db.ListFileHistory(projectId, fileId)));
 api.MapGet("/history/{historyId:long}", (long historyId, AppDatabase db) =>

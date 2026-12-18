@@ -88,8 +88,12 @@ export function AppDialogHost() {
                     {field.required && <span className="ml-0.5 text-red-400">*</span>}
                   </label>
                   <input
-                    autoFocus={idx === 0}
-                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100 outline-none focus:border-sky-500"
+                    autoFocus={idx === active.options.fields.findIndex((f) => !f.readOnly)}
+                    aria-label={field.label}
+                    readOnly={field.readOnly}
+                    className={`w-full rounded border border-zinc-700 px-2.5 py-1.5 outline-none focus:border-sky-500 ${
+                      field.readOnly ? 'bg-zinc-900/50 text-zinc-400 select-text' : 'bg-zinc-900 text-zinc-100'
+                    } ${field.monospace ? 'font-mono text-[11px]' : ''}`}
                     placeholder={field.placeholder}
                     value={values[field.key] ?? ''}
                     onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}

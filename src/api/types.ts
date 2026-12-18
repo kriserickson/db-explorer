@@ -64,7 +64,65 @@ export interface ProjectManifest {
   sshProfiles: SshProfile[];
 }
 
+export interface PersistedLayoutState {
+  showLeftSidebar: boolean;
+  showBottomPanel: boolean;
+  showAiPanel: boolean;
+  showEditorToolbar: boolean;
+  sidebarWidth: number;
+  aiWidth: number;
+  editorHeight: number;
+}
+
+export interface PersistedPreferencesState {
+  sqlFilesViewMode?: 'list' | 'tree';
+  appearanceMode?: 'system' | 'dark' | 'light';
+  colorTheme?: string;
+  editorFontSize?: number;
+  editorWordWrap?: boolean;
+  editorMinimap?: boolean;
+  tablesCollapsedByDefault?: boolean;
+  gridPageSize?: number;
+  aiExposureMode?: AiExposureMode;
+  keybindings?: Record<string, string>;
+}
+
+export interface PersistedEditorTab {
+  tabId: string;
+  fileId: string | null;
+  externalPath?: string | null;
+  externalHistoryKey?: string | null;
+  title: string;
+  relativePath?: string | null;
+  content?: string | null;
+  savedContent?: string | null;
+  isDirty: boolean;
+  isPinned?: boolean;
+  connectionId: string | null;
+  database: string | null;
+  selectedStatementIndices?: number[];
+  historyQueryIds?: string[];
+  historyScope?: 'tab' | 'all';
+  bottomTab?: 'results' | 'plan' | 'history';
+}
+
+export interface WorkspaceStateSnapshot {
+  version: number;
+  activeProjectId: string | null;
+  layout?: PersistedLayoutState | null;
+  preferences?: PersistedPreferencesState | null;
+  tabsByProject: Record<string, PersistedEditorTab[]>;
+  activeTabIdByProject: Record<string, string | null>;
+}
+
+export interface WorkspaceStateEnvelope {
+  revision: number;
+  updatedAt: string | null;
+  state: WorkspaceStateSnapshot | null;
+}
+
 export interface SqlFileContentResponse {
+  recoveredFromBackup?: boolean;
   file: SqlFileEntry;
   content: string;
 }
@@ -428,6 +486,7 @@ export interface AiTestResponse {
 }
 
 export interface ExternalSqlFileInspectResponse {
+  historyKey?: string | null;
   absolutePath: string;
   fileName: string;
   content: string;

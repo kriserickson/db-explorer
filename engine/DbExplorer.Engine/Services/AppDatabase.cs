@@ -17,6 +17,7 @@ public sealed class AppDatabase
 {
     private readonly string _connectionString;
     private readonly VaultService _vault;
+    private readonly Lock _workspaceLock = new();
 
     public string DataDirectory { get; }
 
@@ -253,35 +254,202 @@ public sealed class AppDatabase
         return _vault.Decrypt(nonce, cipher);
     }
 
+    public WorkspaceStateEnvelope GetWorkspaceState(BackupService backups)
+    {
+        using var conn = Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value_json FROM app_settings WHERE key = 'workspace_state';";
+        return Parse(cmd.ExecuteScalar() as string) ?? Parse(backups.TryReadWorkspaceStateBackup())
+            ?? new WorkspaceStateEnvelope(0, null, null);
+
+        static WorkspaceStateEnvelope? Parse(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            try
+            {
+                var envelope = JsonSerializer.Deserialize<WorkspaceStateEnvelope>(json, JsonSerializerOptions.Web);
+                return envelope is { Revision: > 0, State: { TabsByProject: not null, ActiveTabIdByProject: not null } }
+                    ? envelope : null;
+            }
+            catch (JsonException) { return null; }
+        }
+    }
+
+    public (bool Conflict, WorkspaceStateEnvelope Envelope) SaveWorkspaceState(
+        SaveWorkspaceStateRequest req, BackupService backups)
+    {
+        lock (_workspaceLock)
+        {
+            var current = GetWorkspaceState(backups);
+            if (req.ExpectedRevision is long expected && expected != current.Revision) return (true, current);
+
+            var now = DateTimeOffset.UtcNow;
+            var next = new WorkspaceStateEnvelope(checked(current.Revision + 1), now, req.State);
+            var json = JsonSerializer.Serialize(next, JsonSerializerOptions.Web);
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES ('workspace_state', $json, $ts)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("$json", json);
+            cmd.Parameters.AddWithValue("$ts", now.ToString("O"));
+            cmd.ExecuteNonQuery();
+
+            backups.MirrorWorkspaceState(json);
+            foreach (var (projectId, tabs) in req.State.TabsByProject)
+            {
+                var drafts = new Dictionary<string, string>();
+                foreach (var tab in tabs)
+                {
+                    if (string.IsNullOrWhiteSpace(tab.Content)) continue;
+                    if (!string.IsNullOrWhiteSpace(tab.FileId) && !tab.IsDirty) continue;
+                    var key = !string.IsNullOrWhiteSpace(tab.FileId) ? tab.FileId :
+                        !string.IsNullOrWhiteSpace(tab.ExternalHistoryKey) ? tab.ExternalHistoryKey :
+                        !string.IsNullOrWhiteSpace(tab.ExternalPath) ? BackupService.ComputeExternalHistoryKey(tab.ExternalPath) :
+                        tab.TabId;
+                    drafts[key] = tab.Content;
+                }
+                backups.SyncProjectDrafts(projectId, drafts);
+            }
+            return (false, next);
+        }
+    }
+
+    public AutosaveSnapshotResponse RecordAutosaveSnapshot(string projectId, string fileId, string content, int minIntervalSeconds = 30)
+    {
+        var bytes = Encoding.UTF8.GetBytes(content);
+        var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        using var conn = Open();
+        using var transaction = conn.BeginTransaction();
+        using var latest = conn.CreateCommand();
+        latest.Transaction = transaction;
+        latest.CommandText = """
+            SELECT id, created_at, trigger, label, sha256 FROM file_history
+            WHERE project_id = $pid AND file_id = $fid ORDER BY id DESC LIMIT 1;
+            """;
+        latest.Parameters.AddWithValue("$pid", projectId);
+        latest.Parameters.AddWithValue("$fid", fileId);
+
+        FileHistoryItem? coalesced = null;
+        bool duplicate = false;
+        using (var reader = latest.ExecuteReader())
+        {
+            if (reader.Read())
+            {
+                duplicate = reader.GetString(4) == sha;
+                var created = DateTimeOffset.Parse(reader.GetString(1));
+                if (reader.GetString(2) == "autosave" && reader.IsDBNull(3)
+                    && (DateTimeOffset.UtcNow - created).TotalSeconds < Math.Clamp(minIntervalSeconds, 1, 3600))
+                    coalesced = new FileHistoryItem(reader.GetInt64(0), projectId, fileId, created, "autosave", null, sha, bytes.Length);
+            }
+        }
+
+        if (duplicate)
+        {
+            transaction.Commit();
+            return new AutosaveSnapshotResponse(false);
+        }
+
+        if (coalesced is not null)
+        {
+            // Keep the original timestamp so continuous typing still creates periodic snapshots.
+            using var update = conn.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = "UPDATE file_history SET sha256 = $sha, size_bytes = $size, content_gzip = $blob WHERE id = $id;";
+            update.Parameters.AddWithValue("$sha", sha);
+            update.Parameters.AddWithValue("$size", bytes.Length);
+            update.Parameters.AddWithValue("$blob", Compress(bytes));
+            update.Parameters.AddWithValue("$id", coalesced.Id);
+            update.ExecuteNonQuery();
+        }
+        var item = coalesced ?? InsertSnapshot(conn, transaction, projectId, fileId, bytes, sha, "autosave", null);
+        transaction.Commit();
+        return new AutosaveSnapshotResponse(true, item);
+    }
+
+    public void MigrateFileHistoryAndRuns(string projectId, string sourceFileId, string targetFileId)
+    {
+        using var conn = Open();
+        using var transaction = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            UPDATE file_history SET file_id = $target WHERE project_id = $pid AND file_id = $source;
+            UPDATE query_runs SET file_id = $target WHERE project_id = $pid AND file_id = $source;
+            """;
+        cmd.Parameters.AddWithValue("$target", targetFileId);
+        cmd.Parameters.AddWithValue("$pid", projectId);
+        cmd.Parameters.AddWithValue("$source", sourceFileId);
+        cmd.ExecuteNonQuery();
+        transaction.Commit();
+    }
+
+    public DraftRevertResponse RevertDraftSnapshot(string projectId, string fileId, long historyId, string? currentBufferContent)
+    {
+        var detail = GetFileHistoryDetail(historyId)
+            ?? throw new KeyNotFoundException($"History snapshot '{historyId}' not found.");
+        if (detail.Meta.ProjectId != projectId || detail.Meta.FileId != fileId)
+            throw new InvalidOperationException("History snapshot does not belong to the requested draft.");
+
+        if (currentBufferContent is not null)
+            RecordFileSnapshot(projectId, fileId, currentBufferContent, "pre_revert", $"Before revert to #{historyId}");
+        RecordFileSnapshot(projectId, fileId, detail.Content, "revert", $"Reverted to snapshot #{historyId}");
+        return new DraftRevertResponse(detail.Content, historyId);
+    }
+
     public FileHistoryItem? RecordFileSnapshot(string projectId, string fileId, string content, string trigger, string? label = null)
     {
         var bytes = Encoding.UTF8.GetBytes(content);
         var sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
         using var conn = Open();
+        using var transaction = conn.BeginTransaction();
 
-        // Deduplicate against latest snapshot unless an explicit label was provided
+        // Deduplicate against latest snapshot unless an explicit label was provided,
+        // or unless recording an explicit non-autosave revision on top of an unnamed autosave
+        // (so subsequent autosaves cannot mutate the explicitly saved revision).
         if (string.IsNullOrWhiteSpace(label))
         {
             using var latestCmd = conn.CreateCommand();
+            latestCmd.Transaction = transaction;
             latestCmd.CommandText = """
-                SELECT sha256 FROM file_history
+                SELECT sha256, trigger, label FROM file_history
                 WHERE project_id = $pid AND file_id = $fid
                 ORDER BY id DESC LIMIT 1;
                 """;
             latestCmd.Parameters.AddWithValue("$pid", projectId);
             latestCmd.Parameters.AddWithValue("$fid", fileId);
-            var latestSha = latestCmd.ExecuteScalar() as string;
-            if (latestSha == sha)
+            using var reader = latestCmd.ExecuteReader();
+            if (reader.Read())
             {
-                return null;
+                var latestSha = reader.GetString(0);
+                var latestTrigger = reader.GetString(1);
+                var latestIsMutableAutosave =
+                    string.Equals(latestTrigger, "autosave", StringComparison.OrdinalIgnoreCase) && reader.IsDBNull(2);
+                var isExplicitNonAutosave = !string.Equals(trigger, "autosave", StringComparison.OrdinalIgnoreCase);
+                if (latestSha == sha && !(latestIsMutableAutosave && isExplicitNonAutosave))
+                {
+                    transaction.Commit();
+                    return null;
+                }
             }
         }
 
+        var item = InsertSnapshot(conn, transaction, projectId, fileId, bytes, sha, trigger, label);
+        transaction.Commit();
+        return item;
+    }
+
+    private static FileHistoryItem InsertSnapshot(SqliteConnection conn, SqliteTransaction? transaction,
+        string projectId, string fileId, byte[] bytes, string sha, string trigger, string? label)
+    {
         var compressed = Compress(bytes);
         var now = DateTimeOffset.UtcNow;
 
         using var insert = conn.CreateCommand();
+        insert.Transaction = transaction;
         insert.CommandText = """
             INSERT INTO file_history (project_id, file_id, created_at, trigger, label, sha256, size_bytes, content_gzip)
             VALUES ($pid, $fid, $ts, $trigger, $label, $sha, $size, $blob);

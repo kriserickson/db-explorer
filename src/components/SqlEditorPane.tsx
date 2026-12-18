@@ -10,7 +10,6 @@ import {
   Play,
   RotateCcw,
   Save,
-  Search,
   Square,
   Undo2,
   X,
@@ -19,9 +18,9 @@ import type * as monacoNs from 'monaco-editor';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
 import { useColorMode } from '../utils/appearance';
 import { formatKeybinding } from '../utils/keybindings';
-import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { PROJECTLESS_WORKSPACE_KEY, tabHistoryTarget, useWorkspaceStore } from '../store/useWorkspaceStore';
 import { getVisibleDatabases, isMultiDatabaseKind } from '../utils/databaseVisibility';
-import { runEditorQuery } from '../utils/runEditorQuery';
+import { explainTabStatement, runTabQuery } from '../utils/runEditorQuery';
 import { ensureSqlAutocompleteRegistered } from '../utils/sqlCompletionProvider';
 import {
   ensureSqlDialectsRegistered,
@@ -75,10 +74,9 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
     clearTabSelectedStatements,
     openHistoryModal,
     createManualCheckpoint,
-    setShowCommandPalette,
+    showEditorToolbar,
     setShowProjectModal,
     openScratchTab,
-    explainActiveStatement,
   } = useWorkspaceStore();
 
   const activeProject = projects.find((p) => p.id === activeProjectId);
@@ -136,11 +134,10 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
   const runShortcut = formatKeybinding(keybindings['query-run']);
   const saveShortcut = formatKeybinding(keybindings['file-save']);
   const formatShortcut = formatKeybinding(keybindings['query-format']);
-  const quickOpenShortcut = formatKeybinding(keybindings['view-command-palette']);
 
   const runQuery = useCallback(() => {
-    const mounted = mountedEditor.current;
-    if (mounted) void runEditorQuery(mounted.editor, mounted.tabId);
+    const id = useWorkspaceStore.getState().activeTabId;
+    if (id) void runTabQuery(id, mountedEditor.current);
   }, []);
 
   const triggerEditAction = useCallback((action: EditorEditAction): boolean => {
@@ -189,18 +186,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
   useImperativeHandle(ref, () => ({ runQuery, triggerEditAction }), [runQuery, triggerEditAction]);
 
   const explain = () => {
-    if (!activeProjectId || !activeTab || !activeConn) return;
-    const mounted = mountedEditor.current;
-    const selection = mounted?.tabId === activeTab.tabId ? mounted.editor.getSelection() : null;
-    const selectedSql = selection && !selection.isEmpty() ? mounted?.editor.getModel()?.getValueInRange(selection) : undefined;
-    const chosen = selectedSql?.trim() ? parseSqlStatements(selectedSql, activeConn.kind)
-      : validSelectedIndices.length ? validSelectedIndices.map((index) => statements[index])
-      : statements.length === 1 ? statements : [findStatementAtOffset(statements, cursorOffset)].filter((statement) => statement != null);
-    if (chosen.length !== 1) {
-      useWorkspaceStore.getState().setStatusMessage('Choose one SQL statement to explain.');
-      return;
-    }
-    void explainActiveStatement(chosen[0].sql);
+    if (activeTabId) void explainTabStatement(activeTabId, mountedEditor.current);
   };
 
   // Sync statement gutter checkboxes, multi-line span connectors, and selection highlights
@@ -284,10 +270,13 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
 
   return (
     <div style={fillHeight ? undefined : { height }} className={`flex min-h-36 flex-col ${fillHeight ? 'min-h-0 flex-1' : 'shrink-0'}`}>
-      <EditorTabs />
+      <EditorTabs
+        onRun={(id) => void runTabQuery(id, mountedEditor.current)}
+        onExplain={(id) => void explainTabStatement(id, mountedEditor.current)}
+      />
 
       {/* Editor Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs">
+      {showEditorToolbar && <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           {activeTab?.isExecuting ? (
             <button
@@ -432,10 +421,10 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
               Format
             </button>
 
-            {activeTab?.fileId && (
+            {activeTab && tabHistoryTarget(activeProjectId ?? PROJECTLESS_WORKSPACE_KEY, activeTab) && (
               <>
                 <button
-                  onClick={() => void createManualCheckpoint(activeTab.fileId)}
+                  onClick={() => void createManualCheckpoint({ tabId: activeTab.tabId })}
                   className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
                   title="Save a named history checkpoint"
                 >
@@ -443,7 +432,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
                   Checkpoint
                 </button>
                 <button
-                  onClick={() => openHistoryModal(activeTab.fileId)}
+                  onClick={() => openHistoryModal(tabHistoryTarget(activeProjectId ?? PROJECTLESS_WORKSPACE_KEY, activeTab))}
                   className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800/70 px-2 py-1 text-zinc-300 hover:bg-zinc-700"
                   title="Inspect file revision history & diffs"
                 >
@@ -452,16 +441,6 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
                 </button>
               </>
             )}
-
-            <button
-              onClick={() => setShowCommandPalette(true)}
-              className="hidden items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 xl:flex"
-              title={`Quick Switcher${quickOpenShortcut ? ` (${quickOpenShortcut})` : ''}`}
-            >
-              <Search className="h-3 w-3" />
-              <span>Quick Open</span>
-              {quickOpenShortcut && <kbd className="rounded bg-zinc-800 px-1 text-[10px]">{quickOpenShortcut}</kbd>}
-            </button>
           </div>
         </div>
 
@@ -497,7 +476,7 @@ export function SqlEditorPane({ height, fillHeight = false, ref }: SqlEditorPane
             />
           )}
         </div>
-      </div>
+      </div>}
 
       {/* Monaco SQL Editor */}
       <div className="min-h-0 flex-1">

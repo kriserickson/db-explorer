@@ -184,43 +184,46 @@ export function ProjectModal() {
                       }`}
                     >
                       {isRenaming ? (
-                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                          <input
-                            autoFocus
-                            value={renameDraft}
-                            disabled={renamingBusy}
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') void handleCommitRename(p.id);
-                              else if (e.key === 'Escape') {
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <input
+                              autoFocus
+                              value={renameDraft}
+                              disabled={renamingBusy}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void handleCommitRename(p.id);
+                                else if (e.key === 'Escape') {
+                                  setRenamingId(null);
+                                  setRenameDraft('');
+                                }
+                              }}
+                              className="min-w-0 flex-1 rounded border border-sky-500 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none"
+                              aria-label="New project name"
+                            />
+                            <button
+                              type="button"
+                              disabled={renamingBusy}
+                              onClick={() => void handleCommitRename(p.id)}
+                              className="rounded bg-sky-600 p-1 text-white hover:bg-sky-500 disabled:opacity-50"
+                              title="Save project name"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={renamingBusy}
+                              onClick={() => {
                                 setRenamingId(null);
                                 setRenameDraft('');
-                              }
-                            }}
-                            className="min-w-0 flex-1 rounded border border-sky-500 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none"
-                            aria-label="New project name"
-                          />
-                          <button
-                            type="button"
-                            disabled={renamingBusy}
-                            onClick={() => void handleCommitRename(p.id)}
-                            className="rounded bg-sky-600 p-1 text-white hover:bg-sky-500 disabled:opacity-50"
-                            title="Save project name"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={renamingBusy}
-                            onClick={() => {
-                              setRenamingId(null);
-                              setRenameDraft('');
-                            }}
-                            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                            title="Cancel rename"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                              }}
+                              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                              title="Cancel rename"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <div className="truncate text-[10px] text-zinc-500" title={p.rootPath}>{p.rootPath}</div>
                         </div>
                       ) : (
                         <>

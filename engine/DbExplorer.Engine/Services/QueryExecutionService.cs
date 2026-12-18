@@ -405,9 +405,10 @@ public sealed partial class QueryExecutionService
         var config = project.Connections.FirstOrDefault(c => c.Id == req.ConnectionId)
             ?? throw new KeyNotFoundException($"Connection '{req.ConnectionId}' not found.");
 
-        if (!string.IsNullOrWhiteSpace(req.FileId))
+        var historyFileId = !string.IsNullOrWhiteSpace(req.HistoryFileId) ? req.HistoryFileId : req.FileId;
+        if (!string.IsNullOrWhiteSpace(historyFileId))
         {
-            _appDb.RecordFileSnapshot(req.ProjectId, req.FileId, req.Sql, "execute");
+            _appDb.RecordFileSnapshot(req.ProjectId, historyFileId, req.Sql, "execute");
         }
 
         var effectiveDb = ResolveEffectiveDatabase(config, req.Database);
@@ -657,7 +658,7 @@ public sealed partial class QueryExecutionService
             );
 
             var recordedDb = sessionStatus?.Database ?? effectiveDb;
-            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, recordedDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, totalRows, null);
+            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, recordedDb, historyFileId, req.Sql, sw.ElapsedMilliseconds, totalRows, null);
 
             var canPageAndSort = serverPagingApplied && resultSets.Count == 1;
 
@@ -700,7 +701,7 @@ public sealed partial class QueryExecutionService
                 catch { }
             }
             var recordedDb = errorSessionStatus?.Database ?? effectiveDb;
-            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, recordedDb, req.FileId, req.Sql, sw.ElapsedMilliseconds, 0, ex.Message);
+            _appDb.RecordQueryRun(queryId, req.ProjectId, req.ConnectionId, recordedDb, historyFileId, req.Sql, sw.ElapsedMilliseconds, 0, ex.Message);
             return new ExecuteQueryResponse(
                 queryId,
                 [],

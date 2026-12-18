@@ -136,6 +136,8 @@ export function ResultsGrid() {
     openScratchTab,
     runActiveQuery,
     updateTabSessionStatus,
+    beginTabSessionOp,
+    endTabSessionOp,
     requestAiFixForError,
     openConnectionModal,
     setShowSshModal,
@@ -450,13 +452,14 @@ export function ResultsGrid() {
       return;
     }
     const cs = buildChangeset();
-    if (!cs || !activeTab || !resultTarget || !currentSet) return;
+    if (!cs || !activeTab || activeTab.isResettingSession || !resultTarget || !currentSet) return;
 
     const originTabId = activeTab.tabId;
     const originTarget = { ...resultTarget };
     const originResultSetIndex = currentSet.index;
 
     setApplying(true);
+    beginTabSessionOp(originTarget.projectId, originTabId);
     try {
       const res = await api.applyGridChanges(cs);
       if (res.session) {
@@ -489,6 +492,7 @@ export function ResultsGrid() {
         }
       }
     } finally {
+      endTabSessionOp(originTarget.projectId, originTabId);
       setApplying(false);
     }
   };
